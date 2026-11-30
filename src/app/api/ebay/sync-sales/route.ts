@@ -350,11 +350,19 @@ export async function POST(request: Request) {
     }
 
     // 4b. Backfill thumbnails for sold eBay items missing photos (fast GetItem OutputSelector)
+    // IMPORTANT: Keep Trading API GetItem calls minimal so background 10-min Auto-Pilot checks
+    // never burn eBay's 5,000/day Trading API quota (Error #518)!
     let photosBackfilled = 0;
-    if (missingPhotos.size > 0) {
-      const deadline = Date.now() + 20_000;
-      const entries = [...missingPhotos.entries()].slice(0, 60);
-      const batchSize = 6;
+    const newlyImportedItemIds = new Set(newSalesPayloads.map((p) => p.item_id));
+    const eligibleMissingPhotos = cascadeDelist
+      ? [...missingPhotos.entries()].filter(([invId]) =>
+          newlyImportedItemIds.has(invId)
+        )
+      : [...missingPhotos.entries()];
+    if (eligibleMissingPhotos.length > 0) {
+      const deadline = Date.now() + 12_000;
+      const entries = eligibleMissingPhotos.slice(0, 12);
+      const batchSize = 4;
       for (let i = 0; i < entries.length; i += batchSize) {
         if (Date.now() > deadline) break;
         const batch = entries.slice(i, i + batchSize);
@@ -523,7 +531,10 @@ export async function POST(request: Request) {
       ),
     ];
 
-    if (paidEbayItemIds.length > 0) {
+    // On background 10-min Auto-Pilot checks (`cascadeDelist: true`), only call Trading API
+    // `fetchLiveActiveEbayIds` when brand-new eBay sales actually arrived so we never burn
+    // eBay's 5,000/day Trading API quota (#518).
+    if (paidEbayItemIds.length > 0 && (!cascadeDelist || importedCount > 0)) {
       const candidateActiveListings: Array<{
         listingId: string;
         itemId: string;
