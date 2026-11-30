@@ -322,11 +322,33 @@ async function ebayTradingRequest(
 
     const ack = extractXmlTag(text, "Ack");
     if (ack && ack !== "Success" && ack !== "Warning") {
-      const longMsg =
-        extractXmlTag(text, "LongMessage") ||
-        extractXmlTag(text, "ShortMessage") ||
-        "Trading API returned Failure";
-      throw new Error(`eBay ${callName} error: ${decodeXmlEntities(longMsg)}`);
+      const errBlocks = extractAllXmlTags(text, "Errors");
+      const severeBlocks = errBlocks.filter((b) => {
+        const sev = (extractXmlTag(b, "SeverityCode") || "").toLowerCase();
+        return !sev || sev === "error";
+      });
+      const chosenBlocks = severeBlocks.length > 0 ? severeBlocks : errBlocks;
+      const parts: string[] = [];
+      for (const blk of chosenBlocks) {
+        const code = extractXmlTag(blk, "ErrorCode");
+        const msg = decodeXmlEntities(
+          extractXmlTag(blk, "LongMessage") ||
+            extractXmlTag(blk, "ShortMessage") ||
+            ""
+        ).trim();
+        if (!msg) continue;
+        const formatted = code ? `[#${code}] ${msg}` : msg;
+        if (!parts.includes(formatted)) parts.push(formatted);
+      }
+      const combined =
+        parts.length > 0
+          ? parts.join(" | ")
+          : decodeXmlEntities(
+              extractXmlTag(text, "LongMessage") ||
+                extractXmlTag(text, "ShortMessage") ||
+                "Trading API returned Failure"
+            );
+      throw new Error(`eBay ${callName} error: ${combined}`);
     }
 
     return text;
@@ -4101,21 +4123,57 @@ export async function publishEbayFixedPriceListing(
     .map((u) => `      <PictureURL>${escapeXml(u)}</PictureURL>`)
     .join("\n");
 
+  // Extract standard product identifiers for eBay's <ProductListingDetails>
+  // (eBay Trading API ignores ISBN/UPC/EAN if only sent inside <ItemSpecifics>!)
+  const normalizeProductCode = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (/^(does\s*not\s*apply|n\/?a|none|unbranded)$/i.test(trimmed)) {
+      return "Does not apply";
+    }
+    const stripped = trimmed.replace(/[-\s]/g, "");
+    return stripped || trimmed;
+  };
+
+  let prodIsbn = "";
+  let prodUpc = "";
+  let prodEan = "";
+  let prodBrand = "";
+  let prodMpn = "";
+
   // Deduplicate and sanitize item specifics (eBay rejects empty names/values or >65 chars)
   const seenSpec = new Set<string>();
-  const specXml = params.itemSpecifics
-    .filter((s) => s.name?.trim() && s.value?.trim())
-    .filter((s) => {
-      const k = s.name.trim().toLowerCase();
-      if (seenSpec.has(k)) return false;
-      seenSpec.add(k);
-      return true;
-    })
+  const filteredSpecs: Array<{ name: string; value: string }> = [];
+  for (const s of params.itemSpecifics) {
+    const rawName = s.name?.trim() || "";
+    const rawVal = s.value?.trim() || "";
+    if (!rawName || !rawVal) continue;
+    const k = rawName.toLowerCase();
+    if (k === "isbn" || k === "isbn-10" || k === "isbn-13") {
+      if (!prodIsbn) prodIsbn = normalizeProductCode(rawVal);
+      continue; // Must go in <ProductListingDetails><ISBN>
+    }
+    if (k === "upc") {
+      if (!prodUpc) prodUpc = normalizeProductCode(rawVal);
+      continue; // Must go in <ProductListingDetails><UPC>
+    }
+    if (k === "ean" || k === "gtin") {
+      if (!prodEan) prodEan = normalizeProductCode(rawVal);
+      continue; // Must go in <ProductListingDetails><EAN>
+    }
+    if (k === "brand" && !prodBrand) prodBrand = rawVal.slice(0, 65);
+    if (k === "mpn" && !prodMpn) prodMpn = rawVal.slice(0, 65);
+    if (seenSpec.has(k)) continue;
+    seenSpec.add(k);
+    filteredSpecs.push({ name: rawName, value: rawVal });
+  }
+
+  const specXml = filteredSpecs
     .slice(0, 30)
     .map(
       (s) => `      <NameValueList>
-        <Name>${escapeXml(s.name.trim().slice(0, 40))}</Name>
-        <Value>${escapeXml(s.value.trim().slice(0, 65))}</Value>
+        <Name>${escapeXml(s.name.slice(0, 40))}</Name>
+        <Value>${escapeXml(s.value.slice(0, 65))}</Value>
       </NameValueList>`
     )
     .join("\n");
@@ -4202,7 +4260,29 @@ export async function publishEbayFixedPriceListing(
 
   const safeDescHtml = (params.descriptionHtml || "").replace(/\]\]>/g, "]]&gt;");
 
-  const buildItemXml = (condId: number | null, includeBestOffer: boolean) => {
+  const buildProductDetailsXml = (ids: {
+    isbn: string;
+    upc: string;
+    ean: string;
+  }) => {
+    const inner: string[] = [];
+    if (ids.isbn) inner.push(`      <ISBN>${escapeXml(ids.isbn.slice(0, 65))}</ISBN>`);
+    if (ids.upc) inner.push(`      <UPC>${escapeXml(ids.upc.slice(0, 65))}</UPC>`);
+    if (ids.ean) inner.push(`      <EAN>${escapeXml(ids.ean.slice(0, 65))}</EAN>`);
+    if (prodBrand && prodMpn) {
+      inner.push(
+        `      <BrandMPN>\n        <Brand>${escapeXml(prodBrand)}</Brand>\n        <MPN>${escapeXml(prodMpn)}</MPN>\n      </BrandMPN>`
+      );
+    }
+    if (inner.length === 0) return "";
+    return `<ProductListingDetails>\n${inner.join("\n")}\n    </ProductListingDetails>`;
+  };
+
+  const buildItemXml = (
+    condId: number | null,
+    includeBestOffer: boolean,
+    prodIds: { isbn: string; upc: string; ean: string }
+  ) => {
     const condXml =
       condId !== null ? `<ConditionID>${condId}</ConditionID>` : "";
     const condDescXml =
@@ -4211,6 +4291,7 @@ export async function publishEbayFixedPriceListing(
       condId !== 1000
         ? `<ConditionDescription>${escapeXml(params.conditionDescription.trim().slice(0, 1000))}</ConditionDescription>`
         : "";
+    const prodDetailsXml = buildProductDetailsXml(prodIds);
     return `<Item>
     <Title>${escapeXml(cleanTitle)}</Title>
     <SKU>${escapeXml(cleanSku)}</SKU>
@@ -4234,6 +4315,7 @@ export async function publishEbayFixedPriceListing(
     <PictureDetails>
 ${picXml}
     </PictureDetails>
+    ${prodDetailsXml}
     ${specXml ? `<ItemSpecifics>\n${specXml}\n    </ItemSpecifics>` : ""}
     <ShippingPackageDetails>
       <MeasurementUnit>English</MeasurementUnit>
@@ -4291,22 +4373,54 @@ ${picXml}
   let includeBestOffer = true;
   let activeCond = candidateQueue[0];
   let condIndex = 0;
+  const activeProdIds = { isbn: prodIsbn, upc: prodUpc, ean: prodEan };
   let resXml = "";
 
-  for (let attempt = 0; attempt < 10; attempt++) {
+  for (let attempt = 0; attempt < 12; attempt++) {
     try {
       resXml = await ebayTradingRequest(
         "AddFixedPriceItem",
-        buildItemXml(activeCond.id, includeBestOffer)
+        buildItemXml(activeCond.id, includeBestOffer, activeProdIds)
       );
       break;
     } catch (addErr) {
+      const errMsg = addErr instanceof Error ? addErr.message : String(addErr);
       if (isBestOfferUnavailableError(addErr) && includeBestOffer) {
         console.warn(
           `[ebay] AddFixedPriceItem(${cleanSku}) hit Best Offer unavailable for category ${params.categoryId} — retrying without Best Offer:`,
           addErr
         );
         includeBestOffer = false;
+        continue;
+      }
+      if (
+        /\bisbn\b.*(?:missing|invalid|not valid|required)/i.test(errMsg) &&
+        activeProdIds.isbn !== "Does not apply"
+      ) {
+        console.warn(
+          `[ebay] AddFixedPriceItem(${cleanSku}) ISBN rejected/missing — retrying with ISBN="Does not apply"`
+        );
+        activeProdIds.isbn = "Does not apply";
+        continue;
+      }
+      if (
+        /\bupc\b.*(?:missing|invalid|not valid|required)/i.test(errMsg) &&
+        activeProdIds.upc !== "Does not apply"
+      ) {
+        console.warn(
+          `[ebay] AddFixedPriceItem(${cleanSku}) UPC rejected/missing — retrying with UPC="Does not apply"`
+        );
+        activeProdIds.upc = "Does not apply";
+        continue;
+      }
+      if (
+        /\bean\b.*(?:missing|invalid|not valid|required)/i.test(errMsg) &&
+        activeProdIds.ean !== "Does not apply"
+      ) {
+        console.warn(
+          `[ebay] AddFixedPriceItem(${cleanSku}) EAN rejected/missing — retrying with EAN="Does not apply"`
+        );
+        activeProdIds.ean = "Does not apply";
         continue;
       }
       if (isInvalidConditionError(addErr) && condIndex + 1 < candidateQueue.length) {
