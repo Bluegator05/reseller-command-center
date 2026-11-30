@@ -216,6 +216,7 @@ async function ebayRequest<T>(
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
       "Content-Language": "en-US",
+      "Accept-Language": "en-US",
       Accept: "application/json",
       ...(init.headers || {}),
     },
