@@ -4168,16 +4168,6 @@ export async function publishEbayFixedPriceListing(
     filteredSpecs.push({ name: rawName, value: rawVal });
   }
 
-  const specXml = filteredSpecs
-    .slice(0, 30)
-    .map(
-      (s) => `      <NameValueList>
-        <Name>${escapeXml(s.name.slice(0, 40))}</Name>
-        <Value>${escapeXml(s.value.slice(0, 65))}</Value>
-      </NameValueList>`
-    )
-    .join("\n");
-
   const chosenShippingProfileId = params.freeShipping
     ? sellerDefaults.freeShippingProfileId
     : sellerDefaults.calculatedShippingProfileId;
@@ -4278,10 +4268,22 @@ export async function publishEbayFixedPriceListing(
     return `<ProductListingDetails>\n${inner.join("\n")}\n    </ProductListingDetails>`;
   };
 
+  const buildSpecsXml = (specs: Array<{ name: string; value: string }>) =>
+    specs
+      .slice(0, 35)
+      .map(
+        (s) => `      <NameValueList>
+        <Name>${escapeXml(s.name.slice(0, 40))}</Name>
+        <Value>${escapeXml(s.value.slice(0, 65))}</Value>
+      </NameValueList>`
+      )
+      .join("\n");
+
   const buildItemXml = (
     condId: number | null,
     includeBestOffer: boolean,
-    prodIds: { isbn: string; upc: string; ean: string }
+    prodIds: { isbn: string; upc: string; ean: string },
+    specs: Array<{ name: string; value: string }>
   ) => {
     const condXml =
       condId !== null ? `<ConditionID>${condId}</ConditionID>` : "";
@@ -4292,6 +4294,7 @@ export async function publishEbayFixedPriceListing(
         ? `<ConditionDescription>${escapeXml(params.conditionDescription.trim().slice(0, 1000))}</ConditionDescription>`
         : "";
     const prodDetailsXml = buildProductDetailsXml(prodIds);
+    const dynamicSpecXml = buildSpecsXml(specs);
     return `<Item>
     <Title>${escapeXml(cleanTitle)}</Title>
     <SKU>${escapeXml(cleanSku)}</SKU>
@@ -4316,7 +4319,7 @@ export async function publishEbayFixedPriceListing(
 ${picXml}
     </PictureDetails>
     ${prodDetailsXml}
-    ${specXml ? `<ItemSpecifics>\n${specXml}\n    </ItemSpecifics>` : ""}
+    ${dynamicSpecXml ? `<ItemSpecifics>\n${dynamicSpecXml}\n    </ItemSpecifics>` : ""}
     <ShippingPackageDetails>
       <MeasurementUnit>English</MeasurementUnit>
       <PackageDepth unit="in">${hgt}</PackageDepth>
@@ -4374,13 +4377,102 @@ ${picXml}
   let activeCond = candidateQueue[0];
   let condIndex = 0;
   const activeProdIds = { isbn: prodIsbn, upc: prodUpc, ean: prodEan };
+  const activeSpecs = [...filteredSpecs];
+  const activeSpecKeys = new Set(activeSpecs.map((s) => s.name.toLowerCase()));
+  let cachedAspects: EbayTaxonomyAspect[] | null = null;
   let resXml = "";
+
+  const pickSafeFallbackAspectValue = (
+    aspectName: string,
+    aspectMeta?: EbayTaxonomyAspect
+  ): string | null => {
+    const key = aspectName.trim().toLowerCase();
+    const allowed = (aspectMeta?.aspectValues || [])
+      .map((v) => v.localizedValue?.trim() || "")
+      .filter(Boolean);
+    const matchAllowed = (candidates: string[]): string | null => {
+      for (const c of candidates) {
+        const hit = allowed.find((v) => v.toLowerCase() === c.toLowerCase());
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const isNewCond =
+      params.conditionChoice === "new_sealed" ||
+      params.conditionChoice === "new_opened";
+    const curatedMap: Record<string, string[]> = {
+      grade: ["Ungraded"],
+      certification: ["Uncertified"],
+      graded: ["No"],
+      quality: isNewCond
+        ? ["Mint Never Hinged/MNH", "Mint", "New"]
+        : ["Used", "Mint Never Hinged/MNH"],
+      "place of origin": [
+        /\b(usps|united states|u\.?s\.?a?\.?)\b/i.test(cleanTitle)
+          ? "United States"
+          : "Unknown",
+        "United States",
+      ],
+      "country/region of manufacture": ["Unknown", "United States"],
+      brand: ["Unbranded", "Does not apply"],
+      department: ["Unisex Adults", "Unisex"],
+      "size type": ["Regular"],
+      color: ["Multicolor", "Multi-Color"],
+      "cancellation type": ["Uncanceled", "Unknown"],
+      "year of issue": ["1991-2000", "2001-2010", "Unknown", "Assorted"],
+      denomination: ["32 Cent", "33 Cent", "Forever Stamp", "Assorted", "Various"],
+      topic: ["Historical Events", "History", "Cultures, Ethnicities", "Other"],
+      "modified item": ["No"],
+      "custom bundle": ["No"],
+      autographed: ["No"],
+      vintage: ["No"],
+      signed: ["No"],
+    };
+
+    const preferred = curatedMap[key];
+    if (preferred) {
+      if (allowed.length > 0) {
+        const matched = matchAllowed(preferred);
+        if (matched) return matched;
+      } else {
+        return preferred[0];
+      }
+    }
+
+    // Never fabricate factual clothing/shoe sizes if missing
+    if (/^(?:us |uk |eu )?size$|^waist size$|^inseam$|^shoe size$/i.test(key)) {
+      return null;
+    }
+
+    const neutralDefaults = [
+      "Ungraded",
+      "Uncertified",
+      "Unbranded",
+      "Does not apply",
+      "Not Specified",
+      "Unknown",
+      "Other",
+      "Assorted",
+      "Various",
+      "No",
+    ];
+    if (allowed.length > 0) {
+      const neutralHit = matchAllowed(neutralDefaults);
+      if (neutralHit) return neutralHit;
+    }
+    const mode = aspectMeta?.aspectConstraint?.aspectMode;
+    if (mode !== "SELECTION_ONLY") {
+      return "Does not apply";
+    }
+    return null;
+  };
 
   for (let attempt = 0; attempt < 12; attempt++) {
     try {
       resXml = await ebayTradingRequest(
         "AddFixedPriceItem",
-        buildItemXml(activeCond.id, includeBestOffer, activeProdIds)
+        buildItemXml(activeCond.id, includeBestOffer, activeProdIds, activeSpecs)
       );
       break;
     } catch (addErr) {
@@ -4422,6 +4514,38 @@ ${picXml}
         );
         activeProdIds.ean = "Does not apply";
         continue;
+      }
+      const missingAspects = [
+        ...new Set(
+          Array.from(
+            errMsg.matchAll(/The item specific\s+([^.]+?)\s+is missing/gi)
+          ).map((m) => m[1].trim())
+        ),
+      ].filter((name) => name && !activeSpecKeys.has(name.toLowerCase()));
+      if (missingAspects.length > 0) {
+        if (cachedAspects === null) {
+          cachedAspects = await fetchEbayCategoryAspects(params.categoryId);
+        }
+        let addedAny = false;
+        for (const aspName of missingAspects) {
+          const meta = cachedAspects.find(
+            (a) =>
+              a.localizedAspectName?.trim().toLowerCase() ===
+              aspName.toLowerCase()
+          );
+          const safeVal = pickSafeFallbackAspectValue(aspName, meta);
+          if (safeVal) {
+            const canonicalName = meta?.localizedAspectName?.trim() || aspName;
+            activeSpecs.push({ name: canonicalName, value: safeVal });
+            activeSpecKeys.add(canonicalName.toLowerCase());
+            activeSpecKeys.add(aspName.toLowerCase());
+            addedAny = true;
+            console.warn(
+              `[ebay] AddFixedPriceItem(${cleanSku}) auto-filled missing required specific ${canonicalName}="${safeVal}" for category ${params.categoryId}`
+            );
+          }
+        }
+        if (addedAny) continue;
       }
       if (isInvalidConditionError(addErr) && condIndex + 1 < candidateQueue.length) {
         const nextCond = candidateQueue[condIndex + 1];
