@@ -3949,24 +3949,31 @@ async function detectEbaySellerListingDefaults(
     useSellerProfiles: false,
   };
 
-  let targetSampleId = sampleItemId?.trim() || "";
-  if (!targetSampleId) {
-    try {
-      const activeXml = await ebayTradingRequest(
-        "GetMyeBaySelling",
-        `<ActiveList>
-          <Include>true</Include>
-          <Pagination><EntriesPerPage>1</EntriesPerPage><PageNumber>1</PageNumber></Pagination>
-        </ActiveList>
-        <OutputSelector>ActiveList.ItemArray.Item.ItemID</OutputSelector>`
-      );
-      targetSampleId = extractXmlTag(activeXml, "ItemID") || "";
-    } catch {
-      // ignore
+  const candidateIds: string[] = [];
+  if (sampleItemId?.trim() && /^\d+$/.test(sampleItemId.trim())) {
+    candidateIds.push(sampleItemId.trim());
+  }
+  try {
+    const activeXml = await ebayTradingRequest(
+      "GetMyeBaySelling",
+      `<ActiveList>
+        <Include>true</Include>
+        <Pagination><EntriesPerPage>8</EntriesPerPage><PageNumber>1</PageNumber></Pagination>
+      </ActiveList>
+      <OutputSelector>ActiveList.ItemArray.Item.ItemID</OutputSelector>`
+    );
+    for (const id of extractAllXmlTags(activeXml, "ItemID")) {
+      const clean = id.trim();
+      if (/^\d+$/.test(clean) && !candidateIds.includes(clean)) {
+        candidateIds.push(clean);
+      }
     }
+  } catch {
+    // ignore
   }
 
-  if (targetSampleId && /^\d+$/.test(targetSampleId)) {
+  let gotPostal = false;
+  for (const targetSampleId of candidateIds.slice(0, 6)) {
     try {
       const itemXml = await ebayTradingRequest(
         "GetItem",
@@ -3976,11 +3983,15 @@ async function detectEbaySellerListingDefaults(
         <OutputSelector>Item.DispatchTimeMax</OutputSelector>
         <OutputSelector>Item.SellerProfiles</OutputSelector>`
       );
-      const postal = extractXmlTag(itemXml, "PostalCode");
-      const loc = extractXmlTag(itemXml, "Location");
+      const rawPostal = (extractXmlTag(itemXml, "PostalCode") || "").trim();
+      const zip5 = rawPostal.match(/\b(\d{5})\b/)?.[1];
+      const loc = (extractXmlTag(itemXml, "Location") || "").trim();
       const dispatch = Number(extractXmlTag(itemXml, "DispatchTimeMax") || 0);
-      if (postal) defaults.postalCode = postal;
-      if (loc) defaults.location = loc;
+      if (zip5 && !gotPostal) {
+        defaults.postalCode = zip5;
+        gotPostal = true;
+      }
+      if (loc && defaults.location === "United States") defaults.location = loc;
       if (dispatch > 0 && dispatch <= 5) defaults.dispatchTimeMax = dispatch;
 
       const profilesBlock = extractXmlTag(itemXml, "SellerProfiles");
@@ -3995,16 +4006,24 @@ async function detectEbaySellerListingDefaults(
 
         if (payId && retId) {
           defaults.useSellerProfiles = true;
-          defaults.paymentProfileId = payId;
-          defaults.returnProfileId = retId;
+          if (!defaults.paymentProfileId) defaults.paymentProfileId = payId;
+          if (!defaults.returnProfileId) defaults.returnProfileId = retId;
           if (shipId && !shipName.includes("priority")) {
-            if (shipName.includes("free")) {
+            if (shipName.includes("free") && !defaults.freeShippingProfileId) {
               defaults.freeShippingProfileId = shipId;
-            } else {
+            } else if (!shipName.includes("free") && !defaults.calculatedShippingProfileId) {
               defaults.calculatedShippingProfileId = shipId;
             }
           }
         }
+      }
+
+      // Stop early once we have location + (either no business policies, or calculated shipping profile found)
+      if (
+        gotPostal &&
+        (!defaults.useSellerProfiles || Boolean(defaults.calculatedShippingProfileId))
+      ) {
+        break;
       }
     } catch (err) {
       console.warn("[ebay] Sample listing defaults check warning:", err);
@@ -4172,6 +4191,9 @@ export async function publishEbayFixedPriceListing(
     ? sellerDefaults.freeShippingProfileId
     : sellerDefaults.calculatedShippingProfileId;
 
+  const cleanOriginZip =
+    sellerDefaults.postalCode.match(/\b(\d{5})\b/)?.[1] || "75001";
+
   let policyOrShippingXml = "";
   if (
     sellerDefaults.useSellerProfiles &&
@@ -4192,6 +4214,7 @@ export async function publishEbayFixedPriceListing(
       </SellerShippingProfile>
     </SellerProfiles>`;
   } else if (params.freeShipping) {
+    // eBay Trading API uses `USPSParcel` as the ShippingService code for USPS Ground Advantage
     policyOrShippingXml = `
     <ReturnPolicy>
       <ReturnsAcceptedOption>ReturnsAccepted</ReturnsAcceptedOption>
@@ -4203,14 +4226,23 @@ export async function publishEbayFixedPriceListing(
       <ShippingType>Flat</ShippingType>
       <ShippingServiceOptions>
         <ShippingServicePriority>1</ShippingServicePriority>
-        <ShippingService>USPSGroundAdvantage</ShippingService>
+        <ShippingService>USPSParcel</ShippingService>
         <ShippingServiceCost currencyID="USD">0.00</ShippingServiceCost>
         <ShippingServiceAdditionalCost currencyID="USD">0.00</ShippingServiceAdditionalCost>
         <FreeShipping>true</FreeShipping>
       </ShippingServiceOptions>
     </ShippingDetails>`;
   } else {
-    // Default (99% of listings): Buyer Pays Calculated USPS Ground Advantage + UPS Ground (NO USPS Priority Mail!)
+    // Default: Buyer Pays Calculated USPS Ground Advantage (`USPSParcel` in eBay Trading API)
+    // + UPS Ground for 1lb+ packages (strictly NO USPS Priority Mail!)
+    const upsOptionXml =
+      totalOz >= 16
+        ? `
+      <ShippingServiceOptions>
+        <ShippingServicePriority>2</ShippingServicePriority>
+        <ShippingService>UPSGround</ShippingService>
+      </ShippingServiceOptions>`
+        : "";
     policyOrShippingXml = `
     <ReturnPolicy>
       <ReturnsAcceptedOption>ReturnsAccepted</ReturnsAcceptedOption>
@@ -4221,17 +4253,13 @@ export async function publishEbayFixedPriceListing(
     <ShippingDetails>
       <ShippingType>Calculated</ShippingType>
       <CalculatedShippingRate>
-        <OriginatingPostalCode>${escapeXml(sellerDefaults.postalCode)}</OriginatingPostalCode>
+        <OriginatingPostalCode>${escapeXml(cleanOriginZip)}</OriginatingPostalCode>
         <PackagingHandlingCosts currencyID="USD">0.00</PackagingHandlingCosts>
       </CalculatedShippingRate>
       <ShippingServiceOptions>
         <ShippingServicePriority>1</ShippingServicePriority>
-        <ShippingService>USPSGroundAdvantage</ShippingService>
-      </ShippingServiceOptions>
-      <ShippingServiceOptions>
-        <ShippingServicePriority>2</ShippingServicePriority>
-        <ShippingService>UPSGround</ShippingService>
-      </ShippingServiceOptions>
+        <ShippingService>USPSParcel</ShippingService>
+      </ShippingServiceOptions>${upsOptionXml}
     </ShippingDetails>`;
   }
 
