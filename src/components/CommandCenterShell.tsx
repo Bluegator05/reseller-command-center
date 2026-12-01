@@ -17,12 +17,14 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  PackageCheck,
   Send,
   Smartphone,
   Sparkles,
   Wand2,
   X,
 } from "lucide-react";
+import { AmazonSourcingPanel } from "./AmazonSourcingPanel";
 import { AnalyticsTaxPanel } from "./AnalyticsTaxPanel";
 import { BinAuditPanel } from "./BinAuditPanel";
 import { BuildRoadmapPanel } from "./BuildRoadmapPanel";
@@ -76,6 +78,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
     | "listing"
     | "offers"
     | "sourcing"
+    | "amazon_sourcing"
     | "bins"
     | "bulk_buys"
     | "extension"
@@ -1089,6 +1092,20 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           </button>
 
           <button
+            id="tab-amazon-sourcing"
+            type="button"
+            onClick={() => setActiveTab("amazon_sourcing")}
+            className={`w-full py-2 px-1 rounded-xl flex flex-col items-center gap-1 text-[10px] font-semibold transition cursor-pointer ${
+              activeTab === "amazon_sourcing"
+                ? "bg-[#FFF7ED] text-[#C2410C]"
+                : "text-[#5C606B] hover:bg-[#F2F6F4] hover:text-[#14151A]"
+            }`}
+          >
+            <PackageCheck className="w-4 h-4" />
+            <span>Amazon</span>
+          </button>
+
+          <button
             id="tab-bin-audit"
             type="button"
             onClick={() => setActiveTab("bins")}
@@ -1384,6 +1401,31 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
                 payload.initialStatus === "draft"
                   ? "Saved to Death Pile Backlog with COGS & shipping estimate."
                   : "Listed live in Active Inventory."
+              );
+            }}
+          />
+        ) : activeTab === "amazon_sourcing" ? (
+          <AmazonSourcingPanel
+            onSaveToInventory={async (payload: QuickAddItemRequest) => {
+              const res = await fetch("/api/inventory", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+              });
+              const result = (await res.json()) as {
+                item?: { sku?: string };
+                error?: string;
+              };
+              if (!res.ok) {
+                const errMsg = result.error || "Unknown error";
+                pushToast("error", "Failed to Save Item", errMsg);
+                throw new Error(errMsg);
+              }
+              await refreshInventory();
+              pushToast(
+                "success",
+                `${result.item?.sku || "Item"} Saved from Amazon Analyzer`,
+                "Saved to Draft Backlog with Amazon COGS, BSR, and profit breakdown."
               );
             }}
           />
