@@ -4793,6 +4793,16 @@ ${picXml}
     // Sell Inventory REST API rejects forward slashes in the {sku} path segment
     const restSku = cleanSku.replace(/[^a-zA-Z0-9._ -]/g, "-").slice(0, 50);
     const triedRestConds = new Set<string>();
+    const isPlaceholderBrandOrMpn = (v: string) =>
+      !v ||
+      /^(does\s*not\s*apply|n\/?a|none|unbranded|unknown|not\s*applicable|generic|no\s*brand)$/i.test(
+        v.trim()
+      );
+    // eBay's Sell Inventory REST /publish maps top-level product.brand + product.mpn
+    // to <BrandMPN> and rejects error 25002 if only one is provided or either is a placeholder.
+    // Brand & MPN are always still sent inside product.aspects.
+    let includeBrandMpn =
+      !isPlaceholderBrandOrMpn(prodBrand) && !isPlaceholderBrandOrMpn(prodMpn);
     let includeAutoDecline = floorVal > 0 && floorVal < Number(priceStr);
     let offerId = "";
 
@@ -4840,8 +4850,7 @@ ${picXml}
           title: cleanTitle,
           description: safeDescHtml,
           aspects: aspectsMap,
-          ...(prodBrand ? { brand: prodBrand } : {}),
-          ...(prodMpn ? { mpn: prodMpn } : {}),
+          ...(includeBrandMpn ? { brand: prodBrand, mpn: prodMpn } : {}),
           imageUrls: validUrls,
           ...(activeProdIds.isbn && activeProdIds.isbn !== "Does not apply"
             ? { isbn: [activeProdIds.isbn] }
@@ -5040,6 +5049,13 @@ ${picXml}
             `[ebay REST] publish(${restSku}) EAN rejected — retrying without EAN`
           );
           activeProdIds.ean = "";
+          continue;
+        }
+        if (/brandmpn/i.test(errMsg) && includeBrandMpn) {
+          console.warn(
+            `[ebay REST] publish(${restSku}) BrandMPN rejected — retrying with Brand/MPN in aspects only`
+          );
+          includeBrandMpn = false;
           continue;
         }
 
