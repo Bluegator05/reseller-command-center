@@ -1527,66 +1527,121 @@ async function scrapeSoldOrdersFromDom(marketplace) {
       });
     };
 
-    // Strategy 1: Poshmark My Sales (/order/sales) rows — matches /order/sales/<id>, /sales/<id>, or /order/<id>
+    // Strategy 1A: Poshmark My Sales (/order/sales) order links (24-hex OR alphanumeric order IDs)
     const orderLinks = Array.from(
       document.querySelectorAll(
-        'a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"]'
+        'a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"], a[href*="/sale/"]'
       )
     ).filter((a) => {
       const h = (a.getAttribute("href") || "").toLowerCase();
-      if (h.includes("/order/purchases") || h.includes("/purchases/")) return false;
-      return /[0-9a-f]{24}/i.test(h);
+      if (
+        h.includes("/order/purchases") ||
+        h.includes("/purchases/") ||
+        h.endsWith("/order/sales") ||
+        h.endsWith("/order/sales/") ||
+        h.includes("/help") ||
+        h.includes("/support")
+      ) {
+        return false;
+      }
+      return (
+        /[0-9a-f]{24}/i.test(h) ||
+        /\/(?:order\/sales|orders\/sales|order|sales|sale)\/[a-z0-9_-]{6,}/i.test(h)
+      );
     });
 
     for (const link of orderLinks) {
       const href = link.getAttribute("href") || "";
-      const idMatch = href.match(/([0-9a-f]{24})/i);
+      const idMatch =
+        href.match(/([0-9a-f]{24})/i) ||
+        href.match(/\/(?:order\/sales|orders\/sales|order|sales|sale)\/([a-z0-9_-]{6,})/i);
       const orderId = idMatch ? idMatch[1] : "";
       if (!orderId || seen.has(orderId)) continue;
 
-      let card =
-        link.closest('.order-item, .card, li, tr, article, [data-et-name*="order"]') ||
-        link.parentElement;
-      for (let up = 0; up < 4 && card && (card.innerText || "").trim().length < 20; up++) {
+      let card = link.parentElement;
+      for (let up = 0; up < 6 && card && card !== document.body; up++) {
+        const txt = (card.innerText || "").trim();
+        const rect = card.getBoundingClientRect();
+        if (txt.length >= 20 && rect.height >= 40 && rect.height <= 650) {
+          break;
+        }
         card = card.parentElement;
       }
-      const listingLink = card?.querySelector('a[href*="/listing/"]');
+      if (!card || card === document.body) card = link;
+      const listingLink = card.querySelector('a[href*="/listing/"]');
       const listingMatch = (listingLink?.getAttribute("href") || "").match(/([0-9a-f]{24})/i);
-      const imgSrcMatch = (
-        card?.querySelector('img[src*="/posts/"]')?.getAttribute("src") || ""
-      ).match(/\/posts\/\d{4}\/\d{2}\/\d{2}\/([0-9a-f]{24})/i);
+      const anyImg = card.querySelector("img");
+      const anyImgUrl =
+        anyImg?.currentSrc || anyImg?.getAttribute("src") || anyImg?.getAttribute("data-src") || "";
+      const imgSrcMatch = anyImgUrl.match(/\/posts\/(?:\d{4}\/\d{2}\/\d{2}\/)?([0-9a-f]{24})/i);
       const listingId = listingMatch?.[1] || imgSrcMatch?.[1] || null;
-      parsePoshmarkOrderCard(card || link, orderId, listingId);
+      parsePoshmarkOrderCard(card, orderId, listingId);
     }
 
-    // Strategy 1B: Vue click-handler rows on /order/sales (no <a href="/order/...">) — anchor on Cloudfront /posts/ thumbnails!
+    // Strategy 1B: Walk up from every non-icon product thumbnail on /order/sales (works even when Vue uses click handlers & any CDN URL)
     if (results.length === 0 && !pmUrl.includes("sold_out")) {
-      const postImgs = Array.from(document.querySelectorAll('img[src*="/posts/"]'));
-      for (const img of postImgs) {
-        const src = img.getAttribute("src") || "";
-        const postIdMatch = src.match(/\/posts\/\d{4}\/\d{2}\/\d{2}\/([0-9a-f]{24})/i);
+      const simpleHash = (str) => {
+        let h = 2166136261;
+        for (let i = 0; i < str.length; i++) {
+          h ^= str.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return (h >>> 0).toString(36);
+      };
+
+      const candidateImgs = Array.from(document.querySelectorAll("img")).filter((img) => {
+        const src = (
+          img.currentSrc ||
+          img.getAttribute("src") ||
+          img.getAttribute("data-src") ||
+          ""
+        ).toLowerCase();
+        if (!src || src.startsWith("data:")) return false;
+        if (/avatar|profile|logo|icon|badge|spinner|placeholder|users\//i.test(src)) return false;
+        const r = img.getBoundingClientRect();
+        const w = r.width || img.naturalWidth || img.width || 0;
+        const h = r.height || img.naturalHeight || img.height || 0;
+        return w >= 36 && h >= 36;
+      });
+
+      const seenCards = new Set();
+      for (const img of candidateImgs) {
+        const src =
+          img.currentSrc || img.getAttribute("src") || img.getAttribute("data-src") || "";
+        const postIdMatch = src.match(/\/posts\/(?:\d{4}\/\d{2}\/\d{2}\/)?([0-9a-f]{24})/i);
         const listingId = postIdMatch?.[1] || null;
 
-        let card =
-          img.closest('.order-item, .card, li, tr, article, [class*="order"], [data-et-name*="order"]') ||
-          img.parentElement;
-        for (let up = 0; up < 6 && card && card !== document.body; up++) {
+        let card = img.parentElement;
+        let bestCard = null;
+        for (let up = 0; up < 7 && card && card !== document.body; up++) {
           const txt = (card.innerText || "").trim();
-          const hasPrice = /\$\s*\d/.test(txt);
           const rect = card.getBoundingClientRect();
-          if (hasPrice && txt.length >= 16 && rect.height >= 45 && rect.height <= 420) {
+          if (rect.height > 700) break;
+          const hasSignal =
+            /\$\s*\d/.test(txt) ||
+            /\b(order\s+placed|delivered|shipped|pending|earnings|sold|in\s+transit|cancelled|canceled|awaiting)\b/i.test(
+              txt
+            );
+          if (hasSignal && txt.length >= 12 && rect.height >= 40) {
+            bestCard = card;
             break;
           }
           card = card.parentElement;
         }
-        if (!card || card === document.body) continue;
+        if (!bestCard || seenCards.has(bestCard)) continue;
+        seenCards.add(bestCard);
 
-        const htmlIdMatch =
-          (card.innerHTML || "").match(/(?:order[_-]?id|\/order\/sales\/|\/order\/)[^0-9a-f]{0,8}([0-9a-f]{24})/i) ||
-          (listingId ? [null, listingId] : null);
-        const orderId = htmlIdMatch?.[1] || listingId;
-        if (!orderId) continue;
-        parsePoshmarkOrderCard(card, orderId, listingId);
+        const html = bestCard.innerHTML || "";
+        const text = (bestCard.innerText || "").trim();
+        const htmlOrderMatch =
+          html.match(/(?:order[_-]?id|\/order\/sales\/|\/order\/)[^0-9a-f]{0,8}([0-9a-f]{24})/i) ||
+          html.match(/([0-9a-f]{24})/i) ||
+          text.match(/\border\s*#?\s*([a-z0-9-]{6,24})/i);
+        const orderId =
+          htmlOrderMatch?.[1] ||
+          listingId ||
+          `PM-${simpleHash(text.slice(0, 120))}`;
+        parsePoshmarkOrderCard(bestCard, orderId, listingId);
       }
     }
 
@@ -2233,12 +2288,35 @@ async function importMarketplaceSales(marketplace, options = {}) {
     if (background) {
       return { ok: true, marketplace, scannedCount: 0, importedCount: 0, delistedCount: 0 };
     }
+    let diagSuffix = "";
+    try {
+      const diagRes = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        func: () => {
+          const links = Array.from(document.querySelectorAll("a[href]"))
+            .map((a) => a.getAttribute("href") || "")
+            .filter((h) => /order|sale|listing/i.test(h))
+            .slice(0, 4);
+          const imgs = Array.from(document.querySelectorAll("img"))
+            .map((i) => i.currentSrc || i.getAttribute("src") || "")
+            .filter((s) => s && !s.startsWith("data:"))
+            .slice(0, 2);
+          return `URL=${window.location.href} | links=${links.join(", ") || "none"} | imgs=${imgs.length}`;
+        },
+      });
+      if (diagRes?.[0]?.result) {
+        diagSuffix = ` [${diagRes[0].result}]`;
+      }
+    } catch {
+      // ignore
+    }
     const emptyMsg =
-      marketplace === "poshmark"
+      (marketplace === "poshmark"
         ? "No Poshmark sold orders detected on this page. Make sure you are signed into Poshmark on My Sales (/order/sales) and try again."
         : marketplace === "mercari"
           ? "No Mercari sold orders detected. Make sure you are signed into Mercari (My listings → Sold → Complete) and try again."
-          : "No Etsy sold orders detected. Make sure you are signed into Etsy Shop Manager (Orders & Shipping) and try again.";
+          : "No Etsy sold orders detected. Make sure you are signed into Etsy Shop Manager (Orders & Shipping) and try again.") +
+      diagSuffix;
     await showSalesHudOnTab(
       targetTab.id,
       `RCC · 0 ${marketplace.toUpperCase()} Sales Detected`,
