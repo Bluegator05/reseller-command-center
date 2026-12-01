@@ -4852,15 +4852,9 @@ ${picXml}
           aspects: aspectsMap,
           ...(includeBrandMpn ? { brand: prodBrand, mpn: prodMpn } : {}),
           imageUrls: validUrls,
-          ...(activeProdIds.isbn && activeProdIds.isbn !== "Does not apply"
-            ? { isbn: [activeProdIds.isbn] }
-            : {}),
-          ...(activeProdIds.upc && activeProdIds.upc !== "Does not apply"
-            ? { upc: [activeProdIds.upc] }
-            : {}),
-          ...(activeProdIds.ean && activeProdIds.ean !== "Does not apply"
-            ? { ean: [activeProdIds.ean] }
-            : {}),
+          ...(activeProdIds.isbn ? { isbn: [activeProdIds.isbn] } : {}),
+          ...(activeProdIds.upc ? { upc: [activeProdIds.upc] } : {}),
+          ...(activeProdIds.ean ? { ean: [activeProdIds.ean] } : {}),
         },
       };
 
@@ -5014,41 +5008,41 @@ ${picXml}
           continue;
         }
 
-        // Self-heal 3: Invalid ISBN / UPC / EAN format rejected by REST validator
+        // Self-heal 3: Missing or invalid ISBN / UPC / EAN -> retry with "Does not apply"
         if (
           /\bisbn\b.*(?:missing|invalid|not valid|required|format)/i.test(
             errMsg
           ) &&
-          activeProdIds.isbn
+          activeProdIds.isbn !== "Does not apply"
         ) {
           console.warn(
-            `[ebay REST] publish(${restSku}) ISBN rejected — retrying without ISBN`
+            `[ebay REST] publish(${restSku}) ISBN missing/rejected — retrying with isbn=["Does not apply"]`
           );
-          activeProdIds.isbn = "";
+          activeProdIds.isbn = "Does not apply";
           continue;
         }
         if (
           /\bupc\b.*(?:missing|invalid|not valid|required|format)/i.test(
             errMsg
           ) &&
-          activeProdIds.upc
+          activeProdIds.upc !== "Does not apply"
         ) {
           console.warn(
-            `[ebay REST] publish(${restSku}) UPC rejected — retrying without UPC`
+            `[ebay REST] publish(${restSku}) UPC missing/rejected — retrying with upc=["Does not apply"]`
           );
-          activeProdIds.upc = "";
+          activeProdIds.upc = "Does not apply";
           continue;
         }
         if (
           /\bean\b.*(?:missing|invalid|not valid|required|format)/i.test(
             errMsg
           ) &&
-          activeProdIds.ean
+          activeProdIds.ean !== "Does not apply"
         ) {
           console.warn(
-            `[ebay REST] publish(${restSku}) EAN rejected — retrying without EAN`
+            `[ebay REST] publish(${restSku}) EAN missing/rejected — retrying with ean=["Does not apply"]`
           );
-          activeProdIds.ean = "";
+          activeProdIds.ean = "Does not apply";
           continue;
         }
         if (/brandmpn/i.test(errMsg) && includeBrandMpn) {
