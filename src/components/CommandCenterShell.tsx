@@ -1959,6 +1959,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           <ExtensionQueuePanel
             jobs={data.extensionJobs}
             recentJobs={data.recentJobs}
+            activeItemIds={data.items.map((i) => i.item_id)}
             isLive={isLiveMode}
             onUpdateJobStatus={handleUpdateExtensionJob}
             onRefresh={refreshInventory}

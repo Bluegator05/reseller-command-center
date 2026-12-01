@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,6 +13,7 @@ import {
   Play,
   Puzzle,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -22,6 +23,7 @@ import type { ChannelJob, JobStatusType } from "@/lib/types";
 interface ExtensionQueuePanelProps {
   jobs: ChannelJob[];
   recentJobs?: ChannelJob[];
+  activeItemIds?: string[];
   isLive?: boolean;
   onUpdateJobStatus: (params: {
     jobId: string;
@@ -73,6 +75,7 @@ function getActionLabel(job: ChannelJob): string {
 export function ExtensionQueuePanel({
   jobs,
   recentJobs = [],
+  activeItemIds = [],
   isLive = false,
   onUpdateJobStatus,
   onDeleteJob,
@@ -82,8 +85,16 @@ export function ExtensionQueuePanel({
   const [delistLog, setDelistLog] = useState<ChannelJob[]>([]);
   const [loadingDelistLog, setLoadingDelistLog] = useState(true);
   const [cancellingDelists, setCancellingDelists] = useState(false);
+  const [requeuingPoshmark, setRequeuingPoshmark] = useState(false);
+  const [relistProgress, setRelistProgress] = useState<string | null>(null);
+  const [relistingSingleId, setRelistingSingleId] = useState<string | null>(null);
   const [cancelNotice, setCancelNotice] = useState<string | null>(null);
   const [copiedLog, setCopiedLog] = useState(false);
+
+  const activeItemIdSet = useMemo(
+    () => new Set(activeItemIds),
+    [activeItemIds]
+  );
 
   const loadDelistLog = useCallback(async () => {
     setLoadingDelistLog(true);
@@ -148,6 +159,121 @@ export function ExtensionQueuePanel({
       );
     } finally {
       setCancellingDelists(false);
+    }
+  };
+
+  // Active inventory items whose Poshmark listing was delisted in the log (automatically excludes truly sold items)
+  const recoverablePoshmarkItemIds = useMemo(() => {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const j of delistLog) {
+      if (j.marketplace !== "poshmark" || j.status !== "completed") continue;
+      if (activeItemIdSet.size > 0 && !activeItemIdSet.has(j.item_id)) continue;
+      if (seen.has(j.item_id)) continue;
+      seen.add(j.item_id);
+      ids.push(j.item_id);
+    }
+    return ids;
+  }, [delistLog, activeItemIdSet]);
+
+  const handleRequeueAllPoshmark = async () => {
+    if (recoverablePoshmarkItemIds.length === 0) {
+      setCancelNotice(
+        "No active delisted Poshmark listings found in the log to re-queue."
+      );
+      return;
+    }
+    const ok = window.confirm(
+      `Re-queue ${recoverablePoshmarkItemIds.length} currently active item${recoverablePoshmarkItemIds.length === 1 ? "" : "s"} to be re-posted on Poshmark via Auto-Pilot?\n\n(Genuinely sold items are automatically skipped, and items already active or queued on Poshmark are skipped.)`
+    );
+    if (!ok) return;
+
+    setRequeuingPoshmark(true);
+    setCancelNotice(null);
+    let totalQueued = 0;
+    let totalSkipped = 0;
+    try {
+      const batchSize = 8;
+      for (let i = 0; i < recoverablePoshmarkItemIds.length; i += batchSize) {
+        const batch = recoverablePoshmarkItemIds.slice(i, i + batchSize);
+        setRelistProgress(
+          `Re-queuing ${Math.min(i + batch.length, recoverablePoshmarkItemIds.length)} / ${recoverablePoshmarkItemIds.length}...`
+        );
+        const res = await fetch("/api/extension/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemIds: batch,
+            marketplace: "poshmark",
+            action: "create",
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as {
+            jobs?: unknown[];
+            skippedAlreadyListed?: number;
+            skippedAlreadyQueued?: number;
+            skippedPolicyBlocked?: number;
+          };
+          totalQueued += Array.isArray(data.jobs) ? data.jobs.length : 0;
+          totalSkipped +=
+            Number(data.skippedAlreadyListed || 0) +
+            Number(data.skippedAlreadyQueued || 0) +
+            Number(data.skippedPolicyBlocked || 0);
+        }
+      }
+      setCancelNotice(
+        `Re-queued ${totalQueued} Poshmark listing${totalQueued === 1 ? "" : "s"} for Auto-Pilot${totalSkipped > 0 ? ` (${totalSkipped} already active/queued/blocked skipped)` : ""}. Make sure Extension v1.1.14 is loaded before turning Auto-Pilot on.`
+      );
+      if (onRefresh) await onRefresh();
+    } catch (err) {
+      setCancelNotice(
+        err instanceof Error ? err.message : "Failed to re-queue Poshmark items."
+      );
+    } finally {
+      setRelistProgress(null);
+      setRequeuingPoshmark(false);
+    }
+  };
+
+  const handleRequeueSingle = async (job: ChannelJob) => {
+    if (
+      job.marketplace !== "poshmark" &&
+      job.marketplace !== "mercari" &&
+      job.marketplace !== "facebook"
+    ) {
+      return;
+    }
+    setRelistingSingleId(job.id);
+    setCancelNotice(null);
+    try {
+      const res = await fetch("/api/extension/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          itemId: job.item_id,
+          marketplace: job.marketplace,
+          action: "create",
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        jobs?: unknown[];
+      };
+      if (!res.ok) {
+        setCancelNotice(data.error || `Could not re-queue ${job.item_sku || "item"}.`);
+      } else {
+        setCancelNotice(
+          `Re-queued ${job.item_sku || job.item_title || "item"} to be re-listed on ${job.marketplace.toUpperCase()}.`
+        );
+        if (onRefresh) await onRefresh();
+      }
+    } catch (err) {
+      setCancelNotice(
+        err instanceof Error ? err.message : "Failed to re-queue listing."
+      );
+    } finally {
+      setRelistingSingleId(null);
     }
   };
 
@@ -361,6 +487,22 @@ export function ExtensionQueuePanel({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {recoverablePoshmarkItemIds.length > 0 && (
+              <button
+                type="button"
+                disabled={requeuingPoshmark}
+                onClick={handleRequeueAllPoshmark}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] disabled:opacity-50 cursor-pointer"
+              >
+                {requeuingPoshmark ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3 h-3" />
+                )}
+                {relistProgress ||
+                  `Re-Queue Delisted Poshmark (${recoverablePoshmarkItemIds.length})`}
+              </button>
+            )}
             <button
               type="button"
               onClick={loadDelistLog}
@@ -409,6 +551,12 @@ export function ExtensionQueuePanel({
               const extId = String(p.externalListingId || "");
               const isDone = job.status === "completed";
               const isFailed = job.status === "failed";
+              const canRequeue =
+                isDone &&
+                (job.marketplace === "poshmark" ||
+                  job.marketplace === "mercari" ||
+                  job.marketplace === "facebook") &&
+                (activeItemIdSet.size === 0 || activeItemIdSet.has(job.item_id));
               return (
                 <div
                   key={job.id}
@@ -459,9 +607,26 @@ export function ExtensionQueuePanel({
                       )}
                     </div>
                   </div>
-                  <span className="text-[11px] font-mono text-[#5C606B] shrink-0">
-                    {formatTime(job.completed_at || job.created_at)}
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {canRequeue && (
+                      <button
+                        type="button"
+                        disabled={relistingSingleId === job.id || requeuingPoshmark}
+                        onClick={() => handleRequeueSingle(job)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-[#ECFDF5] border border-[#A7F3D0] text-[#0F766E] hover:bg-[#D1FAE5] disabled:opacity-50 cursor-pointer"
+                      >
+                        {relistingSingleId === job.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3 h-3" />
+                        )}
+                        Re-List
+                      </button>
+                    )}
+                    <span className="text-[11px] font-mono text-[#5C606B]">
+                      {formatTime(job.completed_at || job.created_at)}
+                    </span>
+                  </div>
                 </div>
               );
             })}
