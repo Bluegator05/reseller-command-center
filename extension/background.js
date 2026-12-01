@@ -1441,15 +1441,39 @@ async function scrapeSoldOrdersFromDom(marketplace) {
 
   if (marketplace === "poshmark") {
     const pmUrl = window.location.href.toLowerCase();
-    if (!pmUrl.includes("/order/sales") && !pmUrl.includes("sold_out")) {
+    const isPmSoldPage =
+      pmUrl.includes("/order/sales") ||
+      pmUrl.includes("/orders/sales") ||
+      pmUrl.includes("/my-sales") ||
+      pmUrl.includes("sold_out");
+    if (!isPmSoldPage) {
       return [];
     }
-    await autoScrollAll('a[href*="/order/sales/"], a[href*="/listing/"]');
 
-    // Strategy 1: Poshmark /order/sales rows
+    // Wait up to 6s for Poshmark's Vue app to render order cards after initial load
+    const pmOrderSelector =
+      'a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"], a[href*="/listing/"]';
+    const pmWaitStart = Date.now();
+    while (Date.now() - pmWaitStart < 6000) {
+      const hasOrders = Array.from(
+        document.querySelectorAll('a[href*="/order/"], a[href*="/sales/"]')
+      ).some((a) => /[0-9a-f]{24}/i.test(a.getAttribute("href") || ""));
+      if (hasOrders) break;
+      await sleep(350);
+    }
+
+    await autoScrollAll(pmOrderSelector);
+
+    // Strategy 1: Poshmark My Sales (/order/sales) rows — matches /order/sales/<id>, /sales/<id>, or /order/<id>
     const orderLinks = Array.from(
-      document.querySelectorAll('a[href*="/order/sales/"], a[href*="/sales/"]')
-    ).filter((a) => /[0-9a-f]{24}/i.test(a.getAttribute("href") || ""));
+      document.querySelectorAll(
+        'a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"]'
+      )
+    ).filter((a) => {
+      const h = (a.getAttribute("href") || "").toLowerCase();
+      if (h.includes("/order/purchases") || h.includes("/purchases/")) return false;
+      return /[0-9a-f]{24}/i.test(h);
+    });
 
     for (const link of orderLinks) {
       const href = link.getAttribute("href") || "";

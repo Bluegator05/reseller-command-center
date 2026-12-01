@@ -575,38 +575,26 @@ export async function POST(request: Request) {
       }
 
       // Also mark parent inventory_items as sold if no other active listing remains
-      const freshPaidIds = [
-        ...new Set(
-          newRows
-            .filter(
-              (r) =>
-                r.fulfillment_status !== "unpaid" &&
-                r.fulfillment_status !== "returned"
-            )
-            .map((r) => r.item_id)
-        ),
-      ];
-      if (freshPaidIds.length > 0) {
-        const otherActiveIds = new Set<string>();
-        for (let i = 0; i < freshPaidIds.length; i += 100) {
-          const { data: stillActive } = await supabase
-            .from("marketplace_listings")
-            .select("item_id")
-            .in("item_id", freshPaidIds.slice(i, i + 100))
-            .neq("marketplace", marketplace)
-            .eq("status", "active");
-          for (const row of stillActive ?? []) {
-            if (row.item_id) otherActiveIds.add(String(row.item_id));
-          }
+      // (covers both newly imported sales AND previously imported sales whose item stayed Active)
+      const otherActiveIds = new Set<string>();
+      for (let i = 0; i < paidSoldItemIds.length; i += 100) {
+        const { data: stillActive } = await supabase
+          .from("marketplace_listings")
+          .select("item_id")
+          .in("item_id", paidSoldItemIds.slice(i, i + 100))
+          .neq("marketplace", marketplace)
+          .eq("status", "active");
+        for (const row of stillActive ?? []) {
+          if (row.item_id) otherActiveIds.add(String(row.item_id));
         }
-        const markSoldInvIds = freshPaidIds.filter((id) => !otherActiveIds.has(id));
-        for (let i = 0; i < markSoldInvIds.length; i += 100) {
-          await supabase
-            .from("inventory_items")
-            .update({ status: "sold", updated_at: nowIso })
-            .in("id", markSoldInvIds.slice(i, i + 100))
-            .eq("status", "active");
-        }
+      }
+      const markSoldInvIds = paidSoldItemIds.filter((id) => !otherActiveIds.has(id));
+      for (let i = 0; i < markSoldInvIds.length; i += 100) {
+        await supabase
+          .from("inventory_items")
+          .update({ status: "sold", updated_at: nowIso })
+          .in("id", markSoldInvIds.slice(i, i + 100))
+          .eq("status", "active");
       }
     }
 
