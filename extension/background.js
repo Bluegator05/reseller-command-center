@@ -1420,6 +1420,10 @@ async function scrapeSoldOrdersFromDom(marketplace) {
   }
 
   if (marketplace === "poshmark") {
+    const pmUrl = window.location.href.toLowerCase();
+    if (!pmUrl.includes("/order/sales") && !pmUrl.includes("sold_out")) {
+      return [];
+    }
     await autoScrollAll('a[href*="/order/sales/"], a[href*="/listing/"]');
 
     // Strategy 1: Poshmark /order/sales rows
@@ -1498,7 +1502,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
     }
 
     // Strategy 2: Fallback if user is on Sold Closet (?availability=sold_out)
-    if (results.length === 0) {
+    if (results.length === 0 && pmUrl.includes("sold_out")) {
       const listingLinks = Array.from(document.querySelectorAll('a[href*="/listing/"]'));
       for (const link of listingLinks) {
         const href = link.getAttribute("href") || "";
@@ -1555,6 +1559,19 @@ async function scrapeSoldOrdersFromDom(marketplace) {
       return m ? m[1] : null;
     };
 
+    const isConfirmedMercariSoldUrl = (href) => {
+      const u = String(href || window.location.href || "").toLowerCase();
+      if (u.includes("/active") || u.includes("/draft") || u.includes("/inactive")) {
+        return false;
+      }
+      return (
+        u.includes("/completed") ||
+        u.includes("/complete") ||
+        u.includes("/in_progress") ||
+        u.includes("/sold")
+      );
+    };
+
     const clickSoldNavItem = async (labelRegex) => {
       const navCandidates = Array.from(
         document.querySelectorAll('a, button, [role="button"], li, div')
@@ -1572,13 +1589,30 @@ async function scrapeSoldOrdersFromDom(marketplace) {
       );
       const target = navCandidates[0];
       if (!target) return false;
+      const beforeUrl = window.location.href;
       target.click();
-      await sleep(2000);
-      return true;
+      // Strictly wait up to 5s for the URL to actually navigate to a confirmed Sold view!
+      const startWait = Date.now();
+      while (Date.now() - startWait < 5000) {
+        await sleep(300);
+        if (isConfirmedMercariSoldUrl(window.location.href) && window.location.href !== beforeUrl) {
+          await sleep(1200);
+          return true;
+        }
+      }
+      return isConfirmedMercariSoldUrl(window.location.href);
     };
 
     const scrapeCurrentMercariView = async (defaultStatus) => {
+      // CRITICAL SAFETY GUARD: NEVER scrape Mercari /active or /draft pages as sold orders!
+      if (!isConfirmedMercariSoldUrl(window.location.href)) {
+        return;
+      }
+
       await autoScrollAll('a[href*="m"], img[src*="mercdn"]');
+      if (!isConfirmedMercariSoldUrl(window.location.href)) {
+        return;
+      }
       const candidates = [];
 
       // 1. Anchors containing Mercari item/order ID
@@ -1611,6 +1645,13 @@ async function scrapeSoldOrdersFromDom(marketplace) {
       for (const item of candidates) {
         if (!item.id || seen.has(item.id)) continue;
         const rowText = (item.row?.innerText || "").trim();
+        // Extra active-listing row guard: skip rows with active listing controls ("Promote" / "Deactivate")
+        if (
+          /\b(promote|deactivate|send offer to likers|boost)\b/i.test(rowText) &&
+          !/\b(sold|completed|order status|in progress|ship by|delivered)\b/i.test(rowText)
+        ) {
+          continue;
+        }
         const linkText = (item.link?.innerText || item.link?.textContent || "").trim();
         const rowImg = item.img || item.row?.querySelector("img");
         const imgAlt = (rowImg?.getAttribute("alt") || "").trim();
@@ -1679,24 +1720,26 @@ async function scrapeSoldOrdersFromDom(marketplace) {
     };
 
     const currentUrl = window.location.href.toLowerCase();
-    const alreadyOnSoldView =
-      currentUrl.includes("/completed") ||
-      currentUrl.includes("/complete") ||
-      currentUrl.includes("/in_progress") ||
-      currentUrl.includes("/sold");
+    const alreadyOnSoldView = isConfirmedMercariSoldUrl(currentUrl);
 
     if (alreadyOnSoldView) {
       await scrapeCurrentMercariView(
         currentUrl.includes("in_progress") ? "to_ship" : "shipped"
       );
+      // If started on /completed, also check /in_progress via sidebar if available
+      if (!currentUrl.includes("in_progress")) {
+        const clickedInProgress = await clickSoldNavItem(/^in progress\b/i);
+        if (clickedInProgress && window.location.href.toLowerCase().includes("in_progress")) {
+          await scrapeCurrentMercariView("to_ship");
+        }
+      }
     } else {
-      // Starting on /mypage/listings/active/ -> click "Complete" under Sold, then "In progress"
       const clickedComplete = await clickSoldNavItem(/^complete\b/i);
-      if (clickedComplete) {
+      if (clickedComplete && isConfirmedMercariSoldUrl(window.location.href)) {
         await scrapeCurrentMercariView("shipped");
       }
       const clickedInProgress = await clickSoldNavItem(/^in progress\b/i);
-      if (clickedInProgress) {
+      if (clickedInProgress && isConfirmedMercariSoldUrl(window.location.href)) {
         await scrapeCurrentMercariView("to_ship");
       }
     }
@@ -2019,7 +2062,7 @@ async function importMarketplaceSales(marketplace, options = {}) {
       marketplace === "poshmark"
         ? "https://poshmark.com/order/sales"
         : marketplace === "mercari"
-          ? "https://www.mercari.com/mypage/listings/active/"
+          ? "https://www.mercari.com/mypage/listings/completed/"
           : "https://www.etsy.com/your/orders/sold";
     const created = await chrome.tabs.create({ url: startUrl, active: !background });
     createdTempTab = background;

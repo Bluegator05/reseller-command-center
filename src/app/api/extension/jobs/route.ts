@@ -831,16 +831,47 @@ export async function PATCH(request: Request) {
  */
 export async function DELETE(request: Request) {
   const { searchParams } = new URL(request.url);
+  const cancelPendingDelists =
+    searchParams.get("cancelPendingDelists") === "true";
   const jobId = searchParams.get("id")?.trim();
+
+  const supabase = getSupabaseServerClient();
+  const useLive = Boolean(supabase && isSupabaseConfigured());
+
+  if (cancelPendingDelists) {
+    if (useLive && supabase) {
+      const { data, error } = await supabase
+        .from("channel_jobs")
+        .delete()
+        .eq("action", "delist")
+        .in("status", ["pending", "processing", "needs_user_confirm"])
+        .select("id");
+      if (error) {
+        return NextResponse.json(
+          { error: error.message },
+          { status: 400, headers: CORS_HEADERS }
+        );
+      }
+      return NextResponse.json(
+        {
+          mode: "live",
+          cancelledCount: (data ?? []).length,
+        },
+        { headers: CORS_HEADERS }
+      );
+    }
+    return NextResponse.json(
+      { mode: "demo", cancelledCount: 0 },
+      { headers: CORS_HEADERS }
+    );
+  }
+
   if (!jobId) {
     return NextResponse.json(
       { error: "Missing required id query parameter" },
       { status: 400, headers: CORS_HEADERS }
     );
   }
-
-  const supabase = getSupabaseServerClient();
-  const useLive = Boolean(supabase && isSupabaseConfigured());
 
   if (useLive && supabase) {
     const { error } = await supabase

@@ -644,29 +644,38 @@ export async function POST(request: Request) {
     }
 
     // 5. Anti-Double-Sell Cascade (ONLY when explicitly enabled for live sale watch,
-    //    and strictly limited to brand-new paid sales from the past 7 days!)
+    //    strictly limited to brand-new paid sales from the past 7 days, with mass-delist circuit breaker!)
     const delistedCount = { total: 0 };
     if (cascadeDelist && newSalesPayloads.length > 0) {
       const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
       const lineByOrderId = new Map(orders.map((o) => [o.externalOrderId, o]));
-      for (const row of newSalesPayloads) {
+      const eligibleCascadeRows = newSalesPayloads.filter((row) => {
         if (
           row.fulfillment_status === "unpaid" ||
           row.fulfillment_status === "returned"
         ) {
-          continue;
+          return false;
         }
         const soldMs = Date.parse(row.sold_at);
-        if (!Number.isNaN(soldMs) && soldMs < sevenDaysAgoMs) continue;
-        const orig = lineByOrderId.get(row.external_order_id);
-        const cascaded = await cascadeDelistOtherChannelsForSoldItem({
-          itemId: row.item_id,
-          soldOnMarketplace: "ebay",
-          externalOrderId: row.external_order_id,
-          sku: orig?.sku,
-          title: orig?.title,
-        });
-        delistedCount.total += cascaded.length;
+        if (Number.isNaN(soldMs) || soldMs < sevenDaysAgoMs) return false;
+        return true;
+      });
+      if (eligibleCascadeRows.length > 8) {
+        console.error(
+          `[sync-sales SAFETY BREAKER] Skipped auto-delist cascade for ${eligibleCascadeRows.length} orders in a single background check (>8 threshold).`
+        );
+      } else {
+        for (const row of eligibleCascadeRows) {
+          const orig = lineByOrderId.get(row.external_order_id);
+          const cascaded = await cascadeDelistOtherChannelsForSoldItem({
+            itemId: row.item_id,
+            soldOnMarketplace: "ebay",
+            externalOrderId: row.external_order_id,
+            sku: orig?.sku,
+            title: orig?.title,
+          });
+          delistedCount.total += cascaded.length;
+        }
       }
     }
 

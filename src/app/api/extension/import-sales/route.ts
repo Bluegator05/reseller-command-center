@@ -176,6 +176,40 @@ export async function POST(request: Request) {
       if ((data ?? []).length < 1000) break;
     }
 
+    // SAFETY CIRCUIT BREAKER for background 10-min Sale Watch (`cascadeDelist: true`):
+    // If a marketplace DOM scraper accidentally stays on an Active Listings page (e.g. Mercari /active)
+    // instead of Sold Orders, it will send dozens of "new" items with missing soldAt dates.
+    // Abort BEFORE inserting bogus sales_orders or triggering any cascade delists!
+    if (body.cascadeDelist) {
+      const candidateNewSales = rawSales.filter((raw) => {
+        const extOrderId = String(raw.externalOrderId || "").trim();
+        const title = String(raw.title || "").trim();
+        return Boolean(extOrderId && title && !existingSales.has(extOrderId));
+      });
+      const undatedNewCount = candidateNewSales.filter(
+        (raw) => !raw.soldAt || Number.isNaN(Date.parse(String(raw.soldAt)))
+      ).length;
+      if (
+        candidateNewSales.length >= 6 ||
+        (candidateNewSales.length >= 3 && undatedNewCount === candidateNewSales.length)
+      ) {
+        console.error(
+          `[import-sales SAFETY BREAKER] Blocked suspicious background ${marketplace} batch: ${candidateNewSales.length} brand-new items (${undatedNewCount} without real soldAt date). Zero sales imported, zero items delisted.`
+        );
+        return NextResponse.json({
+          mode: "live",
+          marketplace,
+          importedCount: 0,
+          updatedCount: 0,
+          skippedCount: rawSales.length,
+          delistedCount: 0,
+          blockedByCircuitBreaker: true,
+          totalReceived: rawSales.length,
+          message: `Safety brake triggered: blocked ${candidateNewSales.length} unverified ${marketplace} items (${undatedNewCount} missing sale date) to prevent accidental mass delisting.`,
+        });
+      }
+    }
+
     // 2. Load existing inventory_items & marketplace_listings so sold items link to real SKUs/COGS
     const existingItems: Array<{
       id: string;
@@ -542,6 +576,7 @@ export async function POST(request: Request) {
     }
 
     // Anti-Double-Sell Cascade: ONLY for brand-new paid sales from the past 7 days
+    // WITH a verified real soldAt timestamp (never cascade-delist undated scraped rows!)
     let delistedCount = 0;
     if (body.cascadeDelist && newRows.length > 0) {
       const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
@@ -549,25 +584,39 @@ export async function POST(request: Request) {
       const rawByOrder = new Map(
         rawSales.map((s) => [String(s.externalOrderId || "").trim(), s])
       );
-      for (const row of newRows) {
+      const verifiedCascadeRows = newRows.filter((row) => {
         if (
           row.fulfillment_status === "unpaid" ||
           row.fulfillment_status === "returned"
         ) {
-          continue;
+          return false;
         }
-        const soldMs = Date.parse(row.sold_at);
-        if (!Number.isNaN(soldMs) && soldMs < sevenDaysAgoMs) continue;
-        const inv = itemById.get(row.item_id);
         const orig = rawByOrder.get(row.external_order_id);
-        const cascaded = await cascadeDelistOtherChannelsForSoldItem({
-          itemId: row.item_id,
-          soldOnMarketplace: marketplace,
-          externalOrderId: row.external_order_id,
-          sku: inv?.sku,
-          title: orig?.title,
-        });
-        delistedCount += cascaded.length;
+        // Must have a real parsed sale date from the marketplace page (active listings have no sale date!)
+        if (!orig?.soldAt || Number.isNaN(Date.parse(String(orig.soldAt)))) {
+          return false;
+        }
+        const soldMs = Date.parse(String(orig.soldAt));
+        if (Number.isNaN(soldMs) || soldMs < sevenDaysAgoMs) return false;
+        return true;
+      });
+      if (verifiedCascadeRows.length <= 5) {
+        for (const row of verifiedCascadeRows) {
+          const inv = itemById.get(row.item_id);
+          const orig = rawByOrder.get(row.external_order_id);
+          const cascaded = await cascadeDelistOtherChannelsForSoldItem({
+            itemId: row.item_id,
+            soldOnMarketplace: marketplace,
+            externalOrderId: row.external_order_id,
+            sku: inv?.sku,
+            title: orig?.title,
+          });
+          delistedCount += cascaded.length;
+        }
+      } else {
+        console.error(
+          `[import-sales SAFETY BREAKER] Skipped cascadeDelist for ${verifiedCascadeRows.length} ${marketplace} items (>5 threshold).`
+        );
       }
     }
 
