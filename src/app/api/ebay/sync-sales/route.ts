@@ -639,6 +639,43 @@ export async function POST(request: Request) {
               )
             );
           }
+        } else if (newSalesPayloads.length > 0) {
+          // Fallback when Trading API GetMyeBaySelling is unavailable (e.g. #518 quota):
+          // Immediately mark brand-new paid single-quantity sales as sold so they don't stay stuck Active!
+          const nowIso = new Date().toISOString();
+          const freshPaidIds = new Set(
+            newSalesPayloads
+              .filter(
+                (p) =>
+                  p.fulfillment_status !== "unpaid" &&
+                  p.fulfillment_status !== "returned"
+              )
+              .map((p) => p.item_id)
+          );
+          const fallbackSoldListingIds: string[] = [];
+          const fallbackSoldItemIds: string[] = [];
+          for (const cand of candidateActiveListings) {
+            if (!freshPaidIds.has(cand.itemId)) continue;
+            const qtyAvail = Number(cand.itemSpecifics.quantity_available ?? 1);
+            if (!Number.isFinite(qtyAvail) || qtyAvail <= 1) {
+              fallbackSoldListingIds.push(cand.listingId);
+              fallbackSoldItemIds.push(cand.itemId);
+            }
+          }
+          for (let i = 0; i < fallbackSoldListingIds.length; i += 100) {
+            await supabase
+              .from("marketplace_listings")
+              .update({ status: "sold", last_synced_at: nowIso })
+              .in("id", fallbackSoldListingIds.slice(i, i + 100));
+          }
+          const uniqueFallbackSold = [...new Set(fallbackSoldItemIds)];
+          for (let i = 0; i < uniqueFallbackSold.length; i += 100) {
+            await supabase
+              .from("inventory_items")
+              .update({ status: "sold", updated_at: nowIso })
+              .in("id", uniqueFallbackSold.slice(i, i + 100));
+          }
+          reconciledSoldCount = uniqueFallbackSold.length;
         }
       }
     }

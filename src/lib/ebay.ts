@@ -2988,7 +2988,8 @@ export async function fetchEbaySalesOrders(daysBack = 365): Promise<{
   try {
     const rawOrders: EbayFulfillmentOrder[] = [];
     const limit = 200;
-    const filter = `creationdate:[${startIso}..${endIso}]`;
+    // Open upper bound prevents minor clock skew from missing orders placed moments ago
+    const filter = `creationdate:[${startIso}..]`;
 
     for (let page = 0; page < 10; page++) {
       const offset = page * limit;

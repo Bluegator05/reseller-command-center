@@ -1361,6 +1361,26 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         if (!Number.isNaN(ms)) return new Date(ms).toISOString();
       }
     }
+    // 5. Relative timestamps on brand-new Poshmark / Mercari / Etsy orders
+    //    ("just now", "5 mins ago", "2 hours ago", "today", "yesterday")
+    const mRelMin = raw.match(/\b(\d{1,3})\s*(?:min(?:ute)?s?|m)\s+ago\b/i);
+    if (mRelMin) {
+      return new Date(now.getTime() - Number(mRelMin[1]) * 60_000).toISOString();
+    }
+    const mRelHr = raw.match(/\b(\d{1,2})\s*(?:hr|hour)s?\s+ago\b/i);
+    if (mRelHr) {
+      return new Date(now.getTime() - Number(mRelHr[1]) * 3_600_000).toISOString();
+    }
+    const mRelDay = raw.match(/\b(\d{1,2})\s*days?\s+ago\b/i);
+    if (mRelDay) {
+      return new Date(now.getTime() - Number(mRelDay[1]) * 86_400_000).toISOString();
+    }
+    if (/\b(?:just\s+now|seconds?\s+ago|a\s+moment\s+ago|today)\b/i.test(raw)) {
+      return now.toISOString();
+    }
+    if (/\byesterday\b/i.test(raw)) {
+      return new Date(now.getTime() - 86_400_000).toISOString();
+    }
     return null;
   }
 
