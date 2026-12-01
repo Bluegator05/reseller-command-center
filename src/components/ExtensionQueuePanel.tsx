@@ -1,15 +1,18 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
   History,
   Loader2,
+  OctagonX,
   Play,
   Puzzle,
+  RefreshCw,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -27,9 +30,12 @@ interface ExtensionQueuePanelProps {
     listedPrice?: number;
   }) => Promise<void>;
   onDeleteJob?: (jobId: string) => Promise<void>;
+  onRefresh?: () => Promise<void>;
 }
 
 const CHANNEL_BADGE: Record<string, string> = {
+  ebay: "bg-[#FEF9C3] text-[#854D0E] border border-[#FDE047]",
+  etsy: "bg-[#FFF7ED] text-[#9A3412] border border-[#FDBA74]",
   poshmark: "bg-[#FEF2F2] text-[#9F1239] border border-[#FECDD3]",
   mercari: "bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]",
   facebook: "bg-[#ECFDF5] text-[#0F766E] border border-[#A7F3D0]",
@@ -70,8 +76,115 @@ export function ExtensionQueuePanel({
   isLive = false,
   onUpdateJobStatus,
   onDeleteJob,
+  onRefresh,
 }: ExtensionQueuePanelProps) {
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [delistLog, setDelistLog] = useState<ChannelJob[]>([]);
+  const [loadingDelistLog, setLoadingDelistLog] = useState(true);
+  const [cancellingDelists, setCancellingDelists] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+  const [copiedLog, setCopiedLog] = useState(false);
+
+  const loadDelistLog = useCallback(async () => {
+    setLoadingDelistLog(true);
+    try {
+      const res = await fetch("/api/extension/jobs?action=delist&limit=200", {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { jobs?: ChannelJob[] };
+        setDelistLog(Array.isArray(data.jobs) ? data.jobs : []);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingDelistLog(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/extension/jobs?action=delist&limit=200", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { jobs?: ChannelJob[] } | null) => {
+        if (active && data && Array.isArray(data.jobs)) {
+          setDelistLog(data.jobs);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoadingDelistLog(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleCancelAllPendingDelists = async () => {
+    setCancellingDelists(true);
+    setCancelNotice(null);
+    try {
+      const res = await fetch("/api/extension/jobs?cancelPendingDelists=true", {
+        method: "DELETE",
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        cancelledCount?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        setCancelNotice(data.error || "Could not cancel pending delists.");
+      } else {
+        const count = Number(data.cancelledCount ?? 0);
+        setCancelNotice(
+          count > 0
+            ? `Cancelled ${count} pending/in-progress delist job${count === 1 ? "" : "s"}.`
+            : "No pending delist jobs were queued."
+        );
+        await Promise.all([loadDelistLog(), onRefresh ? onRefresh() : Promise.resolve()]);
+      }
+    } catch (err) {
+      setCancelNotice(
+        err instanceof Error ? err.message : "Could not cancel pending delists."
+      );
+    } finally {
+      setCancellingDelists(false);
+    }
+  };
+
+  const handleCopyDelistLog = async () => {
+    const lines = delistLog.slice(0, 100).map((j) => {
+      const p = (j.payload || {}) as Record<string, unknown>;
+      const reason = String(p.reason || "");
+      const orderId = String(p.soldOrderId || "");
+      const extId = String(p.externalListingId || "");
+      const sku = j.item_sku || j.item_id.slice(0, 8);
+      const title = String(j.item_title || p.title || "").slice(0, 60);
+      const when = formatTime(j.completed_at || j.created_at);
+      return `[${when}] ${j.status.toUpperCase()} | ${j.marketplace.toUpperCase()} (${j.execution_mode}) | ${sku} | ${title} | reason=${reason} order=${orderId} listing=${extId}${j.error_message ? ` | err=${j.error_message}` : ""}`;
+    });
+    const text =
+      lines.length > 0 ? lines.join("\n") : "No delist jobs in log.";
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedLog(true);
+      setTimeout(() => setCopiedLog(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const pendingDelistCount = delistLog.filter(
+    (j) =>
+      j.status === "pending" ||
+      j.status === "processing" ||
+      j.status === "needs_user_confirm"
+  ).length;
+  const completedDelistCount = delistLog.filter(
+    (j) => j.status === "completed"
+  ).length;
+  const failedDelistCount = delistLog.filter(
+    (j) => j.status === "failed"
+  ).length;
 
   const needsConfirmJobs = jobs.filter(
     (j) => j.status === "needs_user_confirm"
@@ -123,7 +236,7 @@ export function ExtensionQueuePanel({
       {/* Header + Install Banner */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div className="lg:col-span-2 bg-white border border-[#E4E4DD] rounded-xl p-5 shadow-[0_1px_2px_rgba(20,21,26,0.03)]">
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div className="flex items-center gap-2">
                 <Puzzle className="w-4 h-4 text-[#14151A]" />
@@ -145,15 +258,37 @@ export function ExtensionQueuePanel({
                 Mercari, and Facebook Marketplace.
               </p>
             </div>
-            <a
-              href="/rcc-companion-extension.zip"
-              download="rcc-companion-extension-v1.1.8.zip"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] transition shrink-0 whitespace-nowrap shadow-xs"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Download Extension v1.1.8 (.zip)
-            </a>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={cancellingDelists}
+                onClick={handleCancelAllPendingDelists}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#DC2626] text-white hover:bg-[#B91C1C] disabled:opacity-50 transition whitespace-nowrap shadow-xs cursor-pointer"
+              >
+                {cancellingDelists ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <OctagonX className="w-3.5 h-3.5" />
+                )}
+                Cancel All Pending Delists
+                {pendingDelistCount > 0 ? ` (${pendingDelistCount})` : ""}
+              </button>
+              <a
+                href="/rcc-companion-extension.zip"
+                download="rcc-companion-extension-v1.1.8.zip"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] transition shrink-0 whitespace-nowrap shadow-xs"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Extension (.zip)
+              </a>
+            </div>
           </div>
+
+          {cancelNotice && (
+            <div className="mt-3 px-3 py-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] text-xs font-medium text-[#991B1B]">
+              {cancelNotice}
+            </div>
+          )}
 
           <div className="mt-4 grid grid-cols-3 gap-3">
             <div className="rounded-lg border border-[#ECECE6] bg-[#FAF9F6] px-3.5 py-2.5">
@@ -212,6 +347,127 @@ export function ExtensionQueuePanel({
           </div>
         </div>
       </div>
+
+      {/* Full Delist Activity & Audit Log (All Marketplaces: eBay API + Etsy + Poshmark + Mercari + FB) */}
+      <section className="bg-white border border-[#FECACA] rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(20,21,26,0.03)]">
+        <div className="px-4 py-3 border-b border-[#FECACA] bg-[#FEF2F2] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-[#B91C1C]" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#991B1B]">
+              Recent Delist Activity Log — All Channels ({delistLog.length})
+            </h3>
+            <span className="text-[11px] font-mono text-[#991B1B] bg-white/80 border border-[#FECACA] px-2 py-0.5 rounded-full">
+              {pendingDelistCount} pending · {completedDelistCount} delisted · {failedDelistCount} failed
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={loadDelistLog}
+              disabled={loadingDelistLog}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-white border border-[#E4E4DD] text-[#14151A] hover:bg-[#F5F5F0] disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${loadingDelistLog ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyDelistLog}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-white border border-[#E4E4DD] text-[#14151A] hover:bg-[#F5F5F0] cursor-pointer"
+            >
+              <Copy className="w-3 h-3" />
+              {copiedLog ? "Copied!" : "Copy Log"}
+            </button>
+            <button
+              type="button"
+              disabled={cancellingDelists}
+              onClick={handleCancelAllPendingDelists}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#DC2626] text-white hover:bg-[#B91C1C] disabled:opacity-50 cursor-pointer"
+            >
+              <OctagonX className="w-3 h-3" />
+              Cancel All Pending Delists
+            </button>
+          </div>
+        </div>
+        {loadingDelistLog && delistLog.length === 0 ? (
+          <div className="p-6 text-center text-xs text-[#5C606B] flex items-center justify-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Loading recent delist activity across eBay, Poshmark, Mercari &amp; Etsy...
+          </div>
+        ) : delistLog.length === 0 ? (
+          <div className="p-5 text-center text-xs text-[#5C606B]">
+            No delist jobs found in the log.
+          </div>
+        ) : (
+          <div className="max-h-96 overflow-y-auto divide-y divide-[#F1F1EC]">
+            {delistLog.map((job) => {
+              const p = (job.payload || {}) as Record<string, unknown>;
+              const reason = String(p.reason || "");
+              const soldOrderId = String(p.soldOrderId || "");
+              const extId = String(p.externalListingId || "");
+              const isDone = job.status === "completed";
+              const isFailed = job.status === "failed";
+              return (
+                <div
+                  key={job.id}
+                  className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs hover:bg-[#FAF9F6]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                          isDone
+                            ? "bg-[#ECFDF5] border border-[#A7F3D0] text-[#0F766E]"
+                            : isFailed
+                              ? "bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C]"
+                              : "bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E]"
+                        }`}
+                      >
+                        {isDone ? "✓ Delisted" : isFailed ? "⚠ Failed" : job.status}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase ${CHANNEL_BADGE[job.marketplace] || "bg-[#F1F1EC] text-[#14151A]"}`}
+                      >
+                        {job.marketplace}
+                      </span>
+                      <span className="text-[10px] font-mono text-[#6B7280] uppercase">
+                        via {job.execution_mode === "api" ? "API" : "Extension"}
+                      </span>
+                      <code className="font-mono text-[11px] font-semibold text-[#14151A] bg-[#F1F1EC] px-1.5 py-0.5 rounded">
+                        {job.item_sku || String(p.sku || job.item_id.slice(0, 8))}
+                      </code>
+                      {reason && (
+                        <span className="text-[10px] font-mono font-semibold text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] px-1.5 py-0.5 rounded">
+                          {reason}
+                          {soldOrderId ? ` · #${soldOrderId}` : ""}
+                        </span>
+                      )}
+                      {extId && (
+                        <span className="text-[10px] font-mono text-[#5C606B]">
+                          ID: {extId}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-[#14151A] truncate mt-0.5">
+                      {job.item_title || String(p.title || "Item")}
+                      {job.error_message && (
+                        <span className="text-[#B91C1C] ml-1.5">
+                          — {job.error_message}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono text-[#5C606B] shrink-0">
+                    {formatTime(job.completed_at || job.created_at)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* Needs User Confirm (Facebook Marketplace Safety Gate) */}
       {needsConfirmJobs.length > 0 && (

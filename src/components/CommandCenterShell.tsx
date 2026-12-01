@@ -1961,6 +1961,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             recentJobs={data.recentJobs}
             isLive={isLiveMode}
             onUpdateJobStatus={handleUpdateExtensionJob}
+            onRefresh={refreshInventory}
             onDeleteJob={async (jobId: string) => {
               const res = await fetch(
                 `/api/extension/jobs?id=${encodeURIComponent(jobId)}`,

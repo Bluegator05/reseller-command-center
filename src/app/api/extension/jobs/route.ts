@@ -54,17 +54,34 @@ export async function OPTIONS() {
  * GET /api/extension/jobs
  * Returns extension-mode channel_jobs for the Chrome/Arc Companion Extension & Command Center UI.
  */
-export async function GET() {
+export async function GET(request: Request) {
+  const { searchParams } = new URL(request.url);
+  const filterAction = searchParams.get("action")?.trim() || "";
+  const rawLimit = Number(searchParams.get("limit") || 0);
+  const queryLimit =
+    Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(200, Math.max(1, Math.floor(rawLimit)))
+      : filterAction === "delist"
+        ? 200
+        : 40;
+
   const supabase = getSupabaseServerClient();
 
   if (supabase && isSupabaseConfigured()) {
     try {
-      const { data, error } = await supabase
+      let query = supabase
         .from("channel_jobs")
         .select("*, inventory_items(sku, title)")
-        .eq("execution_mode", "extension")
         .order("created_at", { ascending: false })
-        .limit(40);
+        .limit(queryLimit);
+
+      if (filterAction === "delist") {
+        query = query.eq("action", "delist");
+      } else {
+        query = query.eq("execution_mode", "extension");
+      }
+
+      const { data, error } = await query;
 
       if (error) throw error;
 
@@ -95,7 +112,10 @@ export async function GET() {
   }
 
   const store = getDemoStore();
-  const jobs = store.jobs.filter((j) => j.execution_mode === "extension");
+  const jobs =
+    filterAction === "delist"
+      ? store.jobs.filter((j) => j.action === "delist")
+      : store.jobs.filter((j) => j.execution_mode === "extension");
   return NextResponse.json({ mode: "demo", jobs }, { headers: CORS_HEADERS });
 }
 
