@@ -1396,7 +1396,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
     if (/\bcancel(?:ed|led)\b/.test(lower)) return "unpaid";
     if (/\b(return(?:ed)?|refund(?:ed)?)\b/.test(lower)) return "returned";
     if (
-      /\b(pending shipment|awaiting shipment|not shipped|ship by|to ship|in progress|print label|waiting for shipment)\b/.test(
+      /\b(order\s+placed|order\s+confirmed|needs?\s+shipping|ready\s+to\s+ship|pending\s+shipment|awaiting\s+shipment|not\s+shipped|ship\s+by|to\s+ship|in\s+progress|print\s+label|waiting\s+for\s+shipment)\b/.test(
         lower
       )
     ) {
@@ -1413,7 +1413,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
     let lastHeight = document.body.scrollHeight;
     let stable = 0;
 
-    for (let step = 0; step < 35; step++) {
+    for (let step = 0; step < 20; step++) {
       window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
       const moreBtn = Array.from(document.querySelectorAll("button, a")).find((b) => {
         if (b.disabled) return false;
@@ -1423,7 +1423,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         return t === "load more" || t === "show more" || t === "see more" || t === "view more";
       });
       if (moreBtn) moreBtn.click();
-      await sleep(800);
+      await sleep(750);
 
       const nextCount = document.querySelectorAll(itemSelector).length;
       const nextHeight = document.body.scrollHeight;
@@ -1452,17 +1452,80 @@ async function scrapeSoldOrdersFromDom(marketplace) {
 
     // Wait up to 6s for Poshmark's Vue app to render order cards after initial load
     const pmOrderSelector =
-      'a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"], a[href*="/listing/"]';
+      'a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"], a[href*="/listing/"], img[src*="/posts/"]';
     const pmWaitStart = Date.now();
     while (Date.now() - pmWaitStart < 6000) {
-      const hasOrders = Array.from(
-        document.querySelectorAll('a[href*="/order/"], a[href*="/sales/"]')
-      ).some((a) => /[0-9a-f]{24}/i.test(a.getAttribute("href") || ""));
+      const hasOrders =
+        Array.from(
+          document.querySelectorAll('a[href*="/order/"], a[href*="/sales/"]')
+        ).some((a) => /[0-9a-f]{24}/i.test(a.getAttribute("href") || "")) ||
+        document.querySelectorAll('img[src*="/posts/"]').length > 0;
       if (hasOrders) break;
       await sleep(350);
     }
 
     await autoScrollAll(pmOrderSelector);
+
+    const parsePoshmarkOrderCard = (card, orderId, listingId) => {
+      if (!orderId || seen.has(orderId)) return;
+      const cardText = (card?.innerText || "").trim();
+      const cardImg =
+        card?.querySelector('img[src*="/posts/"]') || card?.querySelector("img");
+      const rawAlt = (cardImg?.getAttribute("alt") || "").trim();
+      const imgAlt =
+        rawAlt.length >= 4 &&
+        !/^(listing|product|item|photo|image|avatar|user|profile|thumbnail)$/i.test(rawAlt)
+          ? rawAlt
+          : "";
+      const rawImgSrc =
+        cardImg?.currentSrc ||
+        cardImg?.getAttribute("src") ||
+        cardImg?.getAttribute("data-src") ||
+        "";
+      const imageUrl = /^https?:\/\//i.test(rawImgSrc) ? rawImgSrc : null;
+      const lines = cardText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(
+          (s) =>
+            s.length >= 4 &&
+            !/^\$/.test(s) &&
+            !/^@/.test(s) &&
+            !/^(order|sold|shipped|delivered|cancelled|canceled|returned|pending|earnings|net|total|buyer|size|qty|view|track|awaiting|needs shipping|in transit)/i.test(
+              s
+            ) &&
+            !/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(s) &&
+            !/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(s)
+        );
+      const title = (imgAlt || lines[0] || "").replace(/\s+/g, " ").trim();
+      if (title.length < 3) return;
+
+      const prices = extractDollars(cardText);
+      const gross = prices.find((p) => p > 0) ?? 0;
+      const earnMatch = cardText.match(
+        /(?:earnings|you earn|net earnings)[^\n$]*\$\s*([0-9,]+(?:\.[0-9]{1,2})?)/i
+      );
+      let fees = null;
+      if (earnMatch && gross > 0) {
+        const earnings = Number(earnMatch[1].replace(/,/g, ""));
+        if (Number.isFinite(earnings) && earnings >= 0 && earnings <= gross) {
+          fees = Math.round((gross - earnings) * 100) / 100;
+        }
+      }
+
+      seen.add(orderId);
+      results.push({
+        externalOrderId: orderId,
+        externalListingId: listingId || null,
+        title,
+        imageUrl,
+        grossSalePrice: gross,
+        marketplaceFees: fees,
+        shippingCost: 0,
+        fulfillmentStatus: inferStatus(cardText, "shipped"),
+        soldAt: parseDateFromText(cardText),
+      });
+    };
 
     // Strategy 1: Poshmark My Sales (/order/sales) rows — matches /order/sales/<id>, /sales/<id>, or /order/<id>
     const orderLinks = Array.from(
@@ -1487,62 +1550,44 @@ async function scrapeSoldOrdersFromDom(marketplace) {
       for (let up = 0; up < 4 && card && (card.innerText || "").trim().length < 20; up++) {
         card = card.parentElement;
       }
-      const cardText = (card?.innerText || link.innerText || "").trim();
       const listingLink = card?.querySelector('a[href*="/listing/"]');
       const listingMatch = (listingLink?.getAttribute("href") || "").match(/([0-9a-f]{24})/i);
-      const listingId = listingMatch ? listingMatch[1] : null;
+      const imgSrcMatch = (
+        card?.querySelector('img[src*="/posts/"]')?.getAttribute("src") || ""
+      ).match(/\/posts\/\d{4}\/\d{2}\/\d{2}\/([0-9a-f]{24})/i);
+      const listingId = listingMatch?.[1] || imgSrcMatch?.[1] || null;
+      parsePoshmarkOrderCard(card || link, orderId, listingId);
+    }
 
-      const cardImg = card?.querySelector("img");
-      const imgAlt = (cardImg?.getAttribute("alt") || "").trim();
-      const rawImgSrc =
-        cardImg?.currentSrc ||
-        cardImg?.getAttribute("src") ||
-        cardImg?.getAttribute("data-src") ||
-        "";
-      const imageUrl = /^https?:\/\//i.test(rawImgSrc) ? rawImgSrc : null;
-      const lines = cardText
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(
-          (s) =>
-            s.length >= 4 &&
-            !/^\$/.test(s) &&
-            !/^@/.test(s) &&
-            !/^(order|sold|shipped|delivered|cancelled|canceled|returned|pending|earnings|net|total|buyer|size|qty|view|track)/i.test(
-              s
-            ) &&
-            !/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(s) &&
-            !/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(s)
-        );
-      const title = (imgAlt.length >= 4 ? imgAlt : lines[0] || "").replace(/\s+/g, " ").trim();
-      if (title.length < 3) continue;
+    // Strategy 1B: Vue click-handler rows on /order/sales (no <a href="/order/...">) — anchor on Cloudfront /posts/ thumbnails!
+    if (results.length === 0 && !pmUrl.includes("sold_out")) {
+      const postImgs = Array.from(document.querySelectorAll('img[src*="/posts/"]'));
+      for (const img of postImgs) {
+        const src = img.getAttribute("src") || "";
+        const postIdMatch = src.match(/\/posts\/\d{4}\/\d{2}\/\d{2}\/([0-9a-f]{24})/i);
+        const listingId = postIdMatch?.[1] || null;
 
-      // Extract sale price & optional exact earnings
-      const prices = extractDollars(cardText);
-      const gross = prices.find((p) => p > 0) ?? 0;
-      const earnMatch = cardText.match(
-        /(?:earnings|you earn|net earnings)[^\n$]*\$\s*([0-9,]+(?:\.[0-9]{1,2})?)/i
-      );
-      let fees = null;
-      if (earnMatch && gross > 0) {
-        const earnings = Number(earnMatch[1].replace(/,/g, ""));
-        if (Number.isFinite(earnings) && earnings >= 0 && earnings <= gross) {
-          fees = Math.round((gross - earnings) * 100) / 100;
+        let card =
+          img.closest('.order-item, .card, li, tr, article, [class*="order"], [data-et-name*="order"]') ||
+          img.parentElement;
+        for (let up = 0; up < 6 && card && card !== document.body; up++) {
+          const txt = (card.innerText || "").trim();
+          const hasPrice = /\$\s*\d/.test(txt);
+          const rect = card.getBoundingClientRect();
+          if (hasPrice && txt.length >= 16 && rect.height >= 45 && rect.height <= 420) {
+            break;
+          }
+          card = card.parentElement;
         }
-      }
+        if (!card || card === document.body) continue;
 
-      seen.add(orderId);
-      results.push({
-        externalOrderId: orderId,
-        externalListingId: listingId,
-        title,
-        imageUrl,
-        grossSalePrice: gross,
-        marketplaceFees: fees,
-        shippingCost: 0,
-        fulfillmentStatus: inferStatus(cardText, "shipped"),
-        soldAt: parseDateFromText(cardText),
-      });
+        const htmlIdMatch =
+          (card.innerHTML || "").match(/(?:order[_-]?id|\/order\/sales\/|\/order\/)[^0-9a-f]{0,8}([0-9a-f]{24})/i) ||
+          (listingId ? [null, listingId] : null);
+        const orderId = htmlIdMatch?.[1] || listingId;
+        if (!orderId) continue;
+        parsePoshmarkOrderCard(card, orderId, listingId);
+      }
     }
 
     // Strategy 2: Fallback if user is on Sold Closet (?availability=sold_out)
@@ -2076,13 +2121,49 @@ async function importMarketplaceSales(marketplace, options = {}) {
   let targetTab = null;
   let createdTempTab = false;
 
+  const showSalesHudOnTab = async (tabId, title, message, tone = "info") => {
+    if (background || !tabId) return;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (t, msg, kind) => {
+          const id = "rcc-sales-import-hud";
+          let el = document.getElementById(id);
+          if (!el) {
+            el = document.createElement("div");
+            el.id = id;
+            el.style.cssText =
+              "position:fixed;top:16px;right:16px;z-index:2147483647;max-width:360px;padding:12px 14px;border-radius:10px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:1.4;box-shadow:0 10px 28px rgba(0,0,0,0.22);border:1px solid #d1d5db;background:#111827;color:#f9fafb;";
+            document.body.appendChild(el);
+          }
+          const colors =
+            kind === "success"
+              ? { bg: "#064E3B", border: "#10B981", color: "#ECFDF5" }
+              : kind === "error"
+                ? { bg: "#7F1D1D", border: "#EF4444", color: "#FEF2F2" }
+                : { bg: "#1E3A8A", border: "#60A5FA", color: "#EFF6FF" };
+          el.style.background = colors.bg;
+          el.style.borderColor = colors.border;
+          el.style.color = colors.color;
+          el.innerHTML = `<div style="font-weight:700;margin-bottom:3px;">${t}</div><div style="opacity:0.95;">${msg}</div>`;
+        },
+        args: [title, message, tone],
+      });
+    } catch {
+      // ignore if tab closed or restricted
+    }
+  };
+
   if (
     !background &&
     marketplace === "poshmark" &&
     activeTab?.id &&
     activeTab.url &&
     activeTab.url.includes("poshmark.com") &&
-    (activeTab.url.includes("/order/sales") || activeTab.url.includes("sold_out"))
+    (activeTab.url.includes("/order/sales") ||
+      activeTab.url.includes("/orders/sales") ||
+      activeTab.url.includes("/my-sales") ||
+      activeTab.url.includes("sold_out"))
   ) {
     targetTab = activeTab;
   } else if (
@@ -2127,6 +2208,13 @@ async function importMarketplaceSales(marketplace, options = {}) {
     targetTab = created;
   }
 
+  await showSalesHudOnTab(
+    targetTab.id,
+    `RCC · Scanning ${marketplace.toUpperCase()} Sales...`,
+    "Reading sold orders from this page and syncing to Command Center.",
+    "info"
+  );
+
   let sales = [];
   try {
     const injected = await chrome.scripting.executeScript({
@@ -2145,13 +2233,19 @@ async function importMarketplaceSales(marketplace, options = {}) {
     if (background) {
       return { ok: true, marketplace, scannedCount: 0, importedCount: 0, delistedCount: 0 };
     }
-    throw new Error(
+    const emptyMsg =
       marketplace === "poshmark"
-        ? "No Poshmark sold orders detected. Make sure you are signed into Poshmark on the My Sales page and try again."
+        ? "No Poshmark sold orders detected on this page. Make sure you are signed into Poshmark on My Sales (/order/sales) and try again."
         : marketplace === "mercari"
           ? "No Mercari sold orders detected. Make sure you are signed into Mercari (My listings → Sold → Complete) and try again."
-          : "No Etsy sold orders detected. Make sure you are signed into Etsy Shop Manager (Orders & Shipping) and try again."
+          : "No Etsy sold orders detected. Make sure you are signed into Etsy Shop Manager (Orders & Shipping) and try again.";
+    await showSalesHudOnTab(
+      targetTab.id,
+      `RCC · 0 ${marketplace.toUpperCase()} Sales Detected`,
+      emptyMsg,
+      "error"
     );
+    throw new Error(emptyMsg);
   }
 
   const config = await getConfig();
@@ -2167,14 +2261,24 @@ async function importMarketplaceSales(marketplace, options = {}) {
   });
 
   if (res.status === 401) {
-    throw new Error(
-      "Owner passcode required — enter your Command Center passcode in Connection Settings below."
-    );
+    const authErr =
+      "Owner passcode required — enter your Command Center passcode in Extension Connection Settings.";
+    await showSalesHudOnTab(targetTab.id, "RCC · Passcode Required", authErr, "error");
+    throw new Error(authErr);
   }
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data.error || `Sales import failed (${res.status})`);
+    const apiErr = data.error || `Sales import failed (${res.status})`;
+    await showSalesHudOnTab(targetTab.id, "RCC · Sales Import Failed", apiErr, "error");
+    throw new Error(apiErr);
   }
+
+  await showSalesHudOnTab(
+    targetTab.id,
+    `RCC · ${marketplace.toUpperCase()} Sales Synced (${sales.length} scanned)`,
+    data.message || `Imported ${data.importedCount || 0} new sales.`,
+    "success"
+  );
 
   if ((data.importedCount || 0) > 0 || (data.delistedCount || 0) > 0) {
     await broadcastToCommandCenterTabs({
