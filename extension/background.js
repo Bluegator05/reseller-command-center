@@ -34,6 +34,7 @@ const DEFAULT_CONFIG = {
 };
 
 let autoPilotBusy = false;
+let autoPilotBusySince = 0;
 let saleWatchBusy = false;
 let inventorySyncBusy = false;
 
@@ -198,10 +199,41 @@ async function updateBadgeCount(jobs, config) {
   });
 }
 
-async function runAutoPilotCycle(jobs, config) {
-  // Never start a second Auto-Pilot job while another tab is still publishing / waiting for URL capture
-  if (!config?.autoPilot || autoPilotBusy || watchedPublishTabs.size > 0) return;
+async function pruneStaleWatchedTabs() {
   const now = Date.now();
+  const MAX_WATCH_AGE_MS = 150_000; // 2.5 min hard cap so a single stuck tab can never freeze Auto-Pilot!
+  for (const [tabId, info] of Array.from(watchedPublishTabs.entries())) {
+    const age = now - Number(info?.watchStartedAtMs || 0);
+    if (age > MAX_WATCH_AGE_MS) {
+      console.warn(
+        `[RCC Auto-Pilot] Expiring stale publish watch on tab ${tabId} (age ${Math.round(age / 1000)}s)`
+      );
+      watchedPublishTabs.delete(tabId);
+      continue;
+    }
+    try {
+      await chrome.tabs.get(tabId);
+    } catch {
+      watchedPublishTabs.delete(tabId);
+    }
+  }
+}
+
+async function runAutoPilotCycle(jobs, config) {
+  if (!config?.autoPilot) return;
+  const now = Date.now();
+
+  // Safety watchdog: never allow autoPilotBusy to stay wedged > 90s
+  if (autoPilotBusy && autoPilotBusySince > 0 && now - autoPilotBusySince > 90_000) {
+    console.warn("[RCC Auto-Pilot] Releasing stale autoPilotBusy lock (>90s).");
+    autoPilotBusy = false;
+    autoPilotBusySince = 0;
+  }
+
+  await pruneStaleWatchedTabs();
+
+  // Never start a second Auto-Pilot job while another tab is still actively publishing
+  if (autoPilotBusy || watchedPublishTabs.size > 0) return;
 
   // Priority 1 (URGENT — 0s delay): Auto-delist jobs run IMMEDIATELY to stop double-sells!
   const urgentDelist = [...(jobs || [])]
@@ -213,7 +245,7 @@ async function runAutoPilotCycle(jobs, config) {
     )
     .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
 
-  // Priority 2: Give a local iMac/MacBook Air interactive browser a 12-second head start on create jobs
+  // Priority 2: Give an interactive browser a brief 4-second head start on create jobs
   const createCandidate = urgentDelist
     ? null
     : [...(jobs || [])]
@@ -222,7 +254,7 @@ async function runAutoPilotCycle(jobs, config) {
             j.status === "pending" &&
             j.action === "create" &&
             (j.marketplace === "poshmark" || j.marketplace === "mercari") &&
-            now - Date.parse(j.created_at || 0) >= 12000
+            now - Date.parse(j.created_at || 0) >= 4000
         )
         .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
 
@@ -230,6 +262,7 @@ async function runAutoPilotCycle(jobs, config) {
   if (!candidate) return;
 
   autoPilotBusy = true;
+  autoPilotBusySince = Date.now();
   try {
     await dispatchJobToTab(candidate, {
       autoPilot: true,
@@ -238,10 +271,11 @@ async function runAutoPilotCycle(jobs, config) {
   } catch (err) {
     console.warn("[RCC Auto-Pilot] Job dispatch warning:", err);
   } finally {
-    // Cooldown before picking up the next queued item
+    // Brief cooldown before picking up the next queued item
     setTimeout(() => {
       autoPilotBusy = false;
-    }, 10000);
+      autoPilotBusySince = 0;
+    }, 6000);
   }
 }
 
@@ -266,7 +300,8 @@ async function refreshJobsCache(allowAutoPilot = false) {
   }
 }
 
-const dispatchedJobIds = new Set();
+// TTL map (90s) instead of permanent Set so retried or re-queued jobs are never silently skipped
+const dispatchedJobIds = new Map();
 
 function isSyntheticFallbackUrlOrId(val) {
   const s = String(val || "").trim();
@@ -316,9 +351,14 @@ function resolveDelistTargetUrl(job) {
 
 /**
  * Opens the target marketplace listing page and dispatches the job payload
- * once the content script finishes loading.
+ * once the content script finishes loading (with hard timeouts + sendMessage retries).
  */
 async function dispatchJobToTab(job, options = {}) {
+  const now = Date.now();
+  // Expire old dispatched entries (>90s) so retried jobs always run
+  for (const [jid, ts] of Array.from(dispatchedJobIds.entries())) {
+    if (now - ts > 90_000) dispatchedJobIds.delete(jid);
+  }
   if (job?.id && dispatchedJobIds.has(job.id)) {
     return { ok: true, alreadyDispatched: true };
   }
@@ -331,7 +371,7 @@ async function dispatchJobToTab(job, options = {}) {
     throw new Error(`Unsupported or missing URL for ${job.marketplace} ${job.action} job`);
   }
 
-  if (job?.id) dispatchedJobIds.add(job.id);
+  if (job?.id) dispatchedJobIds.set(job.id, now);
   const claimResult = await updateJobStatus(job.id, "processing");
   if (claimResult?.alreadyClaimed) {
     console.log(
@@ -344,22 +384,62 @@ async function dispatchJobToTab(job, options = {}) {
 
   const tab = await chrome.tabs.create({ url: targetUrl, active: true });
 
+  // Wait for tab load with an 18s hard timeout & immediate already-complete check so Auto-Pilot can never hang!
   await new Promise((resolve) => {
-    const listener = (tabId, changeInfo) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      clearTimeout(timer);
+      setTimeout(resolve, 1400);
+    };
+    const onUpdated = (tabId, changeInfo) => {
       if (tabId === tab.id && changeInfo.status === "complete") {
-        chrome.tabs.onUpdated.removeListener(listener);
-        setTimeout(resolve, 1400);
+        done();
       }
     };
-    chrome.tabs.onUpdated.addListener(listener);
+    const onRemoved = (tabId) => {
+      if (tabId === tab.id) done();
+    };
+    const timer = setTimeout(done, 18_000);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    chrome.tabs.get(tab.id).then((cur) => {
+      if (cur?.status === "complete") done();
+    }).catch(() => done());
   });
 
-  await chrome.tabs.sendMessage(tab.id, {
-    type: "RCC_EXECUTE_JOB",
-    job,
-    autoPilot: Boolean(options.autoPilot),
-    autoPilotSaveDraft: Boolean(options.autoPilotSaveDraft),
-  });
+  // Retry sendMessage up to 4x (1.2s apart) to avoid React SPA / MV3 content-script init race conditions
+  let sent = false;
+  let lastSendErr = null;
+  for (let tryIdx = 0; tryIdx < 4; tryIdx++) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, {
+        type: "RCC_EXECUTE_JOB",
+        job,
+        autoPilot: Boolean(options.autoPilot),
+        autoPilotSaveDraft: Boolean(options.autoPilotSaveDraft),
+      });
+      sent = true;
+      break;
+    } catch (sendErr) {
+      lastSendErr = sendErr;
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  }
+
+  if (!sent) {
+    if (job?.id) dispatchedJobIds.delete(job.id);
+    // Revert back to pending so Auto-Pilot / user can retry cleanly instead of stranding in processing
+    try {
+      await updateJobStatus(job.id, "pending");
+    } catch {
+      // ignore
+    }
+    throw lastSendErr || new Error("Could not reach content script in marketplace tab.");
+  }
 
   await refreshJobsCache(false);
   return { ok: true, tabId: tab.id };
@@ -2978,6 +3058,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       setTimeout(() => {
         chrome.tabs.remove(tabId).catch(() => {});
       }, 2000);
+      // Immediately advance to the next queued Auto-Pilot job without waiting for the 30s alarm!
+      setTimeout(() => {
+        refreshJobsCache(true);
+      }, 4500);
     }
   } catch (err) {
     console.warn("[RCC] Auto-complete publish sync error:", err);
@@ -3171,10 +3255,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         case "RCC_JOB_STATUS_UPDATE": {
           if (sender?.tab?.id) {
-            if (message.status === "completed") {
+            if (message.status !== "processing") {
               watchedPublishTabs.delete(sender.tab.id);
             }
             watchedDelistTabs.delete(sender.tab.id);
+          }
+          if (message.jobId && message.status !== "processing") {
+            dispatchedJobIds.delete(message.jobId);
           }
           await updateJobStatus(message.jobId, message.status, message.extra || {});
           await refreshJobsCache(false);
@@ -3186,6 +3273,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               externalUrl: message.extra?.externalUrl || "",
               listedPrice: message.extra?.listedPrice,
             });
+          }
+          // Keep Auto-Pilot moving smoothly through the queue when a job finishes, saves draft, or pauses for review!
+          if (message.status !== "processing") {
+            const cfg = await getConfig();
+            if (cfg.autoPilot) {
+              setTimeout(() => {
+                refreshJobsCache(true);
+              }, 4500);
+            }
           }
           sendResponse({ ok: true });
           break;

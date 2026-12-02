@@ -69,23 +69,22 @@ export async function GET(request: Request) {
 
   if (supabase && isSupabaseConfigured()) {
     try {
-      let query = supabase
-        .from("channel_jobs")
-        .select("*, inventory_items(sku, title)")
-        .order("created_at", { ascending: false })
-        .limit(queryLimit);
-
-      if (filterAction === "delist") {
-        query = query.eq("action", "delist");
-      } else {
-        query = query.eq("execution_mode", "extension");
+      if (filterAction !== "delist") {
+        // Auto-recover any extension job stranded in `processing` for > 6 minutes (e.g. tab closed or Chrome restarted mid-job)
+        const staleCutoffIso = new Date(Date.now() - 6 * 60 * 1000).toISOString();
+        await supabase
+          .from("channel_jobs")
+          .update({
+            status: "pending",
+            started_at: null,
+          })
+          .eq("execution_mode", "extension")
+          .eq("status", "processing")
+          .lt("started_at", staleCutoffIso)
+          .lt("attempts", 3);
       }
 
-      const { data, error } = await query;
-
-      if (error) throw error;
-
-      const jobs: ChannelJob[] = (data ?? []).map((row) => {
+      const mapRow = (row: unknown): ChannelJob => {
         const rec = row as ChannelJob & {
           inventory_items?:
             | { sku?: string; title?: string }
@@ -100,10 +99,54 @@ export async function GET(request: Request) {
           item_sku: inv?.sku,
           item_title: inv?.title,
         };
-      });
+      };
+
+      if (filterAction === "delist") {
+        const { data, error } = await supabase
+          .from("channel_jobs")
+          .select("*, inventory_items(sku, title)")
+          .eq("action", "delist")
+          .order("created_at", { ascending: false })
+          .limit(queryLimit);
+        if (error) throw error;
+        return NextResponse.json(
+          { mode: "live", jobs: (data ?? []).map(mapRow) },
+          { headers: CORS_HEADERS }
+        );
+      }
+
+      // Always return ALL actionable (pending/processing/needs_user_confirm) jobs first
+      // so recent completed/delist rows can never crowd pending cross-lists out of the queue!
+      const [activeRes, recentRes] = await Promise.all([
+        supabase
+          .from("channel_jobs")
+          .select("*, inventory_items(sku, title)")
+          .eq("execution_mode", "extension")
+          .in("status", ["pending", "processing", "needs_user_confirm"])
+          .order("created_at", { ascending: false })
+          .limit(100),
+        supabase
+          .from("channel_jobs")
+          .select("*, inventory_items(sku, title)")
+          .eq("execution_mode", "extension")
+          .order("created_at", { ascending: false })
+          .limit(queryLimit),
+      ]);
+
+      if (activeRes.error) throw activeRes.error;
+      if (recentRes.error) throw recentRes.error;
+
+      const seenIds = new Set<string>();
+      const merged: ChannelJob[] = [];
+      for (const row of [...(activeRes.data ?? []), ...(recentRes.data ?? [])]) {
+        const mapped = mapRow(row);
+        if (!mapped.id || seenIds.has(mapped.id)) continue;
+        seenIds.add(mapped.id);
+        merged.push(mapped);
+      }
 
       return NextResponse.json(
-        { mode: "live", jobs },
+        { mode: "live", jobs: merged },
         { headers: CORS_HEADERS }
       );
     } catch (err) {

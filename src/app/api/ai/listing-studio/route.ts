@@ -213,6 +213,8 @@ Important rules for conditionChoice & itemSpecifics:
 - For non-clothing items, use "new_sealed", "new_opened", "pre_owned", or "for_parts".
 - For clothing, ALWAYS include "Department" ("Women", "Men", "Girls", "Boys", "Unisex Adults"), "Size", AND "Size Type" ("Regular", "Juniors", "Petite", "Plus", "Tall", "Big & Tall", "Maternity").
 - CRITICAL eBay sizing rule: Odd women's numeric sizes (1, 3, 5, 7, 9, 11, 13, 15) MUST have Size Type = "Juniors" (never "Regular"). If a tag says a dual size like "3/4" or "5/6", set Size to a single standard value like "3" or "5" (not "3/4") and put "3/4" in the title/description.
+- CRITICAL bilingual North American tag rule: "XS/TP" = Size "XS", "S/P" = Size "S" (P = Petit in French, NOT Petite!), "M/M" = Size "M", "L/G" = Size "L" (Grand), "XL/TG" = Size "XL" (Très Grand), "XXL/TTG" or "2XL/TTG" = Size "2XL".
+- NEVER put "See Measurements", "See Photos", "Unmarked", "No Tag", or "Unknown" in Size — eBay rejects custom Size values with Error 25129! If a tag is genuinely missing, estimate the closest standard eBay letter size (XS, S, M, L, XL, 2XL) from visible measurements (and note "estimated from measurements" in the description).
 - For shoes, use "US Shoe Size" (number only like "9" or "10.5"), "Department", "Style", "Type", "Color", "Upper Material", "Toe Shape", "Closure", and "Brand".
 - MAXIMIZE eBay Cassini filter visibility: include 12 to 16 factual, high-traffic eBay Item Specifics visible in the photos/tags (e.g. Brand, Type, Model, Color, Size, Size Type, Department, Material, Fabric Type, Pattern, Style, Neckline, Sleeve Length, Dress Length, Closure, Accents, Features, Occasion, Season, Theme, Garment Care, Vintage, MPN, Country/Region of Manufacture). Only include specifics you can genuinely see or infer with high confidence — NEVER fabricate.
 - Never include empty values or "N/A". Each value must be <= 60 chars.
@@ -413,6 +415,7 @@ Important rules for conditionChoice & itemSpecifics:
         categoryId: primaryCat.categoryId,
         specs: itemSpecifics,
         title,
+        description: descriptionPlain,
         brand,
         conditionChoice: resolvedCondition,
       });
@@ -469,6 +472,7 @@ Return ONLY valid JSON: { "additionalSpecifics": [{ "name": "...", "value": "...
               categoryId: primaryCat.categoryId,
               specs: merged,
               title,
+              description: descriptionPlain,
               brand,
               conditionChoice: resolvedCondition,
             });

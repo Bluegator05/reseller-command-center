@@ -1488,6 +1488,17 @@
         }
 
         // 9. Interactive Mode fallback HUD (auto-links automatically as soon as user clicks Next -> List This Item!)
+        if (isAutoPilot) {
+          await chrome.runtime.sendMessage({
+            type: "RCC_JOB_STATUS_UPDATE",
+            jobId: job.id,
+            status: "needs_user_confirm",
+            extra: {
+              listedPrice: payload.suggestedPrice,
+              errorMessage: `Poshmark needs manual check (${fieldSummary}) — review open tab & click List.`,
+            },
+          });
+        }
         showRccHud({
           title: `Poshmark Almost Ready (${payload.sku || "SKU"})`,
           message: `Filled at $${Math.round(Number(payload.suggestedPrice || 0))} · ${fieldSummary}. Pick any missing field & click Next → List This Item — Command Center will auto-sync as soon as it posts!`,

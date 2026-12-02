@@ -1950,6 +1950,19 @@
         }
 
         // 9. Interactive fallback HUD (auto-links as soon as user clicks List!)
+        if (isAutoPilot) {
+          await chrome.runtime.sendMessage({
+            type: "RCC_JOB_STATUS_UPDATE",
+            jobId: job.id,
+            status: "needs_user_confirm",
+            extra: {
+              listedPrice: payload.suggestedPrice,
+              errorMessage: validationError
+                ? `Mercari needs fix: ${validationError}`
+                : `Mercari needs manual check (${fieldSummary}) — review open tab & click List.`,
+            },
+          });
+        }
         showRccHud({
           title: validationError
             ? `Mercari Needs Quick Fix (${payload.sku || "SKU"})`

@@ -1484,17 +1484,17 @@ function pickBestEbayAspectValue(
   if (byLower.has(lower)) return byLower.get(lower)!;
   if (byCompact.has(compact(clean))) return byCompact.get(compact(clean))!;
 
-  // 2. Common size / abbreviation aliases
+  // 2. Common size / abbreviation aliases (including North American bilingual English/French/Spanish tags like S/P, L/G, XL/TG)
   const aliasGroups: string[][] = [
-    ["xxs", "2xs", "xx-small", "extra extra small"],
-    ["xs", "x-small", "extra small"],
-    ["s", "sm", "small"],
-    ["m", "med", "medium", "regular"],
-    ["l", "lg", "lrg", "large"],
-    ["xl", "x-large", "extra large"],
-    ["2xl", "xxl", "2x", "xx-large", "extra extra large"],
-    ["3xl", "xxxl", "3x", "xxx-large"],
-    ["4xl", "xxxxl", "4x"],
+    ["xxs", "2xs", "xx-small", "extra extra small", "xxs/ttp"],
+    ["xs", "x-small", "extra small", "xs/tp", "tp"],
+    ["s", "sm", "small", "s/p", "s/ch"],
+    ["m", "med", "medium", "m/m", "regular"],
+    ["l", "lg", "lrg", "large", "l/g"],
+    ["xl", "x-large", "extra large", "xl/tg", "xl/eg", "tg"],
+    ["2xl", "xxl", "2x", "xx-large", "extra extra large", "2xl/ttg", "xxl/ttg", "2xl/2tg", "ttg"],
+    ["3xl", "xxxl", "3x", "xxx-large", "3xl/tttg", "3xl/3tg"],
+    ["4xl", "xxxxl", "4x", "4xl/4tg"],
     ["os", "osfa", "one size", "one size fits all", "one size fits most"],
     ["nb", "newborn"],
   ];
@@ -1882,11 +1882,102 @@ function inferClothingSizeType(
   return pickAllowed(["Regular"]);
 }
 
+const INVALID_SIZE_PLACEHOLDER_RE =
+  /^(?:see\s+(?:measurements?|photos?|pictures?|description|pics?)|check\s+(?:measurements?|photos?)|unmarked|no\s+tag|missing\s+tag|not\s+tagged|not\s+specified|unknown|varies|custom|other|read\s+description|n\/?a|none|-)$/i;
+
+/**
+ * Extracts a standard eBay garment Size from listing title/description text
+ * when AI or a draft provided a non-standard placeholder like "See Measurements"
+ * or a bilingual tag like "S/P", "L/G", "XL/TG".
+ */
+function extractStandardSizeFromText(
+  corpus: string,
+  deptHint: string,
+  allowedValues: string[]
+): string | null {
+  if (!corpus.trim()) return null;
+
+  const tryMap = (raw: string): string | null => {
+    if (allowedValues.length === 0) return raw;
+    return pickBestEbayAspectValue(raw, allowedValues);
+  };
+
+  // 1. Bilingual North American tags (S/P, L/G, XL/TG, XS/TP, M/M, XXL/TTG, 2XL/TTG)
+  const bilingualPatterns: Array<{ re: RegExp; size: string }> = [
+    { re: /\b(?:xxs\/ttp)\b/i, size: "XXS" },
+    { re: /\b(?:xs\/tp)\b/i, size: "XS" },
+    { re: /\b(?:s\/p|s\/ch)\b/i, size: "S" },
+    { re: /\b(?:m\/m)\b/i, size: "M" },
+    { re: /\b(?:l\/g)\b/i, size: "L" },
+    { re: /\b(?:xl\/tg|xl\/eg)\b/i, size: "XL" },
+    { re: /\b(?:2xl\/ttg|xxl\/ttg|2xl\/2tg)\b/i, size: "2XL" },
+    { re: /\b(?:3xl\/tttg|3xl\/3tg)\b/i, size: "3XL" },
+  ];
+  for (const bp of bilingualPatterns) {
+    if (bp.re.test(corpus)) {
+      const hit = tryMap(bp.size);
+      if (hit) return hit;
+    }
+  }
+
+  // 2. Explicit size mentions ("Size S", "Sz M", "Size: Large", "Size 3/4", "Size 10")
+  const explicitMatch = corpus.match(
+    /\b(?:size|sz)\s*[:#-]?\s*(xxs|xs|small|sm|s|medium|med|m|large|lg|l|x-?large|xl|2xl|xxl|3xl|xxxl|4xl|one\s+size|\d{1,2}(?:\/\d{1,2})?[pwlt]?)\b/i
+  );
+  if (explicitMatch?.[1]) {
+    const hit = tryMap(explicitMatch[1]);
+    if (hit) return hit;
+  }
+
+  // 3. Standalone unmistakable size words in title/description
+  const wordMatch = corpus.match(
+    /\b(x-?small|small|medium|large|x-?large|xx-?large|2xl|xxl|3xl|xxxl|4xl|xs|xl)\b/i
+  );
+  if (wordMatch?.[1]) {
+    const hit = tryMap(wordMatch[1]);
+    if (hit) return hit;
+  }
+
+  // 4. Estimate standard letter size from pit-to-pit / chest measurement when tag is truly missing
+  const pitMatch =
+    corpus.match(/(\d{2}(?:\.\d+)?)\s*(?:"|in\.?|inches?)?\s*(?:pit[\s-]?to[\s-]?pit|p2p|armpit[\s-]?to[\s-]?armpit|chest\s+flat)/i) ||
+    corpus.match(/(?:pit[\s-]?to[\s-]?pit|p2p|armpit[\s-]?to[\s-]?armpit)\s*[:=~-]?\s*(?:approx\.?\s*)?(\d{2}(?:\.\d+)?)/i);
+  if (pitMatch?.[1]) {
+    const pit = Number(pitMatch[1]);
+    if (Number.isFinite(pit) && pit >= 14 && pit <= 34) {
+      const isWomen = /\b(women|womens|women's|ladies|juniors|dress|blouse)\b/i.test(
+        `${deptHint} ${corpus}`
+      );
+      let est = "M";
+      if (isWomen) {
+        if (pit < 17) est = "XS";
+        else if (pit < 19) est = "S";
+        else if (pit < 21) est = "M";
+        else if (pit < 23) est = "L";
+        else if (pit < 25) est = "XL";
+        else est = "2XL";
+      } else {
+        if (pit < 18.5) est = "XS";
+        else if (pit < 20.5) est = "S";
+        else if (pit < 22.5) est = "M";
+        else if (pit < 24.5) est = "L";
+        else if (pit < 26.5) est = "XL";
+        else if (pit < 28.5) est = "2XL";
+        else est = "3XL";
+      }
+      const hit = tryMap(est);
+      if (hit) return hit;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Validates, normalizes, and constraint-solves Item Specifics against eBay's live
  * Commerce Taxonomy API (`get_item_aspects_for_category`) BEFORE listing creation
  * or publishing. Eliminates:
- * - Error 25129 (custom values in SELECTION_ONLY aspects like Size/Department/Color)
+ * - Error 25129 (custom values in SELECTION_ONLY aspects like Size/Department/Color, e.g. "See Measurements" or "S/P")
  * - Error 25129 (incompatible dependent aspects like `Size: 3` + `Size Type: Regular` -> auto-sets `Size Type: Juniors`)
  * - Error 25002 (missing required category aspects, wrong casing, overlong values)
  */
@@ -1894,6 +1985,7 @@ export async function normalizeAndValidateEbayAspects(params: {
   categoryId: string;
   specs: Array<{ name: string; value: string }>;
   title?: string;
+  description?: string;
   brand?: string;
   conditionChoice?: StudioConditionChoice;
   siteId?: string;
@@ -1905,10 +1997,15 @@ export async function normalizeAndValidateEbayAspects(params: {
   const {
     categoryId,
     title = "",
+    description = "",
     brand = "",
     conditionChoice = "pre_owned",
     siteId = "0",
   } = params;
+  const fullTextCorpus = [title, description].filter(Boolean).join("\n");
+  const deptHintFromSpecs =
+    params.specs.find((s) => s.name?.trim().toLowerCase() === "department")
+      ?.value || "";
 
   const adjustments: string[] = [];
   const aspectsMeta =
@@ -1980,13 +2077,38 @@ export async function normalizeAndValidateEbayAspects(params: {
 
     const meta = resolveCanonicalAspectMeta(rawName);
     const canonicalName = meta?.localizedAspectName?.trim() || rawName;
+    const canonicalLower = canonicalName.toLowerCase();
     const maxLen = Math.min(65, meta?.aspectConstraint?.aspectMaxLength || 65);
     let finalVal = rawVal.slice(0, maxLen).trim();
 
-    if (meta && (meta.aspectValues?.length || 0) > 0) {
-      const allowed = (meta.aspectValues || [])
-        .map((v) => v.localizedValue?.trim() || "")
-        .filter(Boolean);
+    const allowed = (meta?.aspectValues || [])
+      .map((v) => v.localizedValue?.trim() || "")
+      .filter(Boolean);
+
+    // Catch non-standard placeholder values in Size (e.g. "See Measurements", "See Photos", "Unmarked")
+    // even if Taxonomy metadata wasn't loaded!
+    if (canonicalLower === "size" && INVALID_SIZE_PLACEHOLDER_RE.test(finalVal)) {
+      const extracted = extractStandardSizeFromText(
+        fullTextCorpus,
+        deptHintFromSpecs,
+        allowed
+      );
+      if (extracted) {
+        adjustments.push(`Size: "${finalVal}" → "${extracted}" (extracted from listing/measurements)`);
+        finalVal = extracted;
+      } else {
+        const oneSizeHit = allowed.find((v) => /^one\s+size$/i.test(v));
+        if (oneSizeHit && /\b(hat|cap|beanie|scarf|bag|purse|belt|osfa|one\s+size)\b/i.test(fullTextCorpus)) {
+          adjustments.push(`Size: "${finalVal}" → "${oneSizeHit}"`);
+          finalVal = oneSizeHit;
+        } else {
+          adjustments.push(`Dropped invalid Size placeholder "${finalVal}"`);
+          continue;
+        }
+      }
+    }
+
+    if (meta && allowed.length > 0) {
       const exactHit = allowed.find(
         (v) => v.toLowerCase() === finalVal.toLowerCase()
       );
@@ -1996,9 +2118,17 @@ export async function normalizeAndValidateEbayAspects(params: {
         const isSelectionOnly =
           meta.aspectConstraint?.aspectMode === "SELECTION_ONLY";
         const shouldNormalize =
-          isSelectionOnly || STANDARDIZED_ASPECTS.has(canonicalName.toLowerCase());
+          isSelectionOnly || STANDARDIZED_ASPECTS.has(canonicalLower);
         if (shouldNormalize) {
-          const matched = pickBestEbayAspectValue(finalVal, allowed);
+          const matched =
+            pickBestEbayAspectValue(finalVal, allowed) ||
+            (canonicalLower === "size"
+              ? extractStandardSizeFromText(
+                  fullTextCorpus,
+                  deptHintFromSpecs,
+                  allowed
+                )
+              : null);
           if (matched) {
             adjustments.push(`${canonicalName}: "${finalVal}" → "${matched}"`);
             finalVal = matched;
@@ -2012,7 +2142,7 @@ export async function normalizeAndValidateEbayAspects(params: {
       }
     }
 
-    if (!working.has(canonicalName.toLowerCase())) {
+    if (!working.has(canonicalLower)) {
       setSpec(canonicalName, finalVal);
     }
   }
@@ -2167,7 +2297,25 @@ export async function normalizeAndValidateEbayAspects(params: {
     const key = canonicalName.toLowerCase();
     if (working.has(key)) continue;
 
-    // Never fabricate factual clothing/shoe sizes if completely missing
+    // For required Size, try extracting an actual standard size from title/description/measurements before skipping
+    if (key === "size") {
+      const compatSizeAllowed = (meta.aspectValues || [])
+        .filter(isValueCompatibleWithCurrentSpecs)
+        .map((v) => v.localizedValue?.trim() || "")
+        .filter(Boolean);
+      const fromText = extractStandardSizeFromText(
+        fullTextCorpus,
+        getSpec("department")?.value || deptHintFromSpecs,
+        compatSizeAllowed
+      );
+      if (fromText) {
+        adjustments.push(`Auto-filled required Size="${fromText}" from title/measurements`);
+        setSpec(canonicalName, fromText);
+      }
+      continue;
+    }
+
+    // Never fabricate factual shoe/waist/inseam sizes if completely missing
     if (/^(?:us |uk |eu )?size$|^waist size$|^inseam$|^shoe size$/i.test(key)) {
       continue;
     }
@@ -5348,6 +5496,11 @@ export async function publishEbayFixedPriceListing(
     rawFilteredSpecs.push({ name: rawName, value: rawVal });
   }
 
+  const plainDescForValidation = (params.descriptionHtml || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
   // Run Condition Policy lookup, Seller Defaults lookup, AND Taxonomy Aspect Pre-Flight Validator in parallel!
   const [resolvedCond, sellerDefaults, preValidated] = await Promise.all([
     resolveValidEbayCondition(params.categoryId, params.conditionChoice),
@@ -5356,6 +5509,7 @@ export async function publishEbayFixedPriceListing(
       categoryId: params.categoryId,
       specs: rawFilteredSpecs,
       title: cleanTitle,
+      description: plainDescForValidation,
       brand: prodBrand,
       conditionChoice: params.conditionChoice,
     }),
