@@ -185,7 +185,7 @@ Return ONLY valid JSON with these exact keys:
   "ebayCategoryQuery": "Clean 3-6 word product type + brand query for eBay category lookup (e.g. 'Men Performance T-Shirt' or 'Christmas Village Collectible Figurine')",
   "compSearchQuery": "Clean 4-7 word search query for eBay & Facebook Sold Comps",
   "conditionChoice": "new_sealed" | "new_opened" | "pre_owned" | "for_parts" | "new_with_tags" | "new_without_tags" | "new_with_defects" | "pre_owned_excellent" | "pre_owned_good" | "pre_owned_fair",
-  "conditionDescription": "Honest 1-2 sentence buyer-facing condition & flaw summary (empty string if new_sealed or new_with_tags)",
+  "conditionDescription": "Honest 1-2 sentence physical condition & flaw summary ONLY (empty string if new_sealed or new_with_tags). NEVER mention prices/MSRP ($), brand names, shipping, returns, or promotions here — eBay's condition filter rejects them!",
   "summaryParagraph": "Clean 2-3 sentence buyer-friendly product overview stating what it is, key features, and appeal",
   "extraBullets": ["3 to 5 concise factual bullet highlights read from the photos/tags (size, material, color, era, style, model #)"],
   "facebookCopy": "Friendly 3-5 line Facebook Marketplace post with title, condition, flaws/included info, measurements, and local pickup note",

@@ -4842,6 +4842,7 @@ ${picXml}
     // Brand & MPN are always still sent inside product.aspects.
     let includeBrandMpn =
       !isPlaceholderBrandOrMpn(prodBrand) && !isPlaceholderBrandOrMpn(prodMpn);
+    let includeConditionDesc = Boolean(params.conditionDescription?.trim());
     let includeAutoDecline = floorVal > 0 && floorVal < Number(priceStr);
     let offerId = "";
 
@@ -4864,7 +4865,8 @@ ${picXml}
           },
         },
         ...(restCondition ? { condition: restCondition } : {}),
-        ...(params.conditionDescription?.trim() &&
+        ...(includeConditionDesc &&
+        params.conditionDescription?.trim() &&
         restCondition &&
         restCondition !== "NEW"
           ? {
@@ -5137,6 +5139,21 @@ ${picXml}
             }
           }
           if (addedAny) continue;
+        }
+
+        // Self-heal 4b: eBay SPx_ItemConditionField_IrrelventTerms (error 25019) rejects conditionDescription
+        // if it mentions retail price/MSRP ($), brand, returns, or shipping -> omit conditionDescription & retry
+        if (
+          includeConditionDesc &&
+          /SPx_ItemConditionField|item\s+condition\s+description\s+field|condition\s+unrelated\s+information/i.test(
+            errMsg
+          )
+        ) {
+          console.warn(
+            `[ebay REST] publish(${restSku}) conditionDescription rejected by eBay SPx filter — retrying without conditionDescription`
+          );
+          includeConditionDesc = false;
+          continue;
         }
 
         // Self-heal 5: Invalid condition enum for category — advance through Metadata-resolved candidateQueue
