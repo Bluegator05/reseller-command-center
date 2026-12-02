@@ -304,42 +304,6 @@ function buildHeuristicDraft(params: {
     stripHtmlToPlainText(item.description_html) ||
     item.title;
 
-  const specLines = Object.entries(item.item_specifics || {})
-    .slice(0, 12)
-    .map(([k, v]) => `• ${k}: ${Array.isArray(v) ? v.join(", ") : v}`);
-
-  const descriptionSections = [
-    basePlain,
-    "",
-    "Item Details:",
-    item.brand ? `• Brand: ${item.brand}` : null,
-    `• Condition: ${structuredCategory.conditionLabel}`,
-    structuredCategory.sizeLabel ? `• Size: ${structuredCategory.sizeLabel}` : null,
-    item.weight_oz ? `• Approx. Weight: ${item.weight_oz} oz` : null,
-    ...specLines,
-  ].filter((line): line is string => line !== null);
-
-  const sanitized = sanitizeMarketplaceCopy({
-    title: mappedTitle,
-    description: descriptionSections.join("\n"),
-    targetMarketplace,
-  });
-
-  const compliance = evaluateMarketplaceCompliance({
-    item,
-    targetMarketplace,
-    suggestedPrice: pricing.suggestedPrice,
-    whenMade: taxonomy.whenMade,
-    isSupply: Boolean(taxonomy.isSupply),
-    whoMade: "someone_else",
-  });
-  compliance.sanitizedAdjustments = [...sanitized.adjustments];
-  if (limits.wholeDollarOnly) {
-    compliance.sanitizedAdjustments.push(
-      `Rounded price to whole dollar ($${pricing.suggestedPrice.toFixed(0)}) per ${targetMarketplace} pricing rules`
-    );
-  }
-
   const rawTagCandidates: string[] = [];
   if (item.brand) rawTagCandidates.push(item.brand);
   if (item.category_hint) rawTagCandidates.push(item.category_hint);
@@ -364,6 +328,62 @@ function buildHeuristicDraft(params: {
   }
 
   const tags = sanitizeEtsyTags(rawTagCandidates);
+
+  const specLines = Object.entries(item.item_specifics || {})
+    .slice(0, 12)
+    .map(([k, v]) => `• ${k}: ${Array.isArray(v) ? v.join(", ") : v}`);
+
+  const mercariHashtags =
+    targetMarketplace === "mercari"
+      ? tags
+          .map((t) => `#${t.toLowerCase().replace(/[^a-z0-9]/g, "")}`)
+          .filter((h) => h.length >= 4 && h.length <= 24)
+          .filter((h, i, arr) => arr.indexOf(h) === i)
+          .slice(0, 6)
+          .join(" ")
+      : "";
+
+  const poshStyleKeywords =
+    targetMarketplace === "poshmark" && tags.length > 0
+      ? `Style Keywords: ${tags.slice(0, 7).join(", ")}`
+      : "";
+
+  const descriptionSections = [
+    basePlain,
+    "",
+    "Item Details:",
+    item.brand ? `• Brand: ${item.brand}` : null,
+    `• Condition: ${structuredCategory.conditionLabel}`,
+    structuredCategory.sizeLabel ? `• Size: ${structuredCategory.sizeLabel}` : null,
+    item.weight_oz ? `• Approx. Weight: ${item.weight_oz} oz` : null,
+    ...specLines,
+    poshStyleKeywords ? "" : null,
+    poshStyleKeywords || null,
+    mercariHashtags ? "" : null,
+    mercariHashtags || null,
+  ].filter((line): line is string => line !== null);
+
+  const sanitized = sanitizeMarketplaceCopy({
+    title: mappedTitle,
+    description: descriptionSections.join("\n"),
+    targetMarketplace,
+  });
+
+  const compliance = evaluateMarketplaceCompliance({
+    item,
+    targetMarketplace,
+    suggestedPrice: pricing.suggestedPrice,
+    whenMade: taxonomy.whenMade,
+    isSupply: Boolean(taxonomy.isSupply),
+    whoMade: "someone_else",
+  });
+  compliance.sanitizedAdjustments = [...sanitized.adjustments];
+  if (limits.wholeDollarOnly) {
+    compliance.sanitizedAdjustments.push(
+      `Rounded price to whole dollar ($${pricing.suggestedPrice.toFixed(0)}) per ${targetMarketplace} pricing rules`
+    );
+  }
+
   const categoryPath =
     targetMarketplace === "etsy"
       ? taxonomy.categoryPath
@@ -432,16 +452,19 @@ export async function mapItemForMarketplace(params: {
       `- Under "Men": "Accessories", "Bags", "Jackets & Coats", "Jeans", "Pants", "Shirts", "Shoes", "Shorts", "Suits & Blazers", "Sweaters", "Swim", "Other".`,
       `- Under "Electronics": "Cameras, Photo & Video", "Cell Phones & Accessories", "Computers, Laptops & Parts", "Headphones", "Media", "Networking", "Tablets & Accessories", "Video Games & Consoles", "Wearables", "Other".`,
       `Poshmark Condition MUST be one of: "New With Tags (NWT)", "Like New", "Good", "Fair". Size should be "OS" for Home/Bags/Crafts/Electronics or the exact garment/shoe size.`,
+      `Poshmark SEO: Target 70-80 chars for mappedTitle (front-load Brand + Style/Silhouette + Color + Key Material/Detail + Size + NWT/Occasion). In descriptionPlain, write clean, friendly closet copy with condition & measurements, and finish with a short "Style & Occasion Keywords:" line containing 5-8 genuinely relevant Poshmark buyer search/aesthetic terms (e.g., Homecoming, Cocktail, Party, Boho, Minimalist, Quiet Luxury, Coquette, Preppy, Y2K, Athleisure — ONLY terms that genuinely fit this item, NEVER spam unrelated brand names!). Put the top 3 concise Poshmark Style Tags first in tags[].`,
       `Poshmark Policy: PROHIBITED items include perfumes, colognes, nail polish, aerosols, flammable liquids, used/opened makeup/skincare, medical devices, supplements, food, weapons/knives, heavy appliances/power tools/TVs/furniture, digital goods, and items over 10 lbs.`,
     ].join(" "),
     mercari: [
       `Mercari uses a 3-level Category tree (department > category > subcategory), e.g. "Arts & crafts > Stamping & embossing > Paper punches" or "Men > Coats & jackets > Fleece jacket".`,
       `Mercari Condition MUST be one of: "New", "Like new", "Good", "Fair", "Poor".`,
+      `Mercari SEO: Target 70-80 chars for mappedTitle (front-load Brand + Product Type + Style/Model + Color + Size). Keep descriptionPlain scannable (<= 1000 chars total) with condition, measurements, & features, and end with a single line of 4-6 clean searchable lowercase #hashtags (e.g., #bdarlin #lacedress #homecomingdress #fitandflare #navydress — strictly relevant to THIS item, alphanumeric only, zero unrelated brand spam).`,
       `Mercari Policy: PROHIBITED items include weapons/knives, medical devices, supplements, food, digital goods, gift cards, recalled goods, and counterfeit/replicas. Fragrances/aerosols require a hazmat ground warning.`,
     ].join(" "),
     facebook: [
       `Facebook Marketplace top-level category MUST be one of: "Arts & Crafts", "Home Goods", "Clothing & Accessories", "Bags & Luggage", "Electronics", "Toys & Games", "Antiques & Collectibles", "Tools", "Sporting Goods", "Kitchen & Dining", "Books, Movies & Music", "Musical Instruments", "Jewelry & Watches", "Garden".`,
       `Facebook Condition MUST be one of: "New", "Used - Like New", "Used - Good", "Used - Fair".`,
+      `Facebook SEO: Write a clear, natural search-friendly mappedTitle (<= 99 chars) with Brand + Item Type + Key Detail + Size/Condition so local buyers find it instantly.`,
       `Facebook Commerce Policy: STRICTLY PROHIBITED (high ban risk) are medical/healthcare items (braces, monitors, thermometers, supplements, masks, mobility aids), weapons, alcohol/tobacco/vapes, adult items, digital goods, and recalled items.`,
     ].join(" "),
     etsy: [
@@ -452,13 +475,13 @@ export async function mapItemForMarketplace(params: {
   };
 
   const prompt = [
-    `You are a strict e-commerce cross-listing mapper & policy compliance officer converting an eBay listing for ${target.toUpperCase()}.`,
+    `You are a strict e-commerce SEO copywriter, cross-listing mapper & policy compliance officer converting an eBay listing for ${target.toUpperCase()}.`,
     marketplaceRulesGuide[target],
     `Never mention "eBay" or other rival marketplaces, external URLs, emails, or phone numbers in mappedTitle or descriptionPlain.`,
     `Return ONLY valid JSON matching this schema:`,
     `{`,
-    `  "mappedTitle": string (<= ${limits.maxTitle} chars, keyword-rich, no spammy caps),`,
-    `  "descriptionPlain": string (<= ${limits.maxDescription} chars, clean plain text, zero HTML, zero eBay mentions),`,
+    `  "mappedTitle": string (target near ${limits.maxTitle} chars, strictly <= ${limits.maxTitle} chars, high-intent buyer keywords front-loaded, Title Case, zero filler or spammy caps),`,
+    `  "descriptionPlain": string (<= ${limits.maxDescription} chars, clean plain text, zero HTML, zero eBay mentions, optimized for ${target.toUpperCase()} buyer search),`,
     `  "department": string | null,`,
     `  "category": string (official ${target} category name),`,
     `  "subcategory": string | null,`,
@@ -466,11 +489,11 @@ export async function mapItemForMarketplace(params: {
     `  "sizeLabel": string | null,`,
     `  "whenMade": string (one of: "2020_2026", "2010_2019", "2000_2006", "1990_1999", "1980s", "1970s", "before_1970"),`,
     `  "isSupply": boolean (true if craft supply/tool like stamps, punches, yarn, dies, fabric),`,
-    `  "tags": string[] (up to 13 SEO tags, each <= 20 chars, alphanumeric & spaces only),`,
+    `  "tags": string[] (up to 13 SEO tags, each <= 20 chars, alphanumeric & spaces only; for Poshmark list the best 3 Style Tags first),`,
     `  "policyAllowed": boolean (false ONLY if genuinely prohibited by ${target}'s official seller policy),`,
     `  "policyBlockReason": string | null (required if policyAllowed is false),`,
     `  "policyWarnings": string[] (0-2 important seller warnings, e.g., overweight shipping or sealed requirement),`,
-    `  "translationNotes": string[] (2-4 concise notes explaining category/title/compliance adjustments)`,
+    `  "translationNotes": string[] (2-4 concise notes explaining category/title/SEO/compliance adjustments)`,
     `}`,
     ``,
     `Source Listing:`,

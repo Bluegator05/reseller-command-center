@@ -2288,6 +2288,255 @@ export async function normalizeAndValidateEbayAspects(params: {
 }
 
 /**
+ * Enriches a listing's Item Specifics with eBay's high-traffic `RECOMMENDED`
+ * buyer-filter aspects (Occasion, Pattern, Fabric Type, Closure, Accents,
+ * Features, Season, Theme, Garment Care, Fit, Rise, Heel Style, Toe Shape, etc.)
+ * strictly using facts already present in the listing copy + returns the
+ * remaining unfilled high-value recommended aspects for optional fast AI pass.
+ */
+export function extractRecommendedEbayAspectsFromText(params: {
+  aspectsMeta: EbayTaxonomyAspect[];
+  existingSpecs: Array<{ name: string; value: string }>;
+  textCorpus: string;
+}): {
+  enrichedSpecs: Array<{ name: string; value: string }>;
+  added: string[];
+  unfilledHighValue: Array<{
+    name: string;
+    allowedValues: string[];
+    selectionOnly: boolean;
+  }>;
+} {
+  const { aspectsMeta, existingSpecs, textCorpus } = params;
+  const enriched = [...existingSpecs];
+  const existingMap = new Map<string, string>();
+  for (const s of existingSpecs) {
+    existingMap.set(s.name.trim().toLowerCase(), s.value.trim());
+  }
+  const added: string[] = [];
+  const unfilledHighValue: Array<{
+    name: string;
+    allowedValues: string[];
+    selectionOnly: boolean;
+  }> = [];
+
+  if (aspectsMeta.length === 0) {
+    return { enrichedSpecs: enriched, added, unfilledHighValue };
+  }
+
+  // Never guess factual measurements, SKUs, or identifiers
+  const SKIP_ASPECT_RE =
+    /^(?:(?:us |uk |eu |au )?size|waist size|inseam|chest size|bust|hip|length|width|height|weight|mpn|upc|ean|isbn|gtin|year manufactured|release year|manufacturer part number|california prop 65 warning|personalize|personalization instructions|country\/region of manufacture|custom bundle|bundle description)$/i;
+
+  const HIGH_TRAFFIC_FILTER_ASPECTS = new Set([
+    "occasion",
+    "pattern",
+    "fabric type",
+    "closure",
+    "accents",
+    "features",
+    "season",
+    "theme",
+    "garment care",
+    "fit",
+    "rise",
+    "neckline",
+    "sleeve length",
+    "sleeve type",
+    "dress length",
+    "collar style",
+    "toe shape",
+    "heel style",
+    "upper material",
+    "outsole material",
+    "lining material",
+    "style",
+    "type",
+    "material",
+    "vintage",
+    "character",
+    "era",
+    "format",
+    "language",
+    "genre",
+    "platform",
+    "connectivity",
+    "compatible brand",
+    "power source",
+  ]);
+
+  const isCompatible = (
+    valEntry: NonNullable<EbayTaxonomyAspect["aspectValues"]>[number]
+  ): boolean => {
+    const vcs = valEntry.valueConstraints || [];
+    if (vcs.length === 0) return true;
+    for (const vc of vcs) {
+      const pName = vc.applicableForLocalizedAspectName?.trim().toLowerCase();
+      if (!pName) continue;
+      const cur = existingMap.get(pName);
+      if (!cur) continue;
+      const ok = (vc.applicableForLocalizedAspectValues || []).some(
+        (v) => v.trim().toLowerCase() === cur.toLowerCase()
+      );
+      if (!ok) return false;
+    }
+    return true;
+  };
+
+  // High-precision keyword -> standard eBay value rules for the top Cassini filter facets
+  const KEYWORD_RULES: Record<
+    string,
+    Array<{ test: RegExp; prefer: string[] }>
+  > = {
+    closure: [
+      { test: /\b(zipper|zip[\s-]?back|zip[\s-]?up|hidden\s+zip|full\s+zip|quarter\s+zip|half\s+zip)\b/i, prefer: ["Zip"] },
+      { test: /\b(button[\s-]?up|button[\s-]?down|button[\s-]?front|buttons)\b/i, prefer: ["Button"] },
+      { test: /\b(pullover|pull[\s-]?on|slip[\s-]?on)\b/i, prefer: ["Pullover", "Pull On", "Slip On"] },
+      { test: /\b(lace[\s-]?up|shoelace)\b/i, prefer: ["Lace Up"] },
+      { test: /\b(hook\s*(?:&|and)\s*eye)\b/i, prefer: ["Hook & Eye"] },
+      { test: /\b(hook\s*(?:&|and)\s*loop|velcro)\b/i, prefer: ["Hook & Loop"] },
+      { test: /\b(snap\s+closure|snap\s+button|snaps)\b/i, prefer: ["Snap"] },
+      { test: /\b(tie[\s-]?back|tie[\s-]?waist|wrap\s+tie|tie\s+closure)\b/i, prefer: ["Tie"] },
+      { test: /\b(drawstring)\b/i, prefer: ["Drawstring"] },
+      { test: /\b(buckle)\b/i, prefer: ["Buckle"] },
+    ],
+    occasion: [
+      { test: /\b(homecoming|prom|cocktail|party|parties|semi[\s-]?formal|evening|clubwear|night\s+out)\b/i, prefer: ["Party/Cocktail", "Formal"] },
+      { test: /\b(wedding|bridal|bridesmaid)\b/i, prefer: ["Wedding", "Formal"] },
+      { test: /\b(business|office|career|professional|workwear)\b/i, prefer: ["Business", "Workwear"] },
+      { test: /\b(activewear|workout|gym|running|athleisure|athletic|yoga)\b/i, prefer: ["Activewear"] },
+      { test: /\b(travel|vacation|resort|beach)\b/i, prefer: ["Travel", "Casual"] },
+      { test: /\b(casual|everyday|weekend)\b/i, prefer: ["Casual"] },
+    ],
+    "fabric type": [
+      { test: /\b(lace|floral\s+lace)\b/i, prefer: ["Lace"] },
+      { test: /\b(denim)\b/i, prefer: ["Denim"] },
+      { test: /\b(chiffon)\b/i, prefer: ["Chiffon"] },
+      { test: /\b(satin)\b/i, prefer: ["Satin"] },
+      { test: /\b(velvet)\b/i, prefer: ["Velvet"] },
+      { test: /\b(corduroy)\b/i, prefer: ["Corduroy"] },
+      { test: /\b(fleece)\b/i, prefer: ["Fleece"] },
+      { test: /\b(knit|ribbed\s+knit)\b/i, prefer: ["Knit"] },
+      { test: /\b(mesh|tulle)\b/i, prefer: ["Mesh", "Tulle"] },
+      { test: /\b(linen)\b/i, prefer: ["Linen"] },
+      { test: /\b(flannel)\b/i, prefer: ["Flannel"] },
+      { test: /\b(jersey)\b/i, prefer: ["Jersey"] },
+      { test: /\b(tweed)\b/i, prefer: ["Tweed"] },
+      { test: /\b(canvas)\b/i, prefer: ["Canvas"] },
+      { test: /\b(chambray)\b/i, prefer: ["Chambray"] },
+    ],
+    pattern: [
+      { test: /\b(floral|flower|botanical)\b/i, prefer: ["Floral"] },
+      { test: /\b(striped|stripes|pinstripe)\b/i, prefer: ["Striped"] },
+      { test: /\b(plaid|tartan|gingham|checkered)\b/i, prefer: ["Plaid", "Check"] },
+      { test: /\b(polka\s+dot|spotted)\b/i, prefer: ["Polka Dot"] },
+      { test: /\b(leopard|cheetah|zebra|animal\s+print|snakeskin)\b/i, prefer: ["Animal Print"] },
+      { test: /\b(camo|camouflage)\b/i, prefer: ["Camouflage"] },
+      { test: /\b(tie[\s-]?dye)\b/i, prefer: ["Tie-Dye"] },
+      { test: /\b(paisley)\b/i, prefer: ["Paisley"] },
+      { test: /\b(geometric|chevron|argyle|herringbone)\b/i, prefer: ["Geometric"] },
+      { test: /\b(colorblock|color[\s-]?block)\b/i, prefer: ["Colorblock"] },
+      { test: /\b(solid\s+color|solid)\b/i, prefer: ["Solid"] },
+    ],
+    accents: [
+      { test: /\b(bow|tie[\s-]?back\s+bow)\b/i, prefer: ["Bow"] },
+      { test: /\b(ruffle|ruffled|ruffles)\b/i, prefer: ["Ruffle"] },
+      { test: /\b(sequin|sequined|sequins)\b/i, prefer: ["Sequin"] },
+      { test: /\b(embroidered|embroidery)\b/i, prefer: ["Embroidered"] },
+      { test: /\b(pleated|pleats)\b/i, prefer: ["Pleated"] },
+      { test: /\b(beaded|beading|rhinestone)\b/i, prefer: ["Beaded", "Rhinestone"] },
+      { test: /\b(fringe|tassel)\b/i, prefer: ["Fringe", "Tassel"] },
+      { test: /\b(lace\s+trim|lace\s+bodice|lace)\b/i, prefer: ["Lace"] },
+      { test: /\b(zipper)\b/i, prefer: ["Zipper"] },
+      { test: /\b(button|buttons)\b/i, prefer: ["Button"] },
+      { test: /\b(logo)\b/i, prefer: ["Logo"] },
+    ],
+    "garment care": [
+      { test: /\b(machine\s+wash(?:able)?)\b/i, prefer: ["Machine Washable"] },
+      { test: /\b(hand\s+wash)\b/i, prefer: ["Hand Wash Only"] },
+      { test: /\b(dry\s+clean)\b/i, prefer: ["Dry Clean Only"] },
+    ],
+    vintage: [
+      { test: /\b(vintage|vtg|1950s|1960s|1970s|1980s|1990s|50s|60s|70s|80s|90s|y2k|retro\s+90s)\b/i, prefer: ["Yes"] },
+    ],
+  };
+
+  for (const meta of aspectsMeta) {
+    const canonicalName = meta.localizedAspectName?.trim();
+    if (!canonicalName) continue;
+    const key = canonicalName.toLowerCase();
+    if (existingMap.has(key) || SKIP_ASPECT_RE.test(key)) continue;
+
+    const isRecommended =
+      meta.aspectConstraint?.aspectUsage === "RECOMMENDED" ||
+      Boolean(meta.aspectConstraint?.aspectRequired) ||
+      HIGH_TRAFFIC_FILTER_ASPECTS.has(key);
+    if (!isRecommended) continue;
+
+    const allowed = (meta.aspectValues || [])
+      .filter(isCompatible)
+      .map((v) => v.localizedValue?.trim() || "")
+      .filter(Boolean);
+
+    const pickFromAllowed = (prefs: string[]): string | null => {
+      if (allowed.length === 0) return prefs[0] || null;
+      for (const p of prefs) {
+        const hit = allowed.find((a) => a.toLowerCase() === p.toLowerCase());
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    let matchedVal: string | null = null;
+
+    // 1. High-precision keyword rules first
+    const rules = KEYWORD_RULES[key];
+    if (rules) {
+      for (const r of rules) {
+        if (r.test.test(textCorpus)) {
+          const hit = pickFromAllowed(r.prefer);
+          if (hit) {
+            matchedVal = hit;
+            break;
+          }
+        }
+      }
+    }
+
+    // 2. Direct whole-word match against category's official standard values (longest first, >= 5 chars to avoid false hits)
+    if (!matchedVal && allowed.length > 0 && HIGH_TRAFFIC_FILTER_ASPECTS.has(key)) {
+      const sorted = [...allowed]
+        .filter((v) => v.length >= 5 && !/^(other|mixed|multi|none|solid|small|large)$/i.test(v))
+        .sort((a, b) => b.length - a.length);
+      for (const val of sorted) {
+        const escaped = val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`\\b${escaped}\\b`, "i").test(textCorpus)) {
+          matchedVal = val;
+          break;
+        }
+      }
+    }
+
+    if (matchedVal) {
+      enriched.push({ name: canonicalName, value: matchedVal });
+      existingMap.set(key, matchedVal);
+      added.push(`${canonicalName}="${matchedVal}"`);
+    } else if (
+      HIGH_TRAFFIC_FILTER_ASPECTS.has(key) &&
+      unfilledHighValue.length < 12
+    ) {
+      unfilledHighValue.push({
+        name: canonicalName,
+        allowedValues: allowed.slice(0, 24),
+        selectionOnly: meta.aspectConstraint?.aspectMode === "SELECTION_ONLY",
+      });
+    }
+  }
+
+  return { enrichedSpecs: enriched, added, unfilledHighValue };
+}
+
+/**
  * Reconciles eBay Best Offer Auto-Accept and Minimum Best Offer (auto-decline)
  * thresholds against a target Buy It Now price so eBay NEVER rejects
  * `RelistFixedPriceItem` or `ReviseFixedPriceItem` when the asking price drops.

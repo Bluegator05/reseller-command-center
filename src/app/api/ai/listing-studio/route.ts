@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+  extractRecommendedEbayAspectsFromText,
   normalizeAndValidateEbayAspects,
   sanitizeConditionDescriptionForEbay,
   suggestEbayCategories,
@@ -182,14 +183,14 @@ ${userFacts || "(None provided — rely on photos)"}
 
 Return ONLY valid JSON with these exact keys:
 {
-  "title": "High-converting eBay SEO title, strictly <= 80 characters, Title Case, NO emojis, NO all-caps spam, NO 'LOOK!' or 'L@@K'",
+  "title": "High-converting eBay Cassini SEO title: target 72-80 characters (STRICTLY <= 80 chars), Title Case. Front-load highest-intent buyer keywords in order: Brand + Department/Gender + Product/Style + Model # (if visible) + Key Material/Feature + Color + Size + High-Intent Occasion/Condition (e.g. NWT, Party, Prom, Cocktail, Casual, Vintage, Y2K). Use '&' instead of 'and' when helpful. ZERO filler ('Cute', 'Nice', 'Awesome', 'LOOK!', 'L@@K', 'WOW'), ZERO emojis, ZERO punctuation spam ('***', '!!!'), ZERO duplicate words.",
   "brand": "Exact visible brand name or Unbranded",
   "ebayCategoryQuery": "Clean 3-6 word product type + brand query for eBay category lookup (e.g. 'Men Performance T-Shirt' or 'Christmas Village Collectible Figurine')",
   "compSearchQuery": "Clean 4-7 word search query for eBay & Facebook Sold Comps",
   "conditionChoice": "new_sealed" | "new_opened" | "pre_owned" | "for_parts" | "new_with_tags" | "new_without_tags" | "new_with_defects" | "pre_owned_excellent" | "pre_owned_good" | "pre_owned_fair",
   "conditionDescription": "Honest 1-2 sentence physical condition & flaw summary ONLY (empty string if new_sealed or new_with_tags). NEVER mention prices/MSRP ($), brand names, shipping, returns, or promotions here — eBay's condition filter rejects them!",
-  "summaryParagraph": "Clean 2-3 sentence buyer-friendly product overview stating what it is, key features, and appeal",
-  "extraBullets": ["3 to 5 concise factual bullet highlights read from the photos/tags (size, material, color, era, style, model #)"],
+  "summaryParagraph": "SEO-rich 2-3 sentence buyer-friendly product overview that naturally incorporates the primary search phrase (Brand + Item Type + Style/Model + Material/Color + Occasion/Use Case) plus key features buyers search for",
+  "extraBullets": ["4 to 6 concise factual bullet highlights read from the photos/tags (exact size/measurements, material/fabric, pattern, closure, accents, era/style, care instructions, model #)"],
   "facebookCopy": "Friendly 3-5 line Facebook Marketplace post with title, condition, flaws/included info, measurements, and local pickup note",
   "itemSpecifics": [
     { "name": "Brand", "value": "..." },
@@ -212,8 +213,8 @@ Important rules for conditionChoice & itemSpecifics:
 - For non-clothing items, use "new_sealed", "new_opened", "pre_owned", or "for_parts".
 - For clothing, ALWAYS include "Department" ("Women", "Men", "Girls", "Boys", "Unisex Adults"), "Size", AND "Size Type" ("Regular", "Juniors", "Petite", "Plus", "Tall", "Big & Tall", "Maternity").
 - CRITICAL eBay sizing rule: Odd women's numeric sizes (1, 3, 5, 7, 9, 11, 13, 15) MUST have Size Type = "Juniors" (never "Regular"). If a tag says a dual size like "3/4" or "5/6", set Size to a single standard value like "3" or "5" (not "3/4") and put "3/4" in the title/description.
-- For shoes, use "US Shoe Size" (number only like "9" or "10.5"), "Department", "Style", "Type", "Color", and "Brand".
-- Include 6 to 10 high-value eBay Item Specifics appropriate for this exact product (e.g. Brand, Type, Model, Color, Size, Size Type, Department, Material, Style, Occasion, Vintage, MPN, Country/Region of Manufacture).
+- For shoes, use "US Shoe Size" (number only like "9" or "10.5"), "Department", "Style", "Type", "Color", "Upper Material", "Toe Shape", "Closure", and "Brand".
+- MAXIMIZE eBay Cassini filter visibility: include 12 to 16 factual, high-traffic eBay Item Specifics visible in the photos/tags (e.g. Brand, Type, Model, Color, Size, Size Type, Department, Material, Fabric Type, Pattern, Style, Neckline, Sleeve Length, Dress Length, Closure, Accents, Features, Occasion, Season, Theme, Garment Care, Vintage, MPN, Country/Region of Manufacture). Only include specifics you can genuinely see or infer with high confidence — NEVER fabricate.
 - Never include empty values or "N/A". Each value must be <= 60 chars.
 - If the seller specified flaws, missing items, or testing status, reflect them accurately and honestly.`;
 
@@ -403,8 +404,8 @@ Important rules for conditionChoice & itemSpecifics:
   const primaryCat = suggestedCategories[0];
 
   // Validate & constraint-solve AI specifics against eBay's live Taxonomy rules
-  // right away (e.g. auto-adds Size Type="Juniors" for odd sizes, normalizes SELECTION_ONLY values,
-  // and pre-fills required category specifics so the user sees clean eBay-ready specifics immediately!)
+  // right away, AND enrich with eBay's high-traffic RECOMMENDED buyer-filter specifics
+  // (Occasion, Pattern, Fabric Type, Closure, Accents, Season, Theme, Garment Care, etc.)
   let validatedSpecs = itemSpecifics;
   if (primaryCat?.categoryId) {
     try {
@@ -415,7 +416,71 @@ Important rules for conditionChoice & itemSpecifics:
         brand,
         conditionChoice: resolvedCondition,
       });
-      validatedSpecs = checked.specs;
+
+      const textCorpus = [title, descriptionPlain, userFacts]
+        .filter(Boolean)
+        .join("\n");
+      const rec = extractRecommendedEbayAspectsFromText({
+        aspectsMeta: checked.aspectsMeta,
+        existingSpecs: checked.specs,
+        textCorpus,
+      });
+      validatedSpecs = rec.enrichedSpecs;
+
+      // Fast lightweight text-only Gemini pass (~1s, no images) to fill any remaining
+      // genuinely supported high-traffic eBay filter specifics from exact allowed values
+      if (apiKey && rec.unfilledHighValue.length >= 3 && validatedSpecs.length < 18) {
+        try {
+          const aspectCatalog = rec.unfilledHighValue.slice(0, 10).map((a) => ({
+            name: a.name,
+            mode: a.selectionOnly ? "SELECTION_ONLY" : "PREFERRED",
+            allowedValues: a.allowedValues.slice(0, 20),
+          }));
+          const enrichPrompt = `You are an eBay Cassini SEO specialist. Fill ONLY the missing eBay Item Specifics below that are genuinely supported by the listing title & description. Skip any aspect that is uncertain or not applicable.
+When allowedValues are provided, you MUST pick an exact value from allowedValues.
+
+Listing Title: ${title}
+Description: ${descriptionPlain.slice(0, 900)}
+Already Filled Specifics: ${JSON.stringify(validatedSpecs)}
+Missing eBay Recommended Filter Specifics:
+${JSON.stringify(aspectCatalog)}
+
+Return ONLY valid JSON: { "additionalSpecifics": [{ "name": "...", "value": "..." }] }`;
+
+          const enrichRes = await generateGeminiJson<{
+            additionalSpecifics?: Array<{ name?: string; value?: string }>;
+          }>({
+            task: "mapper",
+            apiKey,
+            parts: [{ text: enrichPrompt }],
+          });
+          const extras = Array.isArray(enrichRes.data?.additionalSpecifics)
+            ? enrichRes.data.additionalSpecifics
+                .filter(
+                  (s): s is { name: string; value: string } =>
+                    Boolean(s?.name?.trim() && s?.value?.trim())
+                )
+                .map((s) => ({ name: s.name.trim(), value: s.value.trim() }))
+            : [];
+          if (extras.length > 0) {
+            const merged = [...validatedSpecs, ...extras];
+            // Re-validate against cached Taxonomy rules so every enriched value is 100% compliant
+            const rechecked = await normalizeAndValidateEbayAspects({
+              categoryId: primaryCat.categoryId,
+              specs: merged,
+              title,
+              brand,
+              conditionChoice: resolvedCondition,
+            });
+            validatedSpecs = rechecked.specs;
+          }
+        } catch (enrichErr) {
+          console.warn(
+            "[/api/ai/listing-studio] Recommended aspect AI enrichment skipped:",
+            enrichErr
+          );
+        }
+      }
     } catch (taxErr) {
       console.warn("[/api/ai/listing-studio] Taxonomy pre-check warning:", taxErr);
     }
