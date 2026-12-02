@@ -2657,11 +2657,11 @@ export function ListingStudioPanel({
                 <label className="block text-[11px] font-semibold text-[#444B52] mb-1">
                   CONDITION NOTES (SHOWN PROMINENTLY ON EBAY)
                 </label>
-                <input
-                  type="text"
+                <textarea
+                  rows={2}
                   value={editCondDesc}
                   onChange={(e) => setEditCondDesc(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-lg border border-[#DDE2DF]"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-[#DDE2DF] resize-y"
                 />
               </div>
               <div>

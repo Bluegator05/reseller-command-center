@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import {
+  normalizeAndValidateEbayAspects,
+  sanitizeConditionDescriptionForEbay,
   suggestEbayCategories,
   type StudioConditionChoice,
   type SuggestedEbayCategory,
@@ -208,7 +210,10 @@ Return ONLY valid JSON with these exact keys:
 Important rules for conditionChoice & itemSpecifics:
 - For clothing, shoes, and fashion accessories, ALWAYS prefer eBay's official apparel conditions: "new_with_tags" (if retail hang tags are attached), "new_without_tags", "new_with_defects" (new with imperfections/flaws), "pre_owned_excellent", "pre_owned_good", or "pre_owned_fair".
 - For non-clothing items, use "new_sealed", "new_opened", "pre_owned", or "for_parts".
-- Include 6 to 10 high-value eBay Item Specifics appropriate for this exact product (e.g. Brand, Type, Model, Color, Size, Department, Material, Style, Occasion, Vintage, MPN, Country/Region of Manufacture).
+- For clothing, ALWAYS include "Department" ("Women", "Men", "Girls", "Boys", "Unisex Adults"), "Size", AND "Size Type" ("Regular", "Juniors", "Petite", "Plus", "Tall", "Big & Tall", "Maternity").
+- CRITICAL eBay sizing rule: Odd women's numeric sizes (1, 3, 5, 7, 9, 11, 13, 15) MUST have Size Type = "Juniors" (never "Regular"). If a tag says a dual size like "3/4" or "5/6", set Size to a single standard value like "3" or "5" (not "3/4") and put "3/4" in the title/description.
+- For shoes, use "US Shoe Size" (number only like "9" or "10.5"), "Department", "Style", "Type", "Color", and "Brand".
+- Include 6 to 10 high-value eBay Item Specifics appropriate for this exact product (e.g. Brand, Type, Model, Color, Size, Size Type, Department, Material, Style, Occasion, Vintage, MPN, Country/Region of Manufacture).
 - Never include empty values or "N/A". Each value must be <= 60 chars.
 - If the seller specified flaws, missing items, or testing status, reflect them accurately and honestly.`;
 
@@ -397,6 +402,30 @@ Important rules for conditionChoice & itemSpecifics:
   );
   const primaryCat = suggestedCategories[0];
 
+  // Validate & constraint-solve AI specifics against eBay's live Taxonomy rules
+  // right away (e.g. auto-adds Size Type="Juniors" for odd sizes, normalizes SELECTION_ONLY values,
+  // and pre-fills required category specifics so the user sees clean eBay-ready specifics immediately!)
+  let validatedSpecs = itemSpecifics;
+  if (primaryCat?.categoryId) {
+    try {
+      const checked = await normalizeAndValidateEbayAspects({
+        categoryId: primaryCat.categoryId,
+        specs: itemSpecifics,
+        title,
+        brand,
+        conditionChoice: resolvedCondition,
+      });
+      validatedSpecs = checked.specs;
+    } catch (taxErr) {
+      console.warn("[/api/ai/listing-studio] Taxonomy pre-check warning:", taxErr);
+    }
+  }
+
+  const safeConditionDescription =
+    resolvedCondition === "new_sealed" || resolvedCondition === "new_with_tags"
+      ? ""
+      : sanitizeConditionDescriptionForEbay(conditionDescription);
+
   const facebookCopy = (
     ai.facebookCopy?.trim() ||
     `${title}\n\nCondition: ${conditionLabelMap[resolvedCondition]}${testedLine ? ` (${testedLine})` : ""}${flawsLine ? `\nFlaws noted: ${flawsLine}` : ""}${includedLine ? `\nIncludes: ${includedLine}` : ""}${measurementsLine ? `\nMeasurements: ${measurementsLine}` : ""}\n\nPrice: $${Math.round(suggestedPrice)} — Local pickup available. Message if interested!`
@@ -409,7 +438,7 @@ Important rules for conditionChoice & itemSpecifics:
     title,
     brand,
     conditionChoice: resolvedCondition,
-    conditionDescription,
+    conditionDescription: safeConditionDescription,
     descriptionPlain,
     descriptionHtml,
     facebookCopy,
@@ -417,7 +446,7 @@ Important rules for conditionChoice & itemSpecifics:
     suggestedCategories,
     selectedCategoryId: primaryCat?.categoryId || "",
     selectedCategoryPath: primaryCat?.categoryPath || "",
-    itemSpecifics,
+    itemSpecifics: validatedSpecs,
     suggestedPrice,
     lowCompPrice,
     highCompPrice,

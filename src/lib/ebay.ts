@@ -1233,11 +1233,15 @@ function buildItemSpecificsXml(
   return nvlXml ? `<ItemSpecifics>\n${nvlXml}\n    </ItemSpecifics>` : "";
 }
 
-interface EbayTaxonomyAspect {
+export interface EbayTaxonomyAspect {
   localizedAspectName?: string;
   aspectConstraint?: {
     aspectRequired?: boolean;
-    aspectMode?: string;
+    aspectMode?: string; // "FREE_TEXT" | "SELECTION_ONLY"
+    aspectDataType?: string;
+    aspectMaxLength?: number;
+    itemToAspectCardinality?: string; // "SINGLE" | "MULTI"
+    aspectUsage?: string;
   };
   aspectValues?: Array<{
     localizedValue?: string;
@@ -1248,19 +1252,71 @@ interface EbayTaxonomyAspect {
   }>;
 }
 
-async function fetchEbayCategoryAspects(
+const categoryAspectsCache = new Map<
+  string,
+  { aspects: EbayTaxonomyAspect[]; expiresAtMs: number }
+>();
+
+export async function fetchEbayCategoryAspects(
   categoryId: string,
   siteId = "0"
 ): Promise<EbayTaxonomyAspect[]> {
   if (!categoryId || !/^\d+$/.test(categoryId)) return [];
   const treeId = siteId === "100" ? "100" : "0";
+  const cacheKey = `${treeId}:${categoryId}`;
+  const cached = categoryAspectsCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAtMs) {
+    return cached.aspects;
+  }
+
+  const path = `/commerce/taxonomy/v1/category_tree/${treeId}/get_item_aspects_for_category?category_id=${encodeURIComponent(
+    categoryId
+  )}`;
+
+  const saveCache = (aspects: EbayTaxonomyAspect[]) => {
+    if (aspects.length === 0) return aspects;
+    if (categoryAspectsCache.size > 200) {
+      const oldestKey = categoryAspectsCache.keys().next().value;
+      if (oldestKey) categoryAspectsCache.delete(oldestKey);
+    }
+    categoryAspectsCache.set(cacheKey, {
+      aspects,
+      expiresAtMs: Date.now() + 6 * 60 * 60 * 1000,
+    });
+    return aspects;
+  };
+
+  // Primary: Application OAuth token (Taxonomy API is public application-scoped)
   try {
-    const data = await ebayRequest<{ aspects?: EbayTaxonomyAspect[] }>(
-      `/commerce/taxonomy/v1/category_tree/${treeId}/get_item_aspects_for_category?category_id=${encodeURIComponent(
-        categoryId
-      )}`
-    );
-    return data.aspects || [];
+    const { apiBase } = getEbayBaseUrls();
+    const url = `${apiBase}${path}`;
+    const send = async (forceRefresh: boolean) => {
+      const token = await getEbayAppAccessToken(forceRefresh);
+      return fetch(url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          "Content-Language": "en-US",
+        },
+        cache: "no-store",
+      });
+    };
+    let res = await send(false);
+    if (res.status === 401) {
+      res = await send(true);
+    }
+    if (res.ok) {
+      const data = (await res.json()) as { aspects?: EbayTaxonomyAspect[] };
+      return saveCache(Array.isArray(data.aspects) ? data.aspects : []);
+    }
+  } catch {
+    // Fall back to user-scoped ebayRequest below
+  }
+
+  try {
+    const data = await ebayRequest<{ aspects?: EbayTaxonomyAspect[] }>(path);
+    return saveCache(Array.isArray(data.aspects) ? data.aspects : []);
   } catch (err) {
     console.warn(
       `[ebay] Taxonomy get_item_aspects_for_category(${categoryId}) warning:`,
@@ -1519,6 +1575,138 @@ function pickBestEbayAspectValue(
     if (byCompact.has(compact(bare))) return byCompact.get(compact(bare))!;
   }
 
+  // 6. Slash / dual sizes (e.g. "3/4" -> "3" or "4", "S/M" -> "S" or "M", "10/12" -> "10")
+  const dualMatch = clean.match(/^([a-z0-9.]+)\s*[/-]\s*([a-z0-9.]+)$/i);
+  if (dualMatch) {
+    for (const part of [dualMatch[1], dualMatch[2]]) {
+      const pLower = part.toLowerCase();
+      if (byLower.has(pLower)) return byLower.get(pLower)!;
+      if (byCompact.has(compact(pLower))) return byCompact.get(compact(pLower))!;
+    }
+  }
+
+  // 7. Jeans / pants waist x inseam (e.g. "32x30" -> "32 in" / "32") & inch unit variants
+  const waistInseam = clean.match(/^(\d{2})\s*[x×]\s*(\d{2})$/i);
+  if (waistInseam) {
+    for (const cand of [`${waistInseam[1]} in`, waistInseam[1]]) {
+      if (byLower.has(cand)) return byLower.get(cand)!;
+    }
+  }
+  const numOnly = clean.match(/^(\d+(?:\.\d+)?)\s*(?:in|inch|inches|")?$/i);
+  if (numOnly) {
+    for (const cand of [numOnly[1], `${numOnly[1]} in`, `${numOnly[1]}"`]) {
+      if (byLower.has(cand)) return byLower.get(cand)!;
+    }
+  }
+
+  // 8. Standard eBay color synonyms (e.g. "Navy Blue" -> "Blue", "Burgundy" -> "Red", "Tan" -> "Beige")
+  const colorSynonyms: Array<{ test: RegExp; targets: string[] }> = [
+    {
+      test: /\b(navy|royal|cobalt|sky|baby\s*blue|light\s*blue|dark\s*blue|indigo|denim|cerulean|periwinkle|slate\s*blue|teal|turquoise|aqua)\b/i,
+      targets: ["blue", "navy"],
+    },
+    {
+      test: /\b(burgundy|maroon|wine|crimson|scarlet|brick|garnet|ruby|cherry|coral)\b/i,
+      targets: ["red", "burgundy"],
+    },
+    {
+      test: /\b(hot\s*pink|blush|rose|magenta|fuchsia|mauve|salmon|dusty\s*pink)\b/i,
+      targets: ["pink"],
+    },
+    {
+      test: /\b(cream|off[\s-]?white|eggshell|ecru|pearl|alabaster|bone|champagne)\b/i,
+      targets: ["ivory", "beige", "white"],
+    },
+    {
+      test: /\b(tan|khaki|camel|taupe|sand|nude|oatmeal|stone|buff|wheat)\b/i,
+      targets: ["beige", "brown"],
+    },
+    {
+      test: /\b(charcoal|slate|heather\s*gr[ae]y|light\s*gr[ae]y|dark\s*gr[ae]y|grey|gray|ash|pewter)\b/i,
+      targets: ["gray", "grey", "silver"],
+    },
+    {
+      test: /\b(olive|sage|emerald|forest|mint|lime|hunter|kelly|moss|jade|army|khaki\s*green|seafoam)\b/i,
+      targets: ["green"],
+    },
+    {
+      test: /\b(mustard|lemon|canary|ochre|amber|sunflower|butter)\b/i,
+      targets: ["yellow", "gold"],
+    },
+    {
+      test: /\b(lavender|lilac|plum|violet|eggplant|aubergine|orchid|amethyst|grape)\b/i,
+      targets: ["purple"],
+    },
+    {
+      test: /\b(espresso|chocolate|cognac|mahogany|chestnut|rust|copper|bronze|mocha|cinnamon|walnut)\b/i,
+      targets: ["brown"],
+    },
+    {
+      test: /\b(multi[\s-]?colou?r|multi|rainbow|floral|tie[\s-]?dye|camo|camouflage|plaid|checkered)\b/i,
+      targets: ["multicolor", "multi-color"],
+    },
+    {
+      test: /\b(peach|apricot|tangerine|burnt\s*orange|terracotta)\b/i,
+      targets: ["orange"],
+    },
+    {
+      test: /\b(jet\s*black|ebony|onyx|noir)\b/i,
+      targets: ["black"],
+    },
+  ];
+  for (const rule of colorSynonyms) {
+    if (rule.test.test(clean)) {
+      for (const t of rule.targets) {
+        if (byLower.has(t)) return byLower.get(t)!;
+      }
+    }
+  }
+
+  // 9. Standard eBay Department synonyms
+  const deptGroups: string[][] = [
+    ["women", "womens", "women's", "woman", "ladies", "female", "juniors", "junior"],
+    ["men", "mens", "men's", "man", "male"],
+    ["unisex adults", "unisex", "adults", "adult"],
+    ["unisex kids", "kids", "youth", "children", "child"],
+    ["unisex baby & toddler", "baby & toddler", "baby", "infant", "toddler"],
+    ["girls", "girl", "girl's"],
+    ["boys", "boy", "boy's"],
+  ];
+  for (const grp of deptGroups) {
+    if (grp.includes(lower)) {
+      for (const cand of grp) {
+        if (byLower.has(cand)) return byLower.get(cand)!;
+      }
+    }
+  }
+
+  // 10. Clean "&" / "and" / hyphen / word-subset match for multi-word eBay standard labels
+  // (e.g. "Fit and Flare" -> "Fit & Flare", "A Line" -> "A-Line", "Knee-Length" -> "Knee Length")
+  const normWords = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/&/g, " and ")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+  const inputWords = normWords(clean);
+  if (inputWords.length > 0) {
+    const inputJoined = inputWords.join(" ");
+    for (const val of allowedValues) {
+      if (normWords(val).join(" ") === inputJoined) return val;
+    }
+    // Check if an allowed value's words are all contained in the input (longest match first)
+    const sortedAllowed = [...allowedValues].sort((a, b) => b.length - a.length);
+    for (const val of sortedAllowed) {
+      const vw = normWords(val);
+      if (vw.length === 0) continue;
+      if (vw.every((w) => inputWords.includes(w))) {
+        return val;
+      }
+    }
+  }
+
   return null;
 }
 
@@ -1558,6 +1746,545 @@ async function resolveValidEbayAspectReplacement(params: {
   }
 
   return { action: "unmatched", sampleOptions: [] };
+}
+
+/**
+ * Strips retail prices ($ / MSRP), return/shipping policy remarks, and promo
+ * fluff from `conditionDescription` so eBay's `SPx_ItemConditionField_IrrelventTerms`
+ * (error 25019) never rejects a listing.
+ */
+export function sanitizeConditionDescriptionForEbay(
+  raw: string | null | undefined
+): string {
+  const text = (raw || "").trim();
+  if (!text) return "";
+
+  const sentences = text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const kept: string[] = [];
+  for (const s of sentences) {
+    // Drop sentences that mention returns, refunds, shipping, promos, or URLs
+    if (
+      /\b(no\s+returns?|returns?\s+accepted|return\s+policy|refund|free\s+shipping|fast\s+shipping|ships?\s+fast|check\s+out\s+my\s+store|bundle\s+and\s+save|https?:\/\/|www\.)\b/i.test(
+        s
+      )
+    ) {
+      continue;
+    }
+    // Strip inline price/MSRP fragments like "(MSRP $49.90)" or "retails for $88"
+    const cleaned = s
+      .replace(
+        /\(?\b(?:msrp|retail(?:s\s+for)?|orig(?:inal(?:ly)?)?|price|value|tag(?:ged)?\s+at)\s*[:=]?\s*\$?\d+(?:[.,]\d{1,2})?\)?/gi,
+        ""
+      )
+      .replace(/\$\d+(?:[.,]\d{1,2})?/g, "")
+      .replace(/\s{2,}/g, " ")
+      .replace(/\s+([.,;!?])/g, "$1")
+      .trim();
+    if (cleaned.length >= 4) {
+      kept.push(cleaned);
+    }
+  }
+
+  return kept.join(" ").trim().slice(0, 1000);
+}
+
+/**
+ * Parses raw eBay Sell Inventory REST JSON error payloads into concise,
+ * human-readable actionable text instead of raw JSON blobs.
+ */
+export function formatFriendlyEbayError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || "eBay publish failed");
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart === -1) return raw;
+
+  try {
+    const parsed = JSON.parse(raw.slice(jsonStart)) as {
+      errors?: Array<{
+        errorId?: number;
+        message?: string;
+        longMessage?: string;
+        parameters?: Array<{ name?: string; value?: string }>;
+      }>;
+    };
+    const first = parsed.errors?.[0];
+    if (!first) return raw;
+
+    const code = first.errorId ? `eBay Error ${first.errorId}` : "eBay Error";
+    const baseMsg = (first.longMessage || first.message || "").trim();
+    const paramDetails = (first.parameters || [])
+      .map((p) => (p.value || "").trim())
+      .filter((v) => v.length > 6 && !/^\d+$/.test(v));
+
+    const detailStr =
+      paramDetails.length > 0 ? ` Details: ${paramDetails.join(" ")}` : "";
+    return `${code}: ${baseMsg}${detailStr}`.trim();
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Deterministic inference for clothing `Size Type` from `Size` + listing `title`
+ * (used both as a tie-breaker when multiple Size Types are allowed by eBay Taxonomy
+ * and as a fallback if Taxonomy omits `valueConstraints`).
+ */
+function inferClothingSizeType(
+  sizeVal: string,
+  title: string,
+  allowedSizeTypes: string[]
+): string | null {
+  const s = sizeVal.trim().toUpperCase();
+  const t = title.toLowerCase();
+  const pickAllowed = (preferred: string[]): string | null => {
+    if (allowedSizeTypes.length === 0) return preferred[0] || null;
+    for (const p of preferred) {
+      const hit = allowedSizeTypes.find(
+        (a) => a.toLowerCase() === p.toLowerCase()
+      );
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  // 1. Explicit size notation overrides everything
+  if (/^(\d+P|X{0,2}[SML]P|P[SML]|PP)$/i.test(s)) {
+    return pickAllowed(["Petite"]);
+  }
+  if (/^([1-6]X|\d+W|XXL\s*PLUS)$/i.test(s)) {
+    return pickAllowed(["Plus", "Big & Tall"]);
+  }
+  if (/^(X{0,4}[ML]T|\d+T)$/i.test(s) && !/^[2-5]T$/i.test(s)) {
+    return pickAllowed(["Tall", "Big & Tall"]);
+  }
+  // Odd integer women's sizes 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21 are strictly Juniors on eBay!
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    if (n % 2 === 1 && n >= 1 && n <= 21) {
+      return pickAllowed(["Juniors"]);
+    }
+    if (n % 2 === 0 && n >= 16 && n <= 32) {
+      return pickAllowed(["Plus", "Regular"]);
+    }
+  }
+
+  // 2. Explicit title hints (e.g. "B. Darlin Juniors", "Petite", "Maternity", "Plus Size")
+  if (/\bmaternity\b/i.test(t)) return pickAllowed(["Maternity"]);
+  if (/\bjuniors?\b/i.test(t)) return pickAllowed(["Juniors"]);
+  if (/\bpetite\b/i.test(t)) return pickAllowed(["Petite"]);
+  if (/\bplus\s*size\b|\bplus\b/i.test(t)) return pickAllowed(["Plus"]);
+  if (/\bbig\s*(?:&|and)\s*tall\b/i.test(t)) return pickAllowed(["Big & Tall", "Tall"]);
+  if (/\btall\b/i.test(t)) return pickAllowed(["Tall", "Big & Tall"]);
+
+  return pickAllowed(["Regular"]);
+}
+
+/**
+ * Validates, normalizes, and constraint-solves Item Specifics against eBay's live
+ * Commerce Taxonomy API (`get_item_aspects_for_category`) BEFORE listing creation
+ * or publishing. Eliminates:
+ * - Error 25129 (custom values in SELECTION_ONLY aspects like Size/Department/Color)
+ * - Error 25129 (incompatible dependent aspects like `Size: 3` + `Size Type: Regular` -> auto-sets `Size Type: Juniors`)
+ * - Error 25002 (missing required category aspects, wrong casing, overlong values)
+ */
+export async function normalizeAndValidateEbayAspects(params: {
+  categoryId: string;
+  specs: Array<{ name: string; value: string }>;
+  title?: string;
+  brand?: string;
+  conditionChoice?: StudioConditionChoice;
+  siteId?: string;
+}): Promise<{
+  specs: Array<{ name: string; value: string }>;
+  adjustments: string[];
+  aspectsMeta: EbayTaxonomyAspect[];
+}> {
+  const {
+    categoryId,
+    title = "",
+    brand = "",
+    conditionChoice = "pre_owned",
+    siteId = "0",
+  } = params;
+
+  const adjustments: string[] = [];
+  const aspectsMeta =
+    categoryId && /^\d+$/.test(categoryId)
+      ? await fetchEbayCategoryAspects(categoryId, siteId)
+      : [];
+
+  const metaByLower = new Map<string, EbayTaxonomyAspect>();
+  for (const a of aspectsMeta) {
+    const n = a.localizedAspectName?.trim();
+    if (n) metaByLower.set(n.toLowerCase(), a);
+  }
+
+  // Canonical aspect name aliases when a category uses a specific name
+  const resolveCanonicalAspectMeta = (rawName: string): EbayTaxonomyAspect | undefined => {
+    const lower = rawName.trim().toLowerCase();
+    const direct = metaByLower.get(lower);
+    if (direct) return direct;
+
+    const aliasMap: Record<string, string[]> = {
+      colour: ["color", "exterior color", "main color"],
+      color: ["exterior color", "main color"],
+      "shoe size": ["us shoe size"],
+      size: metaByLower.has("us shoe size") && !metaByLower.has("size")
+        ? ["us shoe size"]
+        : [],
+      waist: ["waist size"],
+      gender: ["department"],
+      "item type": ["type"],
+      "product type": ["type"],
+      "dress style": ["style"],
+      length: ["dress length", "length", "garment length"],
+    };
+    for (const candidate of aliasMap[lower] || []) {
+      const hit = metaByLower.get(candidate);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  // Step 1: Canonicalize names, enforce max length, normalize SELECTION_ONLY & standard values
+  const working = new Map<string, { name: string; value: string }>();
+  const setSpec = (name: string, value: string) => {
+    const cleanName = name.trim().slice(0, 40);
+    const cleanVal = value.trim().slice(0, 65);
+    if (!cleanName || !cleanVal) return;
+    working.set(cleanName.toLowerCase(), { name: cleanName, value: cleanVal });
+  };
+  const getSpec = (lowerName: string): { name: string; value: string } | undefined =>
+    working.get(lowerName.toLowerCase());
+
+  const STANDARDIZED_ASPECTS = new Set([
+    "size",
+    "size type",
+    "department",
+    "us shoe size",
+    "dress length",
+    "sleeve length",
+    "color",
+    "waist size",
+    "inseam",
+  ]);
+
+  for (const s of params.specs) {
+    const rawName = (s.name || "").trim();
+    const rawVal = (s.value || "").trim();
+    if (!rawName || !rawVal) continue;
+    if (/^(n\/?a|none|-)$/i.test(rawVal)) continue;
+
+    const meta = resolveCanonicalAspectMeta(rawName);
+    const canonicalName = meta?.localizedAspectName?.trim() || rawName;
+    const maxLen = Math.min(65, meta?.aspectConstraint?.aspectMaxLength || 65);
+    let finalVal = rawVal.slice(0, maxLen).trim();
+
+    if (meta && (meta.aspectValues?.length || 0) > 0) {
+      const allowed = (meta.aspectValues || [])
+        .map((v) => v.localizedValue?.trim() || "")
+        .filter(Boolean);
+      const exactHit = allowed.find(
+        (v) => v.toLowerCase() === finalVal.toLowerCase()
+      );
+      if (exactHit) {
+        finalVal = exactHit;
+      } else {
+        const isSelectionOnly =
+          meta.aspectConstraint?.aspectMode === "SELECTION_ONLY";
+        const shouldNormalize =
+          isSelectionOnly || STANDARDIZED_ASPECTS.has(canonicalName.toLowerCase());
+        if (shouldNormalize) {
+          const matched = pickBestEbayAspectValue(finalVal, allowed);
+          if (matched) {
+            adjustments.push(`${canonicalName}: "${finalVal}" → "${matched}"`);
+            finalVal = matched;
+          } else if (isSelectionOnly && !meta.aspectConstraint?.aspectRequired) {
+            adjustments.push(
+              `Dropped unsupported custom ${canonicalName}="${finalVal}"`
+            );
+            continue;
+          }
+        }
+      }
+    }
+
+    if (!working.has(canonicalName.toLowerCase())) {
+      setSpec(canonicalName, finalVal);
+    }
+  }
+
+  // Step 2: Solve dependent aspect valueConstraints (e.g. Size="3" -> Size Type="Juniors", Metal Purity -> Metal)
+  if (aspectsMeta.length > 0) {
+    for (const [, entry] of Array.from(working.entries())) {
+      const meta = metaByLower.get(entry.name.toLowerCase());
+      if (!meta?.aspectValues?.length) continue;
+
+      const matchingEntries = meta.aspectValues.filter(
+        (v) => v.localizedValue?.trim().toLowerCase() === entry.value.toLowerCase()
+      );
+      if (matchingEntries.length === 0) continue;
+
+      // Group applicable constraints by parent aspect name (union across matching entries)
+      const constraintsByParent = new Map<string, Set<string>>();
+      for (const mv of matchingEntries) {
+        for (const vc of mv.valueConstraints || []) {
+          const parentName = vc.applicableForLocalizedAspectName?.trim();
+          if (!parentName) continue;
+          const set = constraintsByParent.get(parentName) || new Set<string>();
+          for (const pv of vc.applicableForLocalizedAspectValues || []) {
+            const cleanPv = pv.trim();
+            if (cleanPv) set.add(cleanPv);
+          }
+          if (set.size > 0) constraintsByParent.set(parentName, set);
+        }
+      }
+
+      for (const [parentName, allowedParentSet] of constraintsByParent.entries()) {
+        const allowedParents = Array.from(allowedParentSet);
+        const parentMeta = metaByLower.get(parentName.toLowerCase());
+        const canonicalParentName =
+          parentMeta?.localizedAspectName?.trim() || parentName;
+        const currentParent = getSpec(canonicalParentName);
+
+        if (currentParent) {
+          const exactOk = allowedParents.find(
+            (v) => v.toLowerCase() === currentParent.value.toLowerCase()
+          );
+          if (exactOk) {
+            if (exactOk !== currentParent.value) {
+              setSpec(canonicalParentName, exactOk);
+            }
+          } else {
+            // Incompatible parent value! Auto-resolve to compatible value.
+            const chosen =
+              canonicalParentName.toLowerCase() === "size type"
+                ? inferClothingSizeType(entry.value, title, allowedParents) ||
+                  allowedParents[0]
+                : allowedParents.find((v) =>
+                    new RegExp(`\\b${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(
+                      title
+                    )
+                  ) || allowedParents[0];
+            if (chosen) {
+              adjustments.push(
+                `${canonicalParentName}: "${currentParent.value}" → "${chosen}" (required for ${entry.name}="${entry.value}")`
+              );
+              setSpec(canonicalParentName, chosen);
+            }
+          }
+        } else if (
+          parentMeta?.aspectConstraint?.aspectRequired ||
+          canonicalParentName.toLowerCase() === "size type" ||
+          canonicalParentName.toLowerCase() === "department"
+        ) {
+          // Missing constraining parent aspect (e.g. Size="3" with no Size Type -> add Size Type="Juniors")
+          const chosen =
+            canonicalParentName.toLowerCase() === "size type"
+              ? inferClothingSizeType(entry.value, title, allowedParents) ||
+                allowedParents[0]
+              : allowedParents.find((v) =>
+                  new RegExp(`\\b${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(
+                    title
+                  )
+                ) || allowedParents[0];
+          if (chosen) {
+            adjustments.push(
+              `Added ${canonicalParentName}="${chosen}" (for ${entry.name}="${entry.value}")`
+            );
+            setSpec(canonicalParentName, chosen);
+          }
+        }
+      }
+    }
+  }
+
+  // Step 3: Deterministic Clothing Size -> Size Type safety net (even if Taxonomy returned no constraints)
+  const sizeSpec = getSpec("size");
+  const sizeTypeMeta = metaByLower.get("size type");
+  if (sizeSpec && (sizeTypeMeta || /\b(dress|shirt|top|blouse|pants|jeans|skirt|jacket|coat|sweater|hoodie|shorts|romper|jumpsuit|blazer|leggings)\b/i.test(title))) {
+    const allowedSizeTypes = (sizeTypeMeta?.aspectValues || [])
+      .map((v) => v.localizedValue?.trim() || "")
+      .filter(Boolean);
+    const inferred = inferClothingSizeType(
+      sizeSpec.value,
+      title,
+      allowedSizeTypes
+    );
+    const currentSt = getSpec("size type");
+    if (inferred) {
+      if (!currentSt) {
+        adjustments.push(`Added Size Type="${inferred}" (for Size="${sizeSpec.value}")`);
+        setSpec("Size Type", inferred);
+      } else if (
+        /^\d+$/.test(sizeSpec.value.trim()) &&
+        Number(sizeSpec.value.trim()) % 2 === 1 &&
+        Number(sizeSpec.value.trim()) <= 21 &&
+        currentSt.value.toLowerCase() === "regular" &&
+        inferred.toLowerCase() === "juniors"
+      ) {
+        adjustments.push(
+          `Size Type: "${currentSt.value}" → "${inferred}" (odd Size="${sizeSpec.value}" is Juniors)`
+        );
+        setSpec("Size Type", inferred);
+      }
+    }
+  }
+
+  // Step 4: Pre-fill any missing REQUIRED category aspects using title extraction or safe constraint-aware defaults
+  const isNewCond =
+    conditionChoice === "new_sealed" ||
+    conditionChoice === "new_opened" ||
+    conditionChoice === "new_with_tags" ||
+    conditionChoice === "new_without_tags" ||
+    conditionChoice === "new_with_defects";
+
+  const isValueCompatibleWithCurrentSpecs = (
+    valEntry: NonNullable<EbayTaxonomyAspect["aspectValues"]>[number]
+  ): boolean => {
+    const vcs = valEntry.valueConstraints || [];
+    if (vcs.length === 0) return true;
+    for (const vc of vcs) {
+      const pName = vc.applicableForLocalizedAspectName?.trim();
+      if (!pName) continue;
+      const cur = getSpec(pName);
+      if (!cur) continue;
+      const ok = (vc.applicableForLocalizedAspectValues || []).some(
+        (v) => v.trim().toLowerCase() === cur.value.toLowerCase()
+      );
+      if (!ok) return false;
+    }
+    return true;
+  };
+
+  for (const meta of aspectsMeta) {
+    if (!meta.aspectConstraint?.aspectRequired) continue;
+    const canonicalName = meta.localizedAspectName?.trim();
+    if (!canonicalName) continue;
+    const key = canonicalName.toLowerCase();
+    if (working.has(key)) continue;
+
+    // Never fabricate factual clothing/shoe sizes if completely missing
+    if (/^(?:us |uk |eu )?size$|^waist size$|^inseam$|^shoe size$/i.test(key)) {
+      continue;
+    }
+
+    if (key === "brand") {
+      setSpec(canonicalName, brand.trim() || "Unbranded");
+      continue;
+    }
+
+    const compatibleAllowed = (meta.aspectValues || [])
+      .filter(isValueCompatibleWithCurrentSpecs)
+      .map((v) => v.localizedValue?.trim() || "")
+      .filter(Boolean);
+
+    // 4a. Try matching a standard value directly from the listing title (longest match first)
+    if (title && compatibleAllowed.length > 0) {
+      const sorted = [...compatibleAllowed].sort((a, b) => b.length - a.length);
+      const fromTitle = sorted.find((val) => {
+        if (val.length < 3) return false;
+        const escaped = val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return new RegExp(`\\b${escaped}\\b`, "i").test(title);
+      });
+      if (fromTitle) {
+        adjustments.push(`Auto-filled required ${canonicalName}="${fromTitle}" from title`);
+        setSpec(canonicalName, fromTitle);
+        continue;
+      }
+    }
+
+    // 4b. Curated safe defaults (filtered through compatibleAllowed when available)
+    const matchAllowed = (cands: string[]): string | null => {
+      for (const c of cands) {
+        const hit = compatibleAllowed.find(
+          (v) => v.toLowerCase() === c.toLowerCase()
+        );
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const curatedRequired: Record<string, string[]> = {
+      "size type": [
+        inferClothingSizeType(sizeSpec?.value || "", title, compatibleAllowed) ||
+          "Regular",
+        "Regular",
+      ],
+      department: /\b(women|womens|women's|ladies|juniors|dress|skirt|blouse)\b/i.test(
+        title
+      )
+        ? ["Women", "Unisex Adults"]
+        : /\b(men|mens|men's)\b/i.test(title)
+          ? ["Men", "Unisex Adults"]
+          : /\b(girls?)\b/i.test(title)
+            ? ["Girls", "Unisex Kids"]
+            : /\b(boys?)\b/i.test(title)
+              ? ["Boys", "Unisex Kids"]
+              : ["Unisex Adults", "Women", "Men"],
+      color: ["Multicolor", "Black", "Blue", "White"],
+      "dress length": ["Knee Length", "Short", "Midi", "Long"],
+      style: ["A-Line", "Fit & Flare", "Shift", "Casual", "Classic", "Other"],
+      type: ["Standard", "Casual", "Other"],
+      grade: ["Ungraded"],
+      certification: ["Uncertified"],
+      graded: ["No"],
+      quality: isNewCond
+        ? ["Mint Never Hinged/MNH", "Mint", "New"]
+        : ["Used", "Mint Never Hinged/MNH"],
+      "place of origin": [
+        /\b(usps|united states|u\.?s\.?a?\.?)\b/i.test(title)
+          ? "United States"
+          : "Unknown",
+        "United States",
+      ],
+      "country/region of manufacture": ["Unknown", "United States"],
+      "modified item": ["No"],
+      "custom bundle": ["No"],
+      autographed: ["No"],
+      vintage: ["No"],
+      signed: ["No"],
+    };
+
+    const preferred = curatedRequired[key];
+    let fallbackVal: string | null = null;
+    if (preferred) {
+      fallbackVal =
+        compatibleAllowed.length > 0
+          ? matchAllowed(preferred)
+          : preferred[0];
+    }
+    if (!fallbackVal && compatibleAllowed.length > 0) {
+      fallbackVal = matchAllowed([
+        "Ungraded",
+        "Uncertified",
+        "Unbranded",
+        "Does not apply",
+        "Not Specified",
+        "Unknown",
+        "Other",
+        "Assorted",
+        "Various",
+        "No",
+      ]);
+    }
+    if (!fallbackVal && meta.aspectConstraint?.aspectMode !== "SELECTION_ONLY") {
+      fallbackVal = "Does not apply";
+    }
+    if (fallbackVal) {
+      adjustments.push(`Auto-filled required ${canonicalName}="${fallbackVal}"`);
+      setSpec(canonicalName, fallbackVal);
+    }
+  }
+
+  return {
+    specs: Array.from(working.values()),
+    adjustments,
+    aspectsMeta,
+  };
 }
 
 /**
@@ -4312,31 +5039,23 @@ export async function publishEbayFixedPriceListing(
   conditionName: string;
 }> {
   const { webBase } = getEbayBaseUrls();
-  const cleanTitle = params.title.trim().slice(0, 80);
+  // Clean control chars, smart quotes, em-dashes, and collapse whitespace so eBay never rejects title chars
+  const cleanTitle = params.title
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/[“”„]/g, '"')
+    .replace(/[‘’‚]/g, "'")
+    .replace(/[–—]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
   const cleanSku = params.sku.trim().slice(0, 50);
+  const cleanConditionDesc = sanitizeConditionDescriptionForEbay(
+    params.conditionDescription
+  );
   const priceStr = Math.max(0.99, roundCurrency(params.price)).toFixed(2);
   const qty = Math.max(1, Math.min(999, Math.round(params.quantity || 1)));
 
-  const [resolvedCond, sellerDefaults] = await Promise.all([
-    resolveValidEbayCondition(params.categoryId, params.conditionChoice),
-    detectEbaySellerListingDefaults(params.sampleExistingEbayItemId),
-  ]);
-
-  const totalOz = Math.max(1, Math.round(params.weightOz || 12));
-  const weightMajor = Math.floor(totalOz / 16);
-  const weightMinor = totalOz % 16;
-  const len = Math.max(1, Math.round(params.lengthIn || 10));
-  const wid = Math.max(1, Math.round(params.widthIn || 8));
-  const hgt = Math.max(1, Math.round(params.heightIn || 4));
-
-  const picXml = params.imageUrls
-    .filter((u) => /^https?:\/\//i.test(u))
-    .slice(0, 24)
-    .map((u) => `      <PictureURL>${escapeXml(u)}</PictureURL>`)
-    .join("\n");
-
-  // Extract standard product identifiers for eBay's <ProductListingDetails>
-  // (eBay Trading API ignores ISBN/UPC/EAN if only sent inside <ItemSpecifics>!)
+  // Extract standard product identifiers for eBay's <ProductListingDetails> / REST product.isbn|upc|ean
   const normalizeProductCode = (raw: string): string => {
     const trimmed = raw.trim();
     if (!trimmed) return "";
@@ -4353,9 +5072,9 @@ export async function publishEbayFixedPriceListing(
   let prodBrand = "";
   let prodMpn = "";
 
-  // Deduplicate and sanitize item specifics (eBay rejects empty names/values or >65 chars)
+  // Deduplicate and sanitize raw item specifics before Taxonomy validation
   const seenSpec = new Set<string>();
-  const filteredSpecs: Array<{ name: string; value: string }> = [];
+  const rawFilteredSpecs: Array<{ name: string; value: string }> = [];
   for (const s of params.itemSpecifics) {
     const rawName = s.name?.trim() || "";
     const rawVal = s.value?.trim() || "";
@@ -4363,22 +5082,61 @@ export async function publishEbayFixedPriceListing(
     const k = rawName.toLowerCase();
     if (k === "isbn" || k === "isbn-10" || k === "isbn-13") {
       if (!prodIsbn) prodIsbn = normalizeProductCode(rawVal);
-      continue; // Must go in <ProductListingDetails><ISBN>
+      continue;
     }
     if (k === "upc") {
       if (!prodUpc) prodUpc = normalizeProductCode(rawVal);
-      continue; // Must go in <ProductListingDetails><UPC>
+      continue;
     }
     if (k === "ean" || k === "gtin") {
       if (!prodEan) prodEan = normalizeProductCode(rawVal);
-      continue; // Must go in <ProductListingDetails><EAN>
+      continue;
     }
     if (k === "brand" && !prodBrand) prodBrand = rawVal.slice(0, 65);
     if (k === "mpn" && !prodMpn) prodMpn = rawVal.slice(0, 65);
     if (seenSpec.has(k)) continue;
     seenSpec.add(k);
-    filteredSpecs.push({ name: rawName, value: rawVal });
+    rawFilteredSpecs.push({ name: rawName, value: rawVal });
   }
+
+  // Run Condition Policy lookup, Seller Defaults lookup, AND Taxonomy Aspect Pre-Flight Validator in parallel!
+  const [resolvedCond, sellerDefaults, preValidated] = await Promise.all([
+    resolveValidEbayCondition(params.categoryId, params.conditionChoice),
+    detectEbaySellerListingDefaults(params.sampleExistingEbayItemId),
+    normalizeAndValidateEbayAspects({
+      categoryId: params.categoryId,
+      specs: rawFilteredSpecs,
+      title: cleanTitle,
+      brand: prodBrand,
+      conditionChoice: params.conditionChoice,
+    }),
+  ]);
+
+  const filteredSpecs = preValidated.specs;
+  if (preValidated.adjustments.length > 0) {
+    console.info(
+      `[ebay] pre-flight aspect normalization (${cleanSku}, cat ${params.categoryId}): ${preValidated.adjustments.join(" | ")}`
+    );
+  }
+  const brandSpecAfter = filteredSpecs.find(
+    (s) => s.name.toLowerCase() === "brand"
+  );
+  if (!prodBrand && brandSpecAfter?.value) {
+    prodBrand = brandSpecAfter.value.slice(0, 65);
+  }
+
+  const totalOz = Math.max(1, Math.round(params.weightOz || 12));
+  const weightMajor = Math.floor(totalOz / 16);
+  const weightMinor = totalOz % 16;
+  const len = Math.max(1, Math.round(params.lengthIn || 10));
+  const wid = Math.max(1, Math.round(params.widthIn || 8));
+  const hgt = Math.max(1, Math.round(params.heightIn || 4));
+
+  const picXml = params.imageUrls
+    .filter((u) => /^https?:\/\//i.test(u))
+    .slice(0, 24)
+    .map((u) => `      <PictureURL>${escapeXml(u)}</PictureURL>`)
+    .join("\n");
 
   const chosenShippingProfileId = params.freeShipping
     ? sellerDefaults.freeShippingProfileId
@@ -4598,9 +5356,10 @@ ${picXml}
   let activeCond = candidateQueue[0];
   let condIndex = 0;
   const activeProdIds = { isbn: prodIsbn, upc: prodUpc, ean: prodEan };
-  const activeSpecs = [...filteredSpecs];
+  let activeSpecs = [...filteredSpecs];
   const activeSpecKeys = new Set(activeSpecs.map((s) => s.name.toLowerCase()));
-  let cachedAspects: EbayTaxonomyAspect[] | null = null;
+  let cachedAspects: EbayTaxonomyAspect[] | null =
+    preValidated.aspectsMeta.length > 0 ? preValidated.aspectsMeta : null;
   let resXml = "";
 
   const pickSafeFallbackAspectValue = (
@@ -4625,6 +5384,10 @@ ${picXml}
       params.conditionChoice === "new_with_tags" ||
       params.conditionChoice === "new_without_tags" ||
       params.conditionChoice === "new_with_defects";
+    const currentSizeVal =
+      activeSpecs.find((s) => s.name.toLowerCase() === "size")?.value || "";
+    const inferredSizeType =
+      inferClothingSizeType(currentSizeVal, cleanTitle, allowed) || "Regular";
     const curatedMap: Record<string, string[]> = {
       grade: ["Ungraded"],
       certification: ["Uncertified"],
@@ -4640,8 +5403,14 @@ ${picXml}
       ],
       "country/region of manufacture": ["Unknown", "United States"],
       brand: ["Unbranded", "Does not apply"],
-      department: ["Unisex Adults", "Unisex"],
-      "size type": ["Regular"],
+      department: /\b(women|womens|women's|ladies|juniors|dress|skirt|blouse)\b/i.test(
+        cleanTitle
+      )
+        ? ["Women", "Unisex Adults"]
+        : /\b(men|mens|men's)\b/i.test(cleanTitle)
+          ? ["Men", "Unisex Adults"]
+          : ["Unisex Adults", "Unisex"],
+      "size type": [inferredSizeType, "Regular"],
       color: ["Multicolor", "Multi-Color"],
       "cancellation type": ["Uncanceled", "Unknown"],
       "year of issue": ["1991-2000", "2001-2010", "Unknown", "Assorted"],
@@ -4842,11 +5611,87 @@ ${picXml}
     // Brand & MPN are always still sent inside product.aspects.
     let includeBrandMpn =
       !isPlaceholderBrandOrMpn(prodBrand) && !isPlaceholderBrandOrMpn(prodMpn);
-    let includeConditionDesc = Boolean(params.conditionDescription?.trim());
+    let includeConditionDesc = Boolean(cleanConditionDesc);
     let includeAutoDecline = floorVal > 0 && floorVal < Number(priceStr);
+    let activeCategoryId = params.categoryId;
+    let activeDescHtml = safeDescHtml;
+    let strippedHtml = false;
+    let transientRetries = 0;
+    const triedCategories = new Set<string>([activeCategoryId]);
+    const attemptedAspectFixes = new Set<string>();
     let offerId = "";
 
-    for (let attempt = 0; attempt < 10; attempt++) {
+    const upsertActiveSpec = (name: string, value: string) => {
+      const cleanName = name.trim().slice(0, 40);
+      const cleanVal = value.trim().slice(0, 65);
+      if (!cleanName || !cleanVal) return;
+      const lower = cleanName.toLowerCase();
+      const idx = activeSpecs.findIndex((s) => s.name.toLowerCase() === lower);
+      if (idx >= 0) {
+        activeSpecs[idx] = { name: cleanName, value: cleanVal };
+      } else {
+        activeSpecs.push({ name: cleanName, value: cleanVal });
+      }
+      activeSpecKeys.add(lower);
+    };
+
+    const removeActiveSpec = (name: string) => {
+      const lower = name.trim().toLowerCase();
+      activeSpecs = activeSpecs.filter((s) => s.name.toLowerCase() !== lower);
+      activeSpecKeys.delete(lower);
+    };
+
+    const parseEbayRestError = (raw: string): {
+      errorId: number | null;
+      message: string;
+      paramValues: string[];
+      paramsByName: Map<string, string>;
+      combinedText: string;
+    } => {
+      const jsonStart = raw.indexOf("{");
+      if (jsonStart !== -1) {
+        try {
+          const parsed = JSON.parse(raw.slice(jsonStart)) as {
+            errors?: Array<{
+              errorId?: number;
+              message?: string;
+              longMessage?: string;
+              parameters?: Array<{ name?: string; value?: string }>;
+            }>;
+          };
+          const first = parsed.errors?.[0];
+          if (first) {
+            const paramsByName = new Map<string, string>();
+            const paramValues: string[] = [];
+            for (const p of first.parameters || []) {
+              const pn = String(p.name ?? "").trim();
+              const pv = String(p.value ?? "").trim();
+              if (pn && pv) paramsByName.set(pn, pv);
+              if (pv) paramValues.push(pv);
+            }
+            const msg = String(first.longMessage || first.message || raw);
+            return {
+              errorId: typeof first.errorId === "number" ? first.errorId : null,
+              message: msg,
+              paramValues,
+              paramsByName,
+              combinedText: [msg, ...paramValues].join(" | "),
+            };
+          }
+        } catch {
+          // fallback to raw text
+        }
+      }
+      return {
+        errorId: null,
+        message: raw,
+        paramValues: [],
+        paramsByName: new Map(),
+        combinedText: raw,
+      };
+    };
+
+    for (let attempt = 0; attempt < 14; attempt++) {
       const restCondition = condIdToRestEnum(activeCond.id);
       triedRestConds.add(String(restCondition));
 
@@ -4866,13 +5711,11 @@ ${picXml}
         },
         ...(restCondition ? { condition: restCondition } : {}),
         ...(includeConditionDesc &&
-        params.conditionDescription?.trim() &&
+        cleanConditionDesc &&
         restCondition &&
         restCondition !== "NEW"
           ? {
-              conditionDescription: params.conditionDescription
-                .trim()
-                .slice(0, 1000),
+              conditionDescription: cleanConditionDesc.slice(0, 1000),
             }
           : {}),
         packageWeightAndSize: {
@@ -4889,7 +5732,7 @@ ${picXml}
         },
         product: {
           title: cleanTitle,
-          description: safeDescHtml,
+          description: activeDescHtml,
           aspects: aspectsMap,
           ...(includeBrandMpn ? { brand: prodBrand, mpn: prodMpn } : {}),
           imageUrls: validUrls,
@@ -4925,8 +5768,8 @@ ${picXml}
         marketplaceId: "EBAY_US",
         format: "FIXED_PRICE",
         availableQuantity: qty,
-        categoryId: params.categoryId,
-        listingDescription: safeDescHtml,
+        categoryId: activeCategoryId,
+        listingDescription: activeDescHtml,
         listingDuration: "GTC",
         merchantLocationKey,
         pricingSummary: {
@@ -5020,17 +5863,19 @@ ${picXml}
       } catch (restErr) {
         const errMsg =
           restErr instanceof Error ? restErr.message : String(restErr);
+        const parsedErr = parseEbayRestError(errMsg);
+        const fullText = parsedErr.combinedText;
 
         // Self-heal 1: Best Offer unavailable for category
         if (
           includeBestOffer &&
           (isBestOfferUnavailableError(restErr) ||
             /best\s*offer[^.\n]*(?:not\s*(?:eligible|supported|available|allowed)|unavailable|disabled|cannot|invalid)/i.test(
-              errMsg
+              fullText
             ))
         ) {
           console.warn(
-            `[ebay REST] publish(${restSku}) Best Offer unavailable for category ${params.categoryId} — retrying without Best Offer`
+            `[ebay REST] publish(${restSku}) Best Offer unavailable for category ${activeCategoryId} — retrying without Best Offer`
           );
           includeBestOffer = false;
           continue;
@@ -5049,10 +5894,10 @@ ${picXml}
           continue;
         }
 
-        // Self-heal 3: Missing or invalid ISBN / UPC / EAN -> retry with "Does not apply"
+        // Self-heal 3: Missing or invalid ISBN / UPC / EAN / GTIN / BrandMPN / MPN / Manufacturer
         if (
           /\bisbn\b.*(?:missing|invalid|not valid|required|format)/i.test(
-            errMsg
+            fullText
           ) &&
           activeProdIds.isbn !== "Does not apply"
         ) {
@@ -5064,7 +5909,7 @@ ${picXml}
         }
         if (
           /\bupc\b.*(?:missing|invalid|not valid|required|format)/i.test(
-            errMsg
+            fullText
           ) &&
           activeProdIds.upc !== "Does not apply"
         ) {
@@ -5075,39 +5920,140 @@ ${picXml}
           continue;
         }
         if (
-          /\bean\b.*(?:missing|invalid|not valid|required|format)/i.test(
-            errMsg
+          /\b(?:ean|gtin)\b.*(?:missing|invalid|not valid|required|format)/i.test(
+            fullText
           ) &&
           activeProdIds.ean !== "Does not apply"
         ) {
           console.warn(
-            `[ebay REST] publish(${restSku}) EAN missing/rejected — retrying with ean=["Does not apply"]`
+            `[ebay REST] publish(${restSku}) EAN/GTIN missing/rejected — retrying with ean=["Does not apply"]`
           );
           activeProdIds.ean = "Does not apply";
           continue;
         }
-        if (/brandmpn/i.test(errMsg) && includeBrandMpn) {
+        if (/brandmpn/i.test(fullText) && includeBrandMpn) {
           console.warn(
             `[ebay REST] publish(${restSku}) BrandMPN rejected — retrying with Brand/MPN in aspects only`
           );
           includeBrandMpn = false;
           continue;
         }
+        if (
+          /\bmpn\b.*(?:missing|required|invalid)/i.test(fullText) &&
+          !activeSpecKeys.has("mpn")
+        ) {
+          console.warn(
+            `[ebay REST] publish(${restSku}) MPN missing — setting MPN="Does not apply"`
+          );
+          upsertActiveSpec("MPN", "Does not apply");
+          continue;
+        }
 
-        // Self-heal 4: Missing required item specifics / aspects (validated against Taxonomy REST API)
+        // Self-heal 4a: Error 25129 / Incompatible Dependent Aspect (e.g. "Regular is not a valid Size Type for the Size 3")
+        // or Unsupported Custom Aspect Value (e.g. "no longer support custom values for Size")
+        const depMatch = fullText.match(
+          /([A-Za-z0-9 &/'".+-]+?)\s+is\s+not\s+a\s+valid\s+([A-Za-z0-9 &/'-]+?)\s+for\s+the\s+([A-Za-z0-9 &/'-]+?)\s+([A-Za-z0-9 ./'-]+?)(?:\.|,|\||$)/i
+        );
+        if (depMatch) {
+          const badVal = depMatch[1].trim();
+          const targetAspect = depMatch[2].trim();
+          const driverAspect = depMatch[3].trim();
+          const driverVal = depMatch[4].trim();
+          const fixKey = `dep:${targetAspect.toLowerCase()}:${badVal.toLowerCase()}:${driverAspect.toLowerCase()}:${driverVal.toLowerCase()}`;
+          if (!attemptedAspectFixes.has(fixKey)) {
+            attemptedAspectFixes.add(fixKey);
+            const resolved = await resolveCompatibleEbayDependentAspect({
+              categoryId: activeCategoryId,
+              targetAspect,
+              badValue: badVal,
+              driverAspect,
+              driverValue: driverVal,
+            });
+            if (resolved.action === "replace") {
+              console.warn(
+                `[ebay REST] publish(${restSku}) self-healed dependent aspect ${targetAspect}: "${badVal}" -> "${resolved.value}" (for ${driverAspect}="${driverVal}")`
+              );
+              upsertActiveSpec(targetAspect, resolved.value);
+              continue;
+            } else if (resolved.action === "remove") {
+              console.warn(
+                `[ebay REST] publish(${restSku}) removed incompatible optional aspect ${targetAspect}="${badVal}"`
+              );
+              removeActiveSpec(targetAspect);
+              continue;
+            }
+          }
+        }
+
+        // Self-heal 4a-ii: Error 25129 / 25002 custom or invalid value for an aspect
+        const customAspectFromMsg =
+          fullText.match(/no longer support custom values for\s+([^.\n,|]+?)(?:\.|,|\||$)/i)?.[1]?.trim() ||
+          fullText.match(/(?:invalid|not a valid)\s+(?:trait\s+)?value(?:\(s\))?\s+for\s+(?:eBay recommended trait name\s+)?['"]?([^."'\n,|]+?)['"]?(?:\.|,|\||$)/i)?.[1]?.trim() ||
+          (parsedErr.errorId === 25129 ? parsedErr.paramsByName.get("3")?.trim() : undefined);
+        if (customAspectFromMsg) {
+          const currentSpec = activeSpecs.find(
+            (s) => s.name.toLowerCase() === customAspectFromMsg.toLowerCase()
+          );
+          const badVal =
+            parsedErr.paramsByName.get("4")?.trim() || currentSpec?.value || "";
+          const fixKey = `custom:${customAspectFromMsg.toLowerCase()}:${badVal.toLowerCase()}`;
+          if (badVal && !attemptedAspectFixes.has(fixKey)) {
+            attemptedAspectFixes.add(fixKey);
+            // If it's Size and we haven't checked Size Type compatibility yet, check dependent Size Type first!
+            if (customAspectFromMsg.toLowerCase() === "size") {
+              const curSt =
+                activeSpecs.find((s) => s.name.toLowerCase() === "size type")
+                  ?.value || "Regular";
+              const depFix = await resolveCompatibleEbayDependentAspect({
+                categoryId: activeCategoryId,
+                targetAspect: "Size Type",
+                badValue: curSt,
+                driverAspect: "Size",
+                driverValue: badVal,
+              });
+              if (depFix.action === "replace") {
+                console.warn(
+                  `[ebay REST] publish(${restSku}) self-healed Size Type -> "${depFix.value}" for Size="${badVal}"`
+                );
+                upsertActiveSpec("Size Type", depFix.value);
+                continue;
+              }
+            }
+            const rep = await resolveValidEbayAspectReplacement({
+              categoryId: activeCategoryId,
+              aspectName: customAspectFromMsg,
+              badValue: badVal,
+            });
+            if (rep.action === "replace") {
+              console.warn(
+                `[ebay REST] publish(${restSku}) self-healed ${customAspectFromMsg}: "${badVal}" -> "${rep.value}"`
+              );
+              upsertActiveSpec(customAspectFromMsg, rep.value);
+              continue;
+            } else if (rep.action === "remove") {
+              console.warn(
+                `[ebay REST] publish(${restSku}) removed unsupported optional ${customAspectFromMsg}="${badVal}"`
+              );
+              removeActiveSpec(customAspectFromMsg);
+              continue;
+            }
+          }
+        }
+
+        // Self-heal 4b: Missing required item specifics / aspects (validated against Taxonomy REST API)
         const missingAspectNames = new Set<string>();
-        for (const m of errMsg.matchAll(
-          /The item specific\s+['"]?([^."'\n]+?)['"]?\s+is missing/gi
+        for (const m of fullText.matchAll(
+          /The item specific\s+['"]?([^."'\n|]+?)['"]?\s+is missing/gi
         )) {
           if (m[1]?.trim()) missingAspectNames.add(m[1].trim());
         }
-        for (const m of errMsg.matchAll(
-          /(?:missing|required)\s+(?:item\s+specific|aspect)s?[:\s]+['"]?([^."'\n,]+?)['"]?(?:\.|,|$)/gi
+        for (const m of fullText.matchAll(
+          /(?:missing|required)\s+(?:item\s+specific|aspect)s?[:\s]+['"]?([^."'\n,|]+?)['"]?(?:\.|,|\||$)/gi
         )) {
           if (m[1]?.trim()) missingAspectNames.add(m[1].trim());
         }
-        for (const m of errMsg.matchAll(
-          /aspect\s+['"]?([^."'\n]+?)['"]?\s+is\s+(?:missing|required)/gi
+        for (const m of fullText.matchAll(
+          /aspect\s+['"]?([^."'\n|]+?)['"]?\s+is\s+(?:missing|required)/gi
         )) {
           if (m[1]?.trim()) missingAspectNames.add(m[1].trim());
         }
@@ -5116,7 +6062,7 @@ ${picXml}
         );
         if (missingAspects.length > 0) {
           if (cachedAspects === null) {
-            cachedAspects = await fetchEbayCategoryAspects(params.categoryId);
+            cachedAspects = await fetchEbayCategoryAspects(activeCategoryId);
           }
           let addedAny = false;
           for (const aspName of missingAspects) {
@@ -5129,24 +6075,22 @@ ${picXml}
             if (safeVal) {
               const canonicalName =
                 meta?.localizedAspectName?.trim() || aspName;
-              activeSpecs.push({ name: canonicalName, value: safeVal });
-              activeSpecKeys.add(canonicalName.toLowerCase());
+              upsertActiveSpec(canonicalName, safeVal);
               activeSpecKeys.add(aspName.toLowerCase());
               addedAny = true;
               console.warn(
-                `[ebay REST] publish(${restSku}) auto-filled missing required specific ${canonicalName}="${safeVal}" for category ${params.categoryId}`
+                `[ebay REST] publish(${restSku}) auto-filled missing required specific ${canonicalName}="${safeVal}" for category ${activeCategoryId}`
               );
             }
           }
           if (addedAny) continue;
         }
 
-        // Self-heal 4b: eBay SPx_ItemConditionField_IrrelventTerms (error 25019) rejects conditionDescription
-        // if it mentions retail price/MSRP ($), brand, returns, or shipping -> omit conditionDescription & retry
+        // Self-heal 4c: eBay SPx_ItemConditionField_IrrelventTerms (error 25019) rejects conditionDescription
         if (
           includeConditionDesc &&
           /SPx_ItemConditionField|item\s+condition\s+description\s+field|condition\s+unrelated\s+information/i.test(
-            errMsg
+            fullText
           )
         ) {
           console.warn(
@@ -5156,11 +6100,68 @@ ${picXml}
           continue;
         }
 
+        // Self-heal 4d: Prohibited HTML / Active Content in listingDescription -> strip to clean paragraphs
+        if (
+          !strippedHtml &&
+          /active\s*content|html\s*(?:tag|code|not\s*allowed)|javascript|listingDescription/i.test(
+            fullText
+          )
+        ) {
+          const plainOnly = activeDescHtml
+            .replace(/<br\s*\/?>/gi, "\n")
+            .replace(/<\/(?:p|div|li|h[1-6])>/gi, "\n")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+\n/g, "\n")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
+          activeDescHtml = plainOnly
+            .split(/\n{2,}/)
+            .map((p) => `<p>${escapeXml(p.trim())}</p>`)
+            .join("");
+          strippedHtml = true;
+          console.warn(
+            `[ebay REST] publish(${restSku}) stripped HTML formatting from description and retrying`
+          );
+          continue;
+        }
+
+        // Self-heal 4e: Invalid or non-leaf category ID (error 25005) -> auto-switch to live leaf category
+        if (
+          parsedErr.errorId === 25005 ||
+          /(?:not\s+a\s+leaf\s+category|invalid\s+category|category\s+id\s+is\s+not\s+valid)/i.test(
+            fullText
+          )
+        ) {
+          const suggestions = await suggestEbayCategories(cleanTitle);
+          const nextCat = suggestions.find(
+            (c) => c.categoryId && !triedCategories.has(c.categoryId)
+          );
+          if (nextCat) {
+            triedCategories.add(nextCat.categoryId);
+            activeCategoryId = nextCat.categoryId;
+            const reval = await normalizeAndValidateEbayAspects({
+              categoryId: activeCategoryId,
+              specs: activeSpecs,
+              title: cleanTitle,
+              brand: prodBrand,
+              conditionChoice: params.conditionChoice,
+            });
+            activeSpecs = reval.specs;
+            activeSpecKeys.clear();
+            for (const s of activeSpecs) activeSpecKeys.add(s.name.toLowerCase());
+            cachedAspects = reval.aspectsMeta;
+            console.warn(
+              `[ebay REST] publish(${restSku}) switched non-leaf/invalid category -> #${activeCategoryId} (${nextCat.categoryPath})`
+            );
+            continue;
+          }
+        }
+
         // Self-heal 5: Invalid condition enum for category — advance through Metadata-resolved candidateQueue
         if (
           isInvalidConditionError(restErr) ||
           /condition[^.\n]*(?:invalid|not\s*(?:valid|supported|applicable|allowed)|required|missing)/i.test(
-            errMsg
+            fullText
           )
         ) {
           let nextIdx = condIndex + 1;
@@ -5173,7 +6174,7 @@ ${picXml}
           if (nextIdx < candidateQueue.length) {
             const nextCond = candidateQueue[nextIdx];
             console.warn(
-              `[ebay REST] publish(${restSku}) rejected condition=${restCondition} for category ${params.categoryId} — retrying with ConditionID=${nextCond.id} (${nextCond.name})`
+              `[ebay REST] publish(${restSku}) rejected condition=${restCondition} for category ${activeCategoryId} — retrying with ConditionID=${nextCond.id} (${nextCond.name})`
             );
             condIndex = nextIdx;
             activeCond = nextCond;
@@ -5181,10 +6182,12 @@ ${picXml}
           }
         }
 
-        // Self-heal 6: Invalid or disabled merchantLocationKey -> fall back to auto-created default location
+        // Self-heal 6: Invalid/disabled merchantLocationKey or missing Country/PostalCode -> switch to default location
         if (
           !triedDefaultLocation &&
-          /merchant\s*location|inventory\s*location/i.test(errMsg)
+          /merchant\s*location|inventory\s*location|item\.country|postal\s*code|country\s+is\s+required/i.test(
+            fullText
+          )
         ) {
           console.warn(
             `[ebay REST] publish(${restSku}) location "${merchantLocationKey}" rejected — switching to default location`
@@ -5194,7 +6197,21 @@ ${picXml}
           continue;
         }
 
-        throw restErr;
+        // Self-heal 7: Transient eBay 5xx / 25001 system error -> brief backoff retry
+        if (
+          transientRetries < 2 &&
+          (parsedErr.errorId === 25001 ||
+            /system error has occurred|\(50[0234]\)/i.test(errMsg))
+        ) {
+          transientRetries += 1;
+          console.warn(
+            `[ebay REST] publish(${restSku}) transient eBay error (retry ${transientRetries}/2) — retrying in 1.2s`
+          );
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+
+        throw new Error(formatFriendlyEbayError(restErr));
       }
     }
 
