@@ -82,6 +82,18 @@ const CONDITION_OPTIONS: Array<{
   { key: "for_parts", label: "For parts" },
 ];
 
+const CLOTHING_CONDITION_OPTIONS: Array<{
+  key: StudioConditionChoice;
+  label: string;
+}> = [
+  { key: "new_with_tags", label: "New with tags" },
+  { key: "new_without_tags", label: "New without tags" },
+  { key: "new_with_defects", label: "New with imperfections" },
+  { key: "pre_owned_excellent", label: "Pre-owned – Excellent" },
+  { key: "pre_owned_good", label: "Pre-owned – Good" },
+  { key: "pre_owned_fair", label: "Pre-owned – Fair" },
+];
+
 type LocationKind = "Shelf" | "Garage" | "Closet" | "Rack" | "Clothes";
 
 const STORAGE_KEY_SKU_PREFS = "rcc_listing_studio_sku_prefs_v1";
@@ -1779,8 +1791,8 @@ export function ListingStudioPanel({
         </div>
 
         {/* Condition Pills */}
-        <div>
-          <label className="block text-[11px] font-semibold text-[#444B52] mb-1.5">
+        <div className="space-y-2">
+          <label className="block text-[11px] font-semibold text-[#444B52]">
             CONDITION
           </label>
           <div className="flex flex-wrap gap-1.5">
@@ -1798,6 +1810,27 @@ export function ListingStudioPanel({
                 {opt.label}
               </button>
             ))}
+          </div>
+          <div className="pt-0.5">
+            <div className="text-[10px] font-bold uppercase tracking-[0.06em] text-[#7C858D] mb-1.5">
+              Clothing &amp; Apparel (eBay Official)
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {CLOTHING_CONDITION_OPTIONS.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setConditionInput(opt.key)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                    conditionInput === opt.key
+                      ? "bg-[#ECFDF5] border-[#0F766E] text-[#0F766E]"
+                      : "bg-[#FAFBF9] border-[#DDE2DF] text-[#444B52] hover:border-[#0F766E] hover:bg-white"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -2132,10 +2165,20 @@ export function ListingStudioPanel({
                 }
                 className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-[#DDE2DF] bg-white cursor-pointer"
               >
-                <option value="new_sealed">New, sealed</option>
-                <option value="new_opened">New, open box</option>
-                <option value="pre_owned">Pre-owned</option>
-                <option value="for_parts">For parts / not working</option>
+                <optgroup label="Clothing & Apparel (eBay Official)">
+                  <option value="new_with_tags">New with tags</option>
+                  <option value="new_without_tags">New without tags</option>
+                  <option value="new_with_defects">New with imperfections</option>
+                  <option value="pre_owned_excellent">Pre-owned – Excellent</option>
+                  <option value="pre_owned_good">Pre-owned – Good</option>
+                  <option value="pre_owned_fair">Pre-owned – Fair</option>
+                </optgroup>
+                <optgroup label="General">
+                  <option value="new_sealed">New, sealed</option>
+                  <option value="new_opened">New, open box</option>
+                  <option value="pre_owned">Pre-owned</option>
+                  <option value="for_parts">For parts / not working</option>
+                </optgroup>
               </select>
             </div>
 

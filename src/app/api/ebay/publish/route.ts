@@ -59,6 +59,12 @@ const CONDITION_DISPLAY: Record<StudioConditionChoice, string> = {
   new_opened: "Open box",
   pre_owned: "Used",
   for_parts: "For parts or not working",
+  new_with_tags: "New with tags",
+  new_without_tags: "New without tags",
+  new_with_defects: "New with imperfections",
+  pre_owned_excellent: "Pre-owned - Excellent",
+  pre_owned_good: "Pre-owned - Good",
+  pre_owned_fair: "Pre-owned - Fair",
 };
 
 /**

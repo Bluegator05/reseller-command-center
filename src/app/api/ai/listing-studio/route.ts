@@ -184,8 +184,8 @@ Return ONLY valid JSON with these exact keys:
   "brand": "Exact visible brand name or Unbranded",
   "ebayCategoryQuery": "Clean 3-6 word product type + brand query for eBay category lookup (e.g. 'Men Performance T-Shirt' or 'Christmas Village Collectible Figurine')",
   "compSearchQuery": "Clean 4-7 word search query for eBay & Facebook Sold Comps",
-  "conditionChoice": "new_sealed" | "new_opened" | "pre_owned" | "for_parts",
-  "conditionDescription": "Honest 1-2 sentence buyer-facing condition & flaw summary (empty string if new_sealed)",
+  "conditionChoice": "new_sealed" | "new_opened" | "pre_owned" | "for_parts" | "new_with_tags" | "new_without_tags" | "new_with_defects" | "pre_owned_excellent" | "pre_owned_good" | "pre_owned_fair",
+  "conditionDescription": "Honest 1-2 sentence buyer-facing condition & flaw summary (empty string if new_sealed or new_with_tags)",
   "summaryParagraph": "Clean 2-3 sentence buyer-friendly product overview stating what it is, key features, and appeal",
   "extraBullets": ["3 to 5 concise factual bullet highlights read from the photos/tags (size, material, color, era, style, model #)"],
   "facebookCopy": "Friendly 3-5 line Facebook Marketplace post with title, condition, flaws/included info, measurements, and local pickup note",
@@ -205,7 +205,9 @@ Return ONLY valid JSON with these exact keys:
   "isLocalPickupRecommended": boolean (true if oversized/heavy >20 lbs or >30 in longest side)
 }
 
-Important rules for itemSpecifics:
+Important rules for conditionChoice & itemSpecifics:
+- For clothing, shoes, and fashion accessories, ALWAYS prefer eBay's official apparel conditions: "new_with_tags" (if retail hang tags are attached), "new_without_tags", "new_with_defects" (new with imperfections/flaws), "pre_owned_excellent", "pre_owned_good", or "pre_owned_fair".
+- For non-clothing items, use "new_sealed", "new_opened", "pre_owned", or "for_parts".
 - Include 6 to 10 high-value eBay Item Specifics appropriate for this exact product (e.g. Brand, Type, Model, Color, Size, Department, Material, Style, Occasion, Vintage, MPN, Country/Region of Manufacture).
 - Never include empty values or "N/A". Each value must be <= 60 chars.
 - If the seller specified flaws, missing items, or testing status, reflect them accurately and honestly.`;
@@ -239,13 +241,22 @@ Important rules for itemSpecifics:
     .slice(0, 80);
   const brand = (ai.brand || "Unbranded").trim();
 
+  const validStudioConditions = new Set<StudioConditionChoice>([
+    "new_sealed",
+    "new_opened",
+    "pre_owned",
+    "for_parts",
+    "new_with_tags",
+    "new_without_tags",
+    "new_with_defects",
+    "pre_owned_excellent",
+    "pre_owned_good",
+    "pre_owned_fair",
+  ]);
   const resolvedCondition: StudioConditionChoice =
     body.conditionInput && body.conditionInput !== "decide"
       ? body.conditionInput
-      : ai.conditionChoice === "new_sealed" ||
-          ai.conditionChoice === "new_opened" ||
-          ai.conditionChoice === "pre_owned" ||
-          ai.conditionChoice === "for_parts"
+      : ai.conditionChoice && validStudioConditions.has(ai.conditionChoice)
         ? ai.conditionChoice
         : "pre_owned";
 
@@ -254,6 +265,12 @@ Important rules for itemSpecifics:
     new_opened: "New, open box",
     pre_owned: "Pre-owned",
     for_parts: "For parts or not working",
+    new_with_tags: "New with tags",
+    new_without_tags: "New without tags",
+    new_with_defects: "New with imperfections",
+    pre_owned_excellent: "Pre-owned - Excellent",
+    pre_owned_good: "Pre-owned - Good",
+    pre_owned_fair: "Pre-owned - Fair",
   };
 
   const testedLine =

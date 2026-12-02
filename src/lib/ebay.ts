@@ -3747,7 +3747,13 @@ export type StudioConditionChoice =
   | "new_sealed"
   | "new_opened"
   | "pre_owned"
-  | "for_parts";
+  | "for_parts"
+  | "new_with_tags"
+  | "new_without_tags"
+  | "new_with_defects"
+  | "pre_owned_excellent"
+  | "pre_owned_good"
+  | "pre_owned_fair";
 
 interface ValidEbayConditionOption {
   id: number;
@@ -3755,20 +3761,28 @@ interface ValidEbayConditionOption {
 }
 
 const CONDITION_PREFERENCE_ORDER: Record<StudioConditionChoice, number[]> = {
-  new_sealed: [1000, 1500, 1750, 2750, 3000],
-  new_opened: [1500, 1750, 1000, 2750, 3000],
-  pre_owned: [3000, 4000, 5000, 2500, 2750, 6000, 1500, 1750, 1000],
-  for_parts: [7000, 6000, 5000, 3000, 1000],
+  new_sealed: [1000, 1500, 1750, 2750, 2990, 3000],
+  new_opened: [1500, 1750, 1000, 2750, 2990, 3000],
+  pre_owned: [3000, 2990, 4000, 5000, 2500, 2750, 3010, 6000, 1500, 1750, 1000],
+  for_parts: [7000, 6000, 3010, 5000, 3000, 1000],
+  new_with_tags: [1000, 1500, 1750, 2750, 2990, 3000],
+  new_without_tags: [1500, 1750, 1000, 2750, 2990, 3000],
+  new_with_defects: [1750, 1500, 3000, 2990, 3010, 1000],
+  pre_owned_excellent: [2990, 2750, 3000, 4000, 5000, 1500, 1000],
+  pre_owned_good: [3000, 2990, 5000, 4000, 3010, 6000, 1500, 1000],
+  pre_owned_fair: [3010, 6000, 5000, 3000, 2990, 7000, 1000],
 };
 
 const CONDITION_ID_LABEL: Record<number, string> = {
   1000: "New",
   1500: "Open box",
-  1750: "New other (see details)",
+  1750: "New with imperfections",
   2000: "Certified - Refurbished",
   2500: "Seller refurbished",
   2750: "Like New",
+  2990: "Pre-owned - Excellent",
   3000: "Used",
+  3010: "Pre-owned - Fair",
   4000: "Very Good",
   5000: "Good",
   6000: "Acceptable",
@@ -3894,6 +3908,12 @@ export async function resolveValidEbayCondition(
     new_opened: { id: 1500, name: "Open box" },
     pre_owned: { id: 3000, name: "Used" },
     for_parts: { id: 7000, name: "For parts or not working" },
+    new_with_tags: { id: 1000, name: "New with tags" },
+    new_without_tags: { id: 1500, name: "New without tags" },
+    new_with_defects: { id: 1750, name: "New with imperfections" },
+    pre_owned_excellent: { id: 2990, name: "Pre-owned - Excellent" },
+    pre_owned_good: { id: 3000, name: "Pre-owned - Good" },
+    pre_owned_fair: { id: 3010, name: "Pre-owned - Fair" },
   };
   const fallback = defaultMap[desired] || defaultMap.pre_owned;
 
@@ -4601,7 +4621,10 @@ ${picXml}
 
     const isNewCond =
       params.conditionChoice === "new_sealed" ||
-      params.conditionChoice === "new_opened";
+      params.conditionChoice === "new_opened" ||
+      params.conditionChoice === "new_with_tags" ||
+      params.conditionChoice === "new_without_tags" ||
+      params.conditionChoice === "new_with_defects";
     const curatedMap: Record<string, string[]> = {
       grade: ["Ungraded"],
       certification: ["Uncertified"],
@@ -4766,8 +4789,12 @@ ${picXml}
           return "SELLER_REFURBISHED";
         case 2750:
           return "LIKE_NEW";
+        case 2990:
+          return "PRE_OWNED_EXCELLENT";
         case 3000:
           return "USED_EXCELLENT";
+        case 3010:
+          return "PRE_OWNED_FAIR";
         case 4000:
           return "USED_VERY_GOOD";
         case 5000:
@@ -4777,13 +4804,24 @@ ${picXml}
         case 7000:
           return "FOR_PARTS_OR_NOT_WORKING";
         default:
-          return params.conditionChoice === "new_sealed"
-            ? "NEW"
-            : params.conditionChoice === "new_opened"
-              ? "NEW_OTHER"
-              : params.conditionChoice === "for_parts"
-                ? "FOR_PARTS_OR_NOT_WORKING"
-                : "USED_EXCELLENT";
+          switch (params.conditionChoice) {
+            case "new_sealed":
+            case "new_with_tags":
+              return "NEW";
+            case "new_opened":
+            case "new_without_tags":
+              return "NEW_OTHER";
+            case "new_with_defects":
+              return "NEW_WITH_DEFECTS";
+            case "pre_owned_excellent":
+              return "PRE_OWNED_EXCELLENT";
+            case "pre_owned_fair":
+              return "PRE_OWNED_FAIR";
+            case "for_parts":
+              return "FOR_PARTS_OR_NOT_WORKING";
+            default:
+              return "USED_EXCELLENT";
+          }
       }
     };
 
