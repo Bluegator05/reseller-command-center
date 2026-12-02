@@ -366,18 +366,37 @@ export async function POST(request: Request) {
           if (!picErr) itemsWithImages.add(existing.item_id);
         }
 
+        // Never downgrade a shipped (or picked) order back to `to_ship` on subsequent marketplace scrapes!
+        // (e.g. Mercari keeps shipped/in-transit/awaiting-rating orders under "In Progress" until rated,
+        // and sellers may also manually mark an order Shipped in Command Center.)
+        let resolvedStatus: OrderFulfillmentStatus = status;
+        if (
+          existing.fulfillment_status === "shipped" &&
+          (status === "to_ship" || status === "picked")
+        ) {
+          resolvedStatus = "shipped";
+        } else if (
+          existing.fulfillment_status === "picked" &&
+          status === "to_ship"
+        ) {
+          resolvedStatus = "picked";
+        }
+
         const needsUpdate =
-          existing.fulfillment_status !== status ||
+          existing.fulfillment_status !== resolvedStatus ||
           Math.abs(existing.marketplace_fees - fees) > 0.01 ||
           Math.abs(existing.refund_amount - refundAmount) > 0.01;
         if (needsUpdate) {
           const { error: updErr } = await supabase
             .from("sales_orders")
             .update({
-              fulfillment_status: status,
+              fulfillment_status: resolvedStatus,
               marketplace_fees: fees,
               refund_amount: refundAmount,
-              ...(status === "shipped" ? { shipped_at: soldAt } : {}),
+              ...(resolvedStatus === "shipped" &&
+              existing.fulfillment_status !== "shipped"
+                ? { shipped_at: soldAt }
+                : {}),
             })
             .eq("id", existing.id);
           if (!updErr) updatedCount += 1;

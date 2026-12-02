@@ -1475,15 +1475,25 @@ async function scrapeSoldOrdersFromDom(marketplace) {
     const lower = String(text || "").toLowerCase();
     if (/\bcancel(?:ed|led)\b/.test(lower)) return "unpaid";
     if (/\b(return(?:ed)?|refund(?:ed)?)\b/.test(lower)) return "returned";
-    if (
-      /\b(order\s+placed|order\s+confirmed|needs?\s+shipping|ready\s+to\s+ship|pending\s+shipment|awaiting\s+shipment|not\s+shipped|ship\s+by|to\s+ship|in\s+progress|print\s+label|waiting\s+for\s+shipment)\b/.test(
+
+    // Explicit unshipped signals (must NOT match generic "in progress" or "order placed" which also appear on shipped/completed cards!)
+    const explicitlyNeedsShip =
+      /\b(needs?\s+shipping|please\s+ship|ready\s+to\s+ship|pending\s+shipment|awaiting\s+shipment|not\s+shipped|ship\s+by|to\s+ship|print\s+label|create\s+label|confirm\s+shipment|waiting\s+for\s+(?:seller\s+to\s+)?ship(?:ment)?|prepare\s+to\s+ship|drop\s+off\s+by)\b/.test(
         lower
-      )
-    ) {
-      return "to_ship";
-    }
-    if (/\b(delivered|complete|completed|shipped|in transit|accepted|rated)\b/.test(lower)) {
+      );
+
+    // Check shipped / in-transit / delivered / awaiting-rating / completed FIRST!
+    const explicitlyShippedOrDone =
+      /\b(delivered|complete|completed|order\s+complete|sale\s+complete|item\s+shipped|in\s+transit|out\s+for\s+delivery|dropped\s+off|carrier\s+picked|carrier\s+has|on\s+its\s+way|arriving|accepted|rated|rate\s+buyer|please\s+rate|waiting\s+for\s+(?:buyer|rating)|awaiting\s+rating|funds\s+released|transaction\s+complete)\b/.test(
+        lower
+      ) ||
+      (/\bshipped\b/.test(lower) && !/\bnot\s+shipped\b/.test(lower));
+
+    if (explicitlyShippedOrDone) {
       return "shipped";
+    }
+    if (explicitlyNeedsShip) {
+      return "to_ship";
     }
     return fallback;
   }
@@ -2034,6 +2044,12 @@ async function scrapeSoldOrdersFromDom(marketplace) {
           }
         }
 
+        const rawInferred = inferStatus(rowText, defaultStatus);
+        const finalStatus =
+          defaultStatus === "shipped" && rawInferred === "to_ship"
+            ? "shipped"
+            : rawInferred;
+
         seen.add(item.id);
         results.push({
           externalOrderId: item.id,
@@ -2043,7 +2059,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
           grossSalePrice: gross,
           marketplaceFees: fees,
           shippingCost: 0,
-          fulfillmentStatus: inferStatus(rowText, defaultStatus),
+          fulfillmentStatus: finalStatus,
           soldAt: parseDateFromText(rowText),
         });
       }
