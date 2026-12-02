@@ -10,6 +10,7 @@ import {
   Copy,
   Crop,
   ExternalLink,
+  History,
   ImagePlus,
   Loader2,
   Plus,
@@ -27,6 +28,7 @@ import {
 } from "lucide-react";
 import type { ListingStudioDraftResponse } from "@/app/api/ai/listing-studio/route";
 import type {
+  EbayUnpublishedDraftOffer,
   StudioConditionChoice,
   SuggestedEbayCategory,
 } from "@/lib/ebay";
@@ -534,6 +536,13 @@ export function ListingStudioPanel({
   const [isPublishing, setIsPublishing] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [recoveryBanner, setRecoveryBanner] = useState<string | null>(null);
+  const [isLoadingEbayDrafts, setIsLoadingEbayDrafts] = useState(false);
+  const [ebayDraftPicker, setEbayDraftPicker] = useState<
+    EbayUnpublishedDraftOffer[]
+  >([]);
+  const [showEbayDraftModal, setShowEbayDraftModal] = useState(false);
+  const [manualOfferIdInput, setManualOfferIdInput] = useState("");
   const [copiedFb, setCopiedFb] = useState(false);
   const [publishedResult, setPublishedResult] = useState<{
     sku: string;
@@ -763,6 +772,135 @@ export function ListingStudioPanel({
     setEditSpecs(d.itemSpecifics);
     if (d.isLocalPickupRecommended && sellOn === "ebay") {
       setSellOn("facebook");
+    }
+  };
+
+  const applyRecoveredEbayDraft = (d: EbayUnpublishedDraftOffer) => {
+    const recoveredPhotos: StudioPhoto[] = d.imageUrls.map((url, idx) => ({
+      id: `ebay-draft-${d.offerId}-${idx}`,
+      name: `ebay-photo-${idx + 1}.jpg`,
+      originalDataUrl: url,
+      processedDataUrl: url,
+      rotation: 0,
+      crop: null,
+      enhanced: false,
+      whiteBg: false,
+      hostedUrl: url,
+    }));
+
+    const basePrice = d.price > 0 ? d.price : 24.99;
+    const resolvedFloor =
+      d.floorPrice && d.floorPrice > 0
+        ? d.floorPrice
+        : Math.max(5, Math.round(basePrice * 0.75));
+    const qEnc = encodeURIComponent(d.title || d.sku);
+    const fbCopy = [
+      d.title,
+      d.price > 0 ? `Price: $${d.price.toFixed(2)}` : "",
+      d.descriptionPlain,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const syntheticDraft: ListingStudioDraftResponse = {
+      mode: "heuristic",
+      modelUsed: "ebay-draft-recovery",
+      title: d.title,
+      brand: d.brand,
+      conditionChoice: d.conditionChoice,
+      conditionDescription: d.conditionDescription,
+      descriptionPlain: d.descriptionPlain,
+      descriptionHtml:
+        d.descriptionHtml || buildHtmlFromPlain(d.descriptionPlain),
+      facebookCopy: fbCopy,
+      categorySearchQuery: d.title,
+      suggestedCategories: d.categoryId
+        ? [
+            {
+              categoryId: d.categoryId,
+              categoryName: `eBay Category #${d.categoryId}`,
+              categoryPath: `eBay Category #${d.categoryId}`,
+              percentItemFound: 100,
+            },
+          ]
+        : [],
+      selectedCategoryId: d.categoryId,
+      selectedCategoryPath: d.categoryId
+        ? `eBay Category #${d.categoryId}`
+        : "",
+      itemSpecifics: d.itemSpecifics,
+      suggestedPrice: basePrice,
+      lowCompPrice: resolvedFloor,
+      highCompPrice: Math.round(basePrice * 1.25),
+      floorPrice: resolvedFloor,
+      weightOz: d.weightOz,
+      lengthIn: d.lengthIn,
+      widthIn: d.widthIn,
+      heightIn: d.heightIn,
+      isMediaEligible: false,
+      isLocalPickupRecommended: false,
+      ebaySoldUrl: `https://www.ebay.com/sch/i.html?_nkw=${qEnc}&LH_Sold=1&LH_Complete=1`,
+      ebayActiveUrl: `https://www.ebay.com/sch/i.html?_nkw=${qEnc}`,
+      facebookSoldUrl: `https://www.facebook.com/marketplace/search/?query=${qEnc}&availability=out%20of%20stock`,
+      facebookActiveUrl: `https://www.facebook.com/marketplace/search/?query=${qEnc}`,
+    };
+
+    setPhotos(recoveredPhotos);
+    setLoadedDraftId(null);
+    setCustomSkuOverride(d.sku || null);
+    setWhatIsIt(d.title || "");
+    setConditionInput(d.conditionChoice);
+    if (d.floorPrice && d.floorPrice > 0) {
+      setLowestPrice(d.floorPrice.toFixed(2));
+    }
+    setPublishedResult(null);
+    setErrorBanner(null);
+
+    applyDraftToForm(syntheticDraft);
+    setEditQty(String(Math.max(1, d.quantity || 1)));
+    setShowEbayDraftModal(false);
+    setRecoveryBanner(
+      `Recovered "${d.title || d.sku}" with ${recoveredPhotos.length} photo${recoveredPhotos.length === 1 ? "" : "s"} from eBay draft #${d.offerId} (SKU: ${d.sku}). Photos are already hosted on eBay — verify Condition & click Publish to eBay!`
+    );
+  };
+
+  const handleFetchUnpublishedEbayDrafts = async (specificOfferId?: string) => {
+    setIsLoadingEbayDrafts(true);
+    setErrorBanner(null);
+    try {
+      const cleanId = (specificOfferId ?? "").trim();
+      const url = cleanId
+        ? `/api/ebay/draft-offer?offerId=${encodeURIComponent(cleanId)}`
+        : "/api/ebay/draft-offer";
+      const res = await fetch(url, { cache: "no-store" });
+      const data = (await res.json()) as {
+        drafts?: EbayUnpublishedDraftOffer[];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to load eBay drafts");
+      }
+
+      const found = Array.isArray(data.drafts) ? data.drafts : [];
+      setEbayDraftPicker(found);
+
+      if (found.length === 1) {
+        applyRecoveredEbayDraft(found[0]);
+      } else {
+        setShowEbayDraftModal(true);
+        if (found.length === 0 && cleanId) {
+          setErrorBanner(
+            `No eBay draft found for Offer ID #${cleanId}. Double-check the Offer ID and try again.`
+          );
+        }
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Could not load eBay draft offers"
+      );
+      setShowEbayDraftModal(true);
+    } finally {
+      setIsLoadingEbayDrafts(false);
     }
   };
 
@@ -1104,6 +1242,7 @@ export function ListingStudioPanel({
     setPublishedResult(null);
     setErrorBanner(null);
     setStatusBanner(null);
+    setRecoveryBanner(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -1142,6 +1281,21 @@ export function ListingStudioPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={isLoadingEbayDrafts}
+            onClick={() => handleFetchUnpublishedEbayDrafts()}
+            title="Restore photos, title, price, and specifics from an unpublished eBay draft offer"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-xs font-semibold text-[#1D4ED8] disabled:opacity-50 cursor-pointer transition-colors"
+          >
+            {isLoadingEbayDrafts ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <History className="w-3.5 h-3.5" />
+            )}
+            <span>Recover eBay Draft</span>
+          </button>
+
           {draftItems.length > 0 && (
             <select
               aria-label="Load from Death Pile"
@@ -1175,6 +1329,141 @@ export function ListingStudioPanel({
           </label>
         </div>
       </section>
+
+      {/* Recovered Draft Confirmation Banner */}
+      {recoveryBanner && (
+        <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] rounded-xl px-4 py-3 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-[#0F766E] shrink-0" />
+            <span>{recoveryBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRecoveryBanner(null)}
+            className="p-1 hover:bg-[#D1FAE5] rounded cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Unpublished eBay Draft Picker Card */}
+      {showEbayDraftModal && (
+        <section className="bg-white border-2 border-[#93C5FD] rounded-xl p-4 sm:p-5 space-y-3 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <History className="w-4 h-4 text-[#1D4ED8]" />
+              <h3 className="text-sm font-bold text-[#14151A]">
+                Recover Unpublished eBay Drafts
+              </h3>
+              {ebayDraftPicker.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]">
+                  {ebayDraftPicker.length} FOUND
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowEbayDraftModal(false)}
+              className="p-1 text-[#5C606B] hover:text-[#14151A] hover:bg-[#F3F4F6] rounded cursor-pointer"
+              aria-label="Close eBay draft recovery"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={manualOfferIdInput}
+              onChange={(e) => setManualOfferIdInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && manualOfferIdInput.trim()) {
+                  handleFetchUnpublishedEbayDrafts(manualOfferIdInput);
+                }
+              }}
+              placeholder="Or paste exact eBay Offer ID (e.g. 1197284926016)"
+              className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg border border-[#DDE2DF] bg-[#FAFBF9] text-xs font-mono text-[#14151A]"
+            />
+            <button
+              type="button"
+              disabled={isLoadingEbayDrafts || !manualOfferIdInput.trim()}
+              onClick={() =>
+                handleFetchUnpublishedEbayDrafts(manualOfferIdInput)
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white text-xs font-semibold hover:bg-[#1E40AF] disabled:opacity-50 cursor-pointer"
+            >
+              {isLoadingEbayDrafts ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Search className="w-3.5 h-3.5" />
+              )}
+              Pull by Offer ID
+            </button>
+          </div>
+
+          {ebayDraftPicker.length === 0 ? (
+            <p className="text-xs text-[#5C606B]">
+              No unpublished eBay drafts were auto-detected in your recent
+              inventory. Paste the Offer ID from any eBay publish error above
+              (e.g. <span className="font-mono">1197284926016</span>) to pull
+              all its uploaded photos and draft details directly.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#ECECE6] border border-[#E4E4DD] rounded-lg overflow-hidden">
+              {ebayDraftPicker.map((d) => (
+                <div
+                  key={d.offerId}
+                  className="p-3 bg-[#FAFBF9] hover:bg-white flex flex-wrap items-center justify-between gap-3 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    {d.imageUrls[0] ? (
+                      <img
+                        src={d.imageUrls[0]}
+                        alt={d.title || d.sku}
+                        className="w-12 h-12 rounded-lg object-cover border border-[#DDE2DF] shrink-0 bg-white"
+                      />
+                    ) : (
+                      <div className="w-12 h-12 rounded-lg border border-[#DDE2DF] bg-[#F3F4F6] flex items-center justify-center text-[10px] text-[#7C858D] shrink-0">
+                        No img
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#14151A] truncate">
+                        {d.title || "(Untitled Draft)"}
+                      </div>
+                      <div className="text-[11px] text-[#5C606B] font-mono flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                        <span>SKU: {d.sku}</span>
+                        <span>·</span>
+                        <span>
+                          {d.imageUrls.length} photo
+                          {d.imageUrls.length === 1 ? "" : "s"}
+                        </span>
+                        {d.price > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>${d.price.toFixed(2)}</span>
+                          </>
+                        )}
+                        <span>·</span>
+                        <span>Offer #{d.offerId}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => applyRecoveredEbayDraft(d)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    Restore Photos &amp; Draft
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Success Banner after Live Publish */}
       {publishedResult && (

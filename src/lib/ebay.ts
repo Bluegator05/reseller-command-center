@@ -5328,4 +5328,213 @@ ${picXml}
   };
 }
 
+export interface EbayUnpublishedDraftOffer {
+  offerId: string;
+  sku: string;
+  title: string;
+  brand: string;
+  categoryId: string;
+  price: number;
+  floorPrice: number | null;
+  quantity: number;
+  conditionChoice: StudioConditionChoice;
+  conditionDescription: string;
+  descriptionHtml: string;
+  descriptionPlain: string;
+  imageUrls: string[];
+  itemSpecifics: Array<{ name: string; value: string }>;
+  weightOz: number;
+  lengthIn: number;
+  widthIn: number;
+  heightIn: number;
+}
+
+function mapRestConditionToStudioChoice(
+  cond: string | undefined,
+  title: string
+): StudioConditionChoice {
+  const c = (cond || "").toUpperCase();
+  const looksClothing =
+    /\b(dress|shirt|blouse|pants|jeans|jacket|coat|sweater|hoodie|skirt|shorts|shoes|boots|sneakers|top|romper|jumpsuit|suit|blazer|express|nike|lululemon)\b/i.test(
+      title
+    );
+  switch (c) {
+    case "NEW":
+      return looksClothing ? "new_with_tags" : "new_sealed";
+    case "NEW_OTHER":
+      return looksClothing ? "new_without_tags" : "new_opened";
+    case "NEW_WITH_DEFECTS":
+      return "new_with_defects";
+    case "PRE_OWNED_EXCELLENT":
+      return "pre_owned_excellent";
+    case "PRE_OWNED_FAIR":
+      return "pre_owned_fair";
+    case "FOR_PARTS_OR_NOT_WORKING":
+      return "for_parts";
+    default:
+      return looksClothing ? "pre_owned_good" : "pre_owned";
+  }
+}
+
+/**
+ * Recovers unpublished draft offers (and all their already-uploaded eBay Commerce Media
+ * image URLs, title, description, aspects, and dimensions) from eBay's Sell Inventory REST API.
+ */
+export async function fetchUnpublishedEbayDraftOffers(
+  offerId?: string | null
+): Promise<EbayUnpublishedDraftOffer[]> {
+  if (!isEbayConfigured()) return [];
+
+  interface RawOfferDetail {
+    offerId?: string;
+    sku?: string;
+    status?: string;
+    categoryId?: string;
+    availableQuantity?: number;
+    listingDescription?: string;
+    pricingSummary?: { price?: { value?: string | number } };
+    listingPolicies?: {
+      bestOfferTerms?: { autoDeclinePrice?: { value?: string | number } };
+    };
+  }
+
+  interface RawInvItemDetail {
+    sku?: string;
+    condition?: string;
+    conditionDescription?: string;
+    packageWeightAndSize?: {
+      dimensions?: { length?: number; width?: number; height?: number };
+      weight?: { value?: number; unit?: string };
+    };
+    product?: {
+      title?: string;
+      description?: string;
+      brand?: string;
+      imageUrls?: string[];
+      aspects?: Record<string, string[]>;
+    };
+  }
+
+  const buildDraft = (
+    offer: RawOfferDetail,
+    inv: RawInvItemDetail
+  ): EbayUnpublishedDraftOffer => {
+    const title = (inv.product?.title || offer.sku || "Untitled eBay Draft").trim();
+    const descHtml = offer.listingDescription || inv.product?.description || "";
+    const descPlain = stripHtmlTags(descHtml);
+    const aspects = inv.product?.aspects || {};
+    const specs: Array<{ name: string; value: string }> = [];
+    for (const [k, vals] of Object.entries(aspects)) {
+      const v = Array.isArray(vals) ? vals[0] : "";
+      if (k.trim() && v?.trim()) {
+        specs.push({ name: k.trim(), value: v.trim() });
+      }
+    }
+    const brand =
+      inv.product?.brand?.trim() ||
+      specs.find((s) => s.name.toLowerCase() === "brand")?.value ||
+      "";
+    const weightVal = Number(inv.packageWeightAndSize?.weight?.value || 0);
+    const weightUnit = (inv.packageWeightAndSize?.weight?.unit || "POUND").toUpperCase();
+    const weightOz =
+      weightVal > 0
+        ? Math.max(
+            1,
+            Math.round(weightUnit === "POUND" ? weightVal * 16 : weightVal)
+          )
+        : 12;
+    const dims = inv.packageWeightAndSize?.dimensions;
+    const price = Number(offer.pricingSummary?.price?.value || 0) || 0;
+    const floorRaw = Number(
+      offer.listingPolicies?.bestOfferTerms?.autoDeclinePrice?.value || 0
+    );
+
+    return {
+      offerId: String(offer.offerId || ""),
+      sku: String(offer.sku || inv.sku || ""),
+      title,
+      brand,
+      categoryId: String(offer.categoryId || ""),
+      price: roundCurrency(price),
+      floorPrice: floorRaw > 0 ? roundCurrency(floorRaw) : null,
+      quantity: Math.max(1, Math.round(Number(offer.availableQuantity || 1))),
+      conditionChoice: mapRestConditionToStudioChoice(inv.condition, title),
+      conditionDescription: (inv.conditionDescription || "").trim(),
+      descriptionHtml: descHtml,
+      descriptionPlain: descPlain,
+      imageUrls: (inv.product?.imageUrls || []).filter((u) =>
+        /^https?:\/\//i.test(u)
+      ),
+      itemSpecifics: specs,
+      weightOz,
+      lengthIn: Math.max(1, Math.round(Number(dims?.length || 10))),
+      widthIn: Math.max(1, Math.round(Number(dims?.width || 8))),
+      heightIn: Math.max(1, Math.round(Number(dims?.height || 4))),
+    };
+  };
+
+  // Direct lookup by Offer ID (instant 2 REST calls)
+  if (offerId?.trim()) {
+    const cleanOfferId = offerId.trim();
+    const offer = await ebayRequest<RawOfferDetail>(
+      `/sell/inventory/v1/offer/${encodeURIComponent(cleanOfferId)}`
+    );
+    if (!offer?.sku) return [];
+    const inv = await ebayRequest<RawInvItemDetail>(
+      `/sell/inventory/v1/inventory_item/${encodeURIComponent(offer.sku)}`
+    );
+    return [buildDraft(offer, inv)];
+  }
+
+  // Otherwise scan inventory items for UNPUBLISHED offers (newest offer IDs first)
+  const allItems: RawInvItemDetail[] = [];
+  for (let offset = 0; offset < 300; offset += 100) {
+    const invRes = await ebayRequest<{
+      inventoryItems?: RawInvItemDetail[];
+      next?: string;
+      total?: number;
+    }>(`/sell/inventory/v1/inventory_item?limit=100&offset=${offset}`);
+    const batch = invRes.inventoryItems ?? [];
+    allItems.push(...batch);
+    if (batch.length < 100 || (!invRes.next && (invRes.total ?? 0) <= offset + batch.length)) {
+      break;
+    }
+  }
+
+  const drafts: EbayUnpublishedDraftOffer[] = [];
+  const batchSize = 8;
+  for (let i = 0; i < allItems.length; i += batchSize) {
+    const chunk = allItems.slice(i, i + batchSize);
+    await Promise.all(
+      chunk.map(async (inv) => {
+        if (!inv.sku) return;
+        try {
+          const offerRes = await ebayRequest<{ offers?: RawOfferDetail[] }>(
+            `/sell/inventory/v1/offer?sku=${encodeURIComponent(inv.sku)}`
+          );
+          for (const offer of offerRes.offers ?? []) {
+            if (offer.status === "UNPUBLISHED" && offer.offerId) {
+              drafts.push(buildDraft(offer, inv));
+            }
+          }
+        } catch {
+          // ignore individual lookup errors
+        }
+      })
+    );
+  }
+
+  // Sort newest offerId first (eBay offer IDs increase monotonically)
+  drafts.sort((a, b) => {
+    try {
+      const diff = BigInt(b.offerId) - BigInt(a.offerId);
+      return diff > BigInt(0) ? 1 : diff < BigInt(0) ? -1 : 0;
+    } catch {
+      return b.offerId.localeCompare(a.offerId);
+    }
+  });
+
+  return drafts.slice(0, 20);
+}
+
 
