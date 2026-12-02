@@ -1442,6 +1442,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
   if (marketplace === "poshmark") {
     const pmUrl = window.location.href.toLowerCase();
     const isPmSoldPage =
+      pmUrl.includes("/seller-hub/sales") ||
       pmUrl.includes("/order/sales") ||
       pmUrl.includes("/orders/sales") ||
       pmUrl.includes("/my-sales") ||
@@ -1450,12 +1451,16 @@ async function scrapeSoldOrdersFromDom(marketplace) {
       return [];
     }
 
-    // Wait up to 6s for Poshmark's Vue app to render order cards after initial load
+    // Wait up to 7s for Poshmark's Vue app (Seller Hub table or legacy /order/sales) to render rows
     const pmOrderSelector =
-      'a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"], a[href*="/listing/"], img[src*="/posts/"]';
+      'table tbody tr, [role="row"], a[href*="/order/sales/"], a[href*="/sales/"], a[href*="/order/"], a[href*="/listing/"], img[src*="/posts/"]';
     const pmWaitStart = Date.now();
-    while (Date.now() - pmWaitStart < 6000) {
+    while (Date.now() - pmWaitStart < 7000) {
+      const hasTableRows = Array.from(
+        document.querySelectorAll('table tbody tr, [role="row"]')
+      ).some((r) => /\$\s*\d/.test(r.innerText || ""));
       const hasOrders =
+        hasTableRows ||
         Array.from(
           document.querySelectorAll('a[href*="/order/"], a[href*="/sales/"]')
         ).some((a) => /[0-9a-f]{24}/i.test(a.getAttribute("href") || "")) ||
@@ -1466,7 +1471,16 @@ async function scrapeSoldOrdersFromDom(marketplace) {
 
     await autoScrollAll(pmOrderSelector);
 
-    const parsePoshmarkOrderCard = (card, orderId, listingId) => {
+    const simpleHash = (str) => {
+      let h = 2166136261;
+      for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(36);
+    };
+
+    const parsePoshmarkOrderCard = (card, orderId, listingId, opts = {}) => {
       if (!orderId || seen.has(orderId)) return;
       const cardText = (card?.innerText || "").trim();
       const cardImg =
@@ -1488,16 +1502,18 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         .map((s) => s.trim())
         .filter(
           (s) =>
-            s.length >= 4 &&
+            s.length >= 3 &&
             !/^\$/.test(s) &&
             !/^@/.test(s) &&
-            !/^(order|sold|shipped|delivered|cancelled|canceled|returned|pending|earnings|net|total|buyer|size|qty|view|track|awaiting|needs shipping|in transit)/i.test(
+            !/^\d{1,3}$/.test(s) &&
+            !/^(order|sold|shipped|delivered|cancelled|canceled|returned|pending|processing|earnings|net|total|buyer|size\s*:|qty|view|track|awaiting|needs shipping|in transit|closet|show|actions|download label)/i.test(
               s
             ) &&
             !/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(s) &&
             !/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(s)
         );
-      const title = (imgAlt || lines[0] || "").replace(/\s+/g, " ").trim();
+      const preferredTitle = (opts.titleHint || "").replace(/\s+/g, " ").trim();
+      const title = (preferredTitle || imgAlt || lines[0] || "").replace(/\s+/g, " ").trim();
       if (title.length < 3) return;
 
       const prices = extractDollars(cardText);
@@ -1511,6 +1527,11 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         if (Number.isFinite(earnings) && earnings >= 0 && earnings <= gross) {
           fees = Math.round((gross - earnings) * 100) / 100;
         }
+      } else if (opts.secondPriceIsEarnings && prices.length >= 2 && gross > 0) {
+        const earnings = prices[1];
+        if (Number.isFinite(earnings) && earnings >= 0 && earnings <= gross) {
+          fees = Math.round((gross - earnings) * 100) / 100;
+        }
       }
 
       seen.add(orderId);
@@ -1519,6 +1540,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         externalListingId: listingId || null,
         title,
         imageUrl,
+        quantity: opts.quantity ?? 1,
         grossSalePrice: gross,
         marketplaceFees: fees,
         shippingCost: 0,
@@ -1526,6 +1548,90 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         soldAt: parseDateFromText(cardText),
       });
     };
+
+    // Strategy 0: Poshmark Seller Hub My Sales table (/seller-hub/sales)
+    if (pmUrl.includes("/seller-hub/sales")) {
+      const tableRows = Array.from(
+        document.querySelectorAll('table tbody tr, [role="row"]')
+      ).filter((row) => {
+        if (row.querySelector("th")) return false;
+        const txt = (row.innerText || "").trim();
+        return /\$\s*\d/.test(txt) && txt.length >= 12;
+      });
+
+      for (const row of tableRows) {
+        const cells = Array.from(row.querySelectorAll('td, [role="cell"]'));
+        const rowHtml = row.innerHTML || "";
+        const rowText = (row.innerText || "").trim();
+        const img = row.querySelector("img");
+        const imgUrl =
+          img?.currentSrc || img?.getAttribute("src") || img?.getAttribute("data-src") || "";
+        const postIdMatch = imgUrl.match(/\/posts\/(?:\d{4}\/\d{2}\/\d{2}\/)?([0-9a-f]{24})/i);
+        const listingLinkMatch = (
+          row.querySelector('a[href*="/listing/"]')?.getAttribute("href") || ""
+        ).match(/([0-9a-f]{24})/i);
+        const listingId = listingLinkMatch?.[1] || postIdMatch?.[1] || null;
+
+        const orderLinkMatch = (
+          row.querySelector('a[href*="/order/"], a[href*="/sales/"]')?.getAttribute("href") || ""
+        ).match(/([0-9a-f]{24})/i);
+        const htmlHexMatch = rowHtml.match(
+          /(?:order[_-]?id|\/order\/sales\/|\/order\/)[^0-9a-f]{0,12}([0-9a-f]{24})/i
+        );
+
+        // Extract quantity from the Item(s) numeric column
+        let qty = 1;
+        for (const c of cells) {
+          const ct = (c.innerText || "").trim();
+          if (/^\d{1,3}$/.test(ct)) {
+            const n = Number(ct);
+            if (n >= 1 && n <= 999) {
+              qty = n;
+              break;
+            }
+          }
+        }
+
+        // Extract full title from Order cell (prefer title attribute / img alt / first clean text line)
+        const orderCell =
+          cells.find((c) => c.querySelector("img") || (c.innerText || "").includes("@")) || row;
+        const titledEl = orderCell.querySelector("[title]");
+        const attrTitle = (titledEl?.getAttribute("title") || "").trim();
+        const altTitle = (img?.getAttribute("alt") || "").trim();
+        const orderCellLines = (orderCell.innerText || "")
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(
+            (s) =>
+              s.length >= 3 &&
+              !/^@/.test(s) &&
+              !/^size\s*:/i.test(s) &&
+              !/^(closet|show|bundle)$/i.test(s)
+          );
+        const titleHint =
+          (attrTitle.length >= 4 ? attrTitle : "") ||
+          (altTitle.length >= 4 && !/^(listing|product|item|photo|image)$/i.test(altTitle)
+            ? altTitle
+            : "") ||
+          orderCellLines[0] ||
+          "";
+
+        const buyerMatch = rowText.match(/@([a-z0-9_.-]+)/i);
+        const dateStr = parseDateFromText(rowText) || "";
+        const firstPrice = extractDollars(rowText)[0] ?? 0;
+        const orderId =
+          orderLinkMatch?.[1] ||
+          htmlHexMatch?.[1] ||
+          listingId ||
+          `PM-SH-${simpleHash(`${buyerMatch?.[1] || ""}|${dateStr.slice(0, 10)}|${firstPrice}|${titleHint.slice(0, 40)}`)}`;
+
+        parsePoshmarkOrderCard(row, orderId, listingId, {
+          titleHint,
+          quantity: qty,
+          secondPriceIsEarnings: true,
+        });
+      }
+    }
 
     // Strategy 1A: Poshmark My Sales (/order/sales) order links (24-hex OR alphanumeric order IDs)
     const orderLinks = Array.from(
@@ -2215,7 +2321,8 @@ async function importMarketplaceSales(marketplace, options = {}) {
     activeTab?.id &&
     activeTab.url &&
     activeTab.url.includes("poshmark.com") &&
-    (activeTab.url.includes("/order/sales") ||
+    (activeTab.url.includes("/seller-hub/sales") ||
+      activeTab.url.includes("/order/sales") ||
       activeTab.url.includes("/orders/sales") ||
       activeTab.url.includes("/my-sales") ||
       activeTab.url.includes("sold_out"))
@@ -2240,7 +2347,7 @@ async function importMarketplaceSales(marketplace, options = {}) {
   } else {
     const startUrl =
       marketplace === "poshmark"
-        ? "https://poshmark.com/order/sales"
+        ? "https://poshmark.com/seller-hub/sales"
         : marketplace === "mercari"
           ? "https://www.mercari.com/mypage/listings/completed/"
           : "https://www.etsy.com/your/orders/sold";
