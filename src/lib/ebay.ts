@@ -1974,12 +1974,148 @@ function extractStandardSizeFromText(
 }
 
 /**
+ * Extracts standard eBay Inseam (e.g. "30 in", "32 in") from title/description/Size
+ * (supports "Inseam: 31\"", "31\" inseam", "34x30", "W34 L30", etc.).
+ */
+function extractInseamFromText(
+  corpus: string,
+  sizeSpecVal: string,
+  allowedValues: string[]
+): string | null {
+  const formatHit = (rawNum: string): string | null => {
+    const n = Number(rawNum);
+    if (!Number.isFinite(n) || n < 20 || n > 40) return null;
+    const rounded = Number.isInteger(n) ? String(n) : String(Math.round(n));
+    const exactStr = String(n);
+    if (allowedValues.length > 0) {
+      for (const cand of [
+        `${exactStr} in`,
+        `${rounded} in`,
+        exactStr,
+        rounded,
+        `${rounded}"`,
+      ]) {
+        const hit = pickBestEbayAspectValue(cand, allowedValues);
+        if (hit) return hit;
+      }
+      // Closest allowed numeric inseam
+      let best: { val: string; diff: number } | null = null;
+      for (const av of allowedValues) {
+        const m = av.match(/^(\d+(?:\.\d+)?)\s*(?:in|")?$/i);
+        if (!m) continue;
+        const diff = Math.abs(Number(m[1]) - n);
+        if (diff <= 1 && (!best || diff < best.diff)) {
+          best = { val: av, diff };
+        }
+      }
+      if (best) return best.val;
+    }
+    return `${rounded} in`;
+  };
+
+  const combined = `${corpus}\n${sizeSpecVal}`;
+  // 1. Explicit "inseam: 31"" / "31" inseam" / "inseam approx 31 in"
+  const m1 =
+    combined.match(/\binseam\s*[:=~-]?\s*(?:approx\.?\s*)?(\d{2}(?:\.\d+)?)\s*(?:"|in\.?|inches?)?/i) ||
+    combined.match(/(\d{2}(?:\.\d+)?)\s*(?:"|in\.?|inches?)\s*inseam\b/i);
+  if (m1?.[1]) {
+    const hit = formatHit(m1[1]);
+    if (hit) return hit;
+  }
+  // 2. Jeans "34x30", "34 x 30", "W34 L30", "34W x 30L"
+  const m2 =
+    combined.match(/\bw?\s*(\d{2})\s*[x×]\s*l?\s*(\d{2})\b/i) ||
+    combined.match(/\bw\s*(\d{2})\s+l\s*(\d{2})\b/i);
+  if (m2?.[2]) {
+    const hit = formatHit(m2[2]);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Extracts standard eBay Waist Size (e.g. "34 in") from title/description/Size
+ * (supports "Waist: 34\"", "17\" flat waist" -> 34 in, "34x30", "W34 L30", numeric Size 24-54).
+ */
+function extractWaistSizeFromText(
+  corpus: string,
+  sizeSpecVal: string,
+  allowedValues: string[]
+): string | null {
+  const formatHit = (n: number): string | null => {
+    if (!Number.isFinite(n) || n < 22 || n > 60) return null;
+    const rounded = String(Math.round(n));
+    if (allowedValues.length > 0) {
+      for (const cand of [`${rounded} in`, rounded, `${rounded}"`]) {
+        const hit = pickBestEbayAspectValue(cand, allowedValues);
+        if (hit) return hit;
+      }
+    }
+    return `${rounded} in`;
+  };
+
+  const combined = `${corpus}\n${sizeSpecVal}`;
+  // 1. Jeans "34x30" / "W34 L30"
+  const m1 =
+    combined.match(/\bw?\s*(\d{2})\s*[x×]\s*l?\s*(\d{2})\b/i) ||
+    combined.match(/\bw\s*(\d{2})\s+l\s*(\d{2})\b/i);
+  if (m1?.[1]) {
+    const hit = formatHit(Number(m1[1]));
+    if (hit) return hit;
+  }
+  // 2. Explicit "waist: 34"" or "17" flat waist" (values 11-22 are flat measurements -> double!)
+  const m2 =
+    combined.match(/\bwaist\s*(?:flat|across)?\s*[:=~-]?\s*(?:approx\.?\s*)?(\d{2}(?:\.\d+)?)\s*(?:"|in\.?|inches?)?/i) ||
+    combined.match(/(\d{2}(?:\.\d+)?)\s*(?:"|in\.?|inches?)\s*(?:flat\s+)?waist\b/i);
+  if (m2?.[1]) {
+    const raw = Number(m2[1]);
+    const waist = raw >= 11 && raw <= 22 ? raw * 2 : raw;
+    const hit = formatHit(waist);
+    if (hit) return hit;
+  }
+  // 3. Numeric waist in Size spec (e.g. Size="34")
+  if (/^\d{2}$/.test(sizeSpecVal.trim())) {
+    const hit = formatHit(Number(sizeSpecVal.trim()));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Extracts standard eBay US Shoe Size (e.g. "10.5", "9") from title/description/Size.
+ */
+function extractShoeSizeFromText(
+  corpus: string,
+  sizeSpecVal: string,
+  allowedValues: string[]
+): string | null {
+  const tryVal = (raw: string): string | null => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 1 || n > 20) return null;
+    if (allowedValues.length > 0) {
+      return pickBestEbayAspectValue(raw, allowedValues);
+    }
+    return raw;
+  };
+  if (sizeSpecVal.trim()) {
+    const fromSpec = tryVal(sizeSpecVal.trim().replace(/^us\s*/i, ""));
+    if (fromSpec) return fromSpec;
+  }
+  const m = corpus.match(/\b(?:us\s*(?:size\s*)?|size\s*|sz\s*)(\d{1,2}(?:\.5)?)\b/i);
+  if (m?.[1]) {
+    const hit = tryVal(m[1]);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
  * Validates, normalizes, and constraint-solves Item Specifics against eBay's live
  * Commerce Taxonomy API (`get_item_aspects_for_category`) BEFORE listing creation
  * or publishing. Eliminates:
  * - Error 25129 (custom values in SELECTION_ONLY aspects like Size/Department/Color, e.g. "See Measurements" or "S/P")
  * - Error 25129 (incompatible dependent aspects like `Size: 3` + `Size Type: Regular` -> auto-sets `Size Type: Juniors`)
- * - Error 25002 (missing required category aspects, wrong casing, overlong values)
+ * - Error 25002 (missing required category aspects like Inseam/Waist Size/US Shoe Size, wrong casing, overlong values)
  */
 export async function normalizeAndValidateEbayAspects(params: {
   categoryId: string;
@@ -1993,6 +2129,7 @@ export async function normalizeAndValidateEbayAspects(params: {
   specs: Array<{ name: string; value: string }>;
   adjustments: string[];
   aspectsMeta: EbayTaxonomyAspect[];
+  missingRequired: string[];
 }> {
   const {
     categoryId,
@@ -2290,6 +2427,8 @@ export async function normalizeAndValidateEbayAspects(params: {
     return true;
   };
 
+  const missingRequired: string[] = [];
+
   for (const meta of aspectsMeta) {
     if (!meta.aspectConstraint?.aspectRequired) continue;
     const canonicalName = meta.localizedAspectName?.trim();
@@ -2297,26 +2436,78 @@ export async function normalizeAndValidateEbayAspects(params: {
     const key = canonicalName.toLowerCase();
     if (working.has(key)) continue;
 
-    // For required Size, try extracting an actual standard size from title/description/measurements before skipping
+    const compatibleAllowed = (meta.aspectValues || [])
+      .filter(isValueCompatibleWithCurrentSpecs)
+      .map((v) => v.localizedValue?.trim() || "")
+      .filter(Boolean);
+
+    // For required Size, try extracting an actual standard size from title/description/measurements
     if (key === "size") {
-      const compatSizeAllowed = (meta.aspectValues || [])
-        .filter(isValueCompatibleWithCurrentSpecs)
-        .map((v) => v.localizedValue?.trim() || "")
-        .filter(Boolean);
       const fromText = extractStandardSizeFromText(
         fullTextCorpus,
         getSpec("department")?.value || deptHintFromSpecs,
-        compatSizeAllowed
+        compatibleAllowed
       );
       if (fromText) {
         adjustments.push(`Auto-filled required Size="${fromText}" from title/measurements`);
         setSpec(canonicalName, fromText);
+      } else {
+        missingRequired.push(canonicalName);
       }
       continue;
     }
 
-    // Never fabricate factual shoe/waist/inseam sizes if completely missing
-    if (/^(?:us |uk |eu )?size$|^waist size$|^inseam$|^shoe size$/i.test(key)) {
+    // For required Inseam (Jeans / Pants), extract from description/title/34x30 tag!
+    if (key === "inseam") {
+      const fromInseam = extractInseamFromText(
+        fullTextCorpus,
+        getSpec("size")?.value || "",
+        compatibleAllowed
+      );
+      if (fromInseam) {
+        adjustments.push(`Auto-filled required Inseam="${fromInseam}" from title/measurements`);
+        setSpec(canonicalName, fromInseam);
+      } else {
+        missingRequired.push(canonicalName);
+      }
+      continue;
+    }
+
+    // For required Waist Size (Jeans / Pants), extract from description/title/flat waist/34x30 tag!
+    if (key === "waist size") {
+      const fromWaist = extractWaistSizeFromText(
+        fullTextCorpus,
+        getSpec("size")?.value || "",
+        compatibleAllowed
+      );
+      if (fromWaist) {
+        adjustments.push(`Auto-filled required Waist Size="${fromWaist}" from title/measurements`);
+        setSpec(canonicalName, fromWaist);
+      } else {
+        missingRequired.push(canonicalName);
+      }
+      continue;
+    }
+
+    // For required US Shoe Size, extract from title/description/Size!
+    if (key === "us shoe size" || key === "shoe size") {
+      const fromShoe = extractShoeSizeFromText(
+        fullTextCorpus,
+        getSpec("size")?.value || "",
+        compatibleAllowed
+      );
+      if (fromShoe) {
+        adjustments.push(`Auto-filled required ${canonicalName}="${fromShoe}" from title/measurements`);
+        setSpec(canonicalName, fromShoe);
+      } else {
+        missingRequired.push(canonicalName);
+      }
+      continue;
+    }
+
+    // Never fabricate other UK/EU sizes if completely missing
+    if (/^(?:uk |eu )?size$/i.test(key)) {
+      missingRequired.push(canonicalName);
       continue;
     }
 
@@ -2324,11 +2515,6 @@ export async function normalizeAndValidateEbayAspects(params: {
       setSpec(canonicalName, brand.trim() || "Unbranded");
       continue;
     }
-
-    const compatibleAllowed = (meta.aspectValues || [])
-      .filter(isValueCompatibleWithCurrentSpecs)
-      .map((v) => v.localizedValue?.trim() || "")
-      .filter(Boolean);
 
     // 4a. Try matching a standard value directly from the listing title (longest match first)
     if (title && compatibleAllowed.length > 0) {
@@ -2375,8 +2561,8 @@ export async function normalizeAndValidateEbayAspects(params: {
               : ["Unisex Adults", "Women", "Men"],
       color: ["Multicolor", "Black", "Blue", "White"],
       "dress length": ["Knee Length", "Short", "Midi", "Long"],
-      style: ["A-Line", "Fit & Flare", "Shift", "Casual", "Classic", "Other"],
-      type: ["Standard", "Casual", "Other"],
+      style: ["A-Line", "Fit & Flare", "Shift", "Straight", "Cargo", "Casual", "Classic", "Other"],
+      type: ["Jeans", "Pants", "Standard", "Casual", "Other"],
       grade: ["Ungraded"],
       certification: ["Uncertified"],
       graded: ["No"],
@@ -2425,6 +2611,8 @@ export async function normalizeAndValidateEbayAspects(params: {
     if (fallbackVal) {
       adjustments.push(`Auto-filled required ${canonicalName}="${fallbackVal}"`);
       setSpec(canonicalName, fallbackVal);
+    } else {
+      missingRequired.push(canonicalName);
     }
   }
 
@@ -2432,6 +2620,7 @@ export async function normalizeAndValidateEbayAspects(params: {
     specs: Array.from(working.values()),
     adjustments,
     aspectsMeta,
+    missingRequired,
   };
 }
 

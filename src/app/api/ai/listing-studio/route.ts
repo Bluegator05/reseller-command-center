@@ -215,8 +215,10 @@ Important rules for conditionChoice & itemSpecifics:
 - CRITICAL eBay sizing rule: Odd women's numeric sizes (1, 3, 5, 7, 9, 11, 13, 15) MUST have Size Type = "Juniors" (never "Regular"). If a tag says a dual size like "3/4" or "5/6", set Size to a single standard value like "3" or "5" (not "3/4") and put "3/4" in the title/description.
 - CRITICAL bilingual North American tag rule: "XS/TP" = Size "XS", "S/P" = Size "S" (P = Petit in French, NOT Petite!), "M/M" = Size "M", "L/G" = Size "L" (Grand), "XL/TG" = Size "XL" (Très Grand), "XXL/TTG" or "2XL/TTG" = Size "2XL".
 - NEVER put "See Measurements", "See Photos", "Unmarked", "No Tag", or "Unknown" in Size — eBay rejects custom Size values with Error 25129! If a tag is genuinely missing, estimate the closest standard eBay letter size (XS, S, M, L, XL, 2XL) from visible measurements (and note "estimated from measurements" in the description).
+- CRITICAL Jeans, Pants & Trousers rule: eBay REQUIRES "Inseam" AND "Waist Size" AND "Size"! ALWAYS include "Waist Size" (e.g. "34 in" — read from tag like 34x30 OR double the flat waist reading on any visible yardstick/tape measure!) and "Inseam" (e.g. "30 in" — read from tag like 34x30 OR directly off the yardstick/tape measure along the inner leg in the photos!). Also include "Style", "Fit", "Rise", "Closure", "Fabric Type", and "Department".
 - For shoes, use "US Shoe Size" (number only like "9" or "10.5"), "Department", "Style", "Type", "Color", "Upper Material", "Toe Shape", "Closure", and "Brand".
-- MAXIMIZE eBay Cassini filter visibility: include 12 to 16 factual, high-traffic eBay Item Specifics visible in the photos/tags (e.g. Brand, Type, Model, Color, Size, Size Type, Department, Material, Fabric Type, Pattern, Style, Neckline, Sleeve Length, Dress Length, Closure, Accents, Features, Occasion, Season, Theme, Garment Care, Vintage, MPN, Country/Region of Manufacture). Only include specifics you can genuinely see or infer with high confidence — NEVER fabricate.
+- For books/media/games, ALWAYS include "Language" ("English"), "Format", and "Author"/"Book Title" or "Platform"/"Game Name" or "Movie/TV Title".
+- MAXIMIZE eBay Cassini filter visibility: include 12 to 16 factual, high-traffic eBay Item Specifics visible in the photos/tags (e.g. Brand, Type, Model, Color, Size, Size Type, Waist Size, Inseam, Department, Material, Fabric Type, Pattern, Style, Neckline, Sleeve Length, Dress Length, Closure, Accents, Features, Occasion, Season, Theme, Garment Care, Vintage, MPN, Country/Region of Manufacture). Only include specifics you can genuinely see or infer with high confidence — NEVER fabricate.
 - Never include empty values or "N/A". Each value must be <= 60 chars.
 - If the seller specified flaws, missing items, or testing status, reflect them accurately and honestly.`;
 
@@ -430,6 +432,8 @@ Important rules for conditionChoice & itemSpecifics:
       });
       validatedSpecs = rec.enrichedSpecs;
 
+      let finalMissingRequired = checked.missingRequired;
+
       // Fast lightweight text-only Gemini pass (~1s, no images) to fill any remaining
       // genuinely supported high-traffic eBay filter specifics from exact allowed values
       if (apiKey && rec.unfilledHighValue.length >= 3 && validatedSpecs.length < 18) {
@@ -477,12 +481,27 @@ Return ONLY valid JSON: { "additionalSpecifics": [{ "name": "...", "value": "...
               conditionChoice: resolvedCondition,
             });
             validatedSpecs = rechecked.specs;
+            finalMissingRequired = rechecked.missingRequired;
           }
         } catch (enrichErr) {
           console.warn(
             "[/api/ai/listing-studio] Recommended aspect AI enrichment skipped:",
             enrichErr
           );
+        }
+      }
+
+      // If any factual eBay-REQUIRED specific (e.g. Inseam, Waist Size, Size, US Shoe Size)
+      // still couldn't be read from photos/text, surface it at the top as a highlighted empty field!
+      if (finalMissingRequired.length > 0) {
+        const existingKeys = new Set(
+          validatedSpecs.map((s) => s.name.trim().toLowerCase())
+        );
+        const placeholders = finalMissingRequired
+          .filter((reqName) => !existingKeys.has(reqName.toLowerCase()))
+          .map((reqName) => ({ name: reqName, value: "" }));
+        if (placeholders.length > 0) {
+          validatedSpecs = [...placeholders, ...validatedSpecs];
         }
       }
     } catch (taxErr) {

@@ -2605,10 +2605,17 @@ export function ListingStudioPanel({
               </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-              {editSpecs.map((spec, idx) => (
+              {editSpecs.map((spec, idx) => {
+                const isMissingVal =
+                  Boolean(spec.name.trim()) && !spec.value.trim();
+                return (
                 <div
                   key={idx}
-                  className="flex items-center gap-1 bg-[#FAFBF9] border border-[#E4E4DD] rounded-lg p-1.5"
+                  className={`flex items-center gap-1 rounded-lg p-1.5 border ${
+                    isMissingVal
+                      ? "bg-[#FFFBEB] border-[#F59E0B]"
+                      : "bg-[#FAFBF9] border-[#E4E4DD]"
+                  }`}
                 >
                   <input
                     type="text"
@@ -2621,7 +2628,11 @@ export function ListingStudioPanel({
                       )
                     }
                     placeholder="Field"
-                    className="w-[42%] px-1.5 py-1 text-[11px] font-semibold text-[#444B52] bg-white border border-[#E4E4DD] rounded"
+                    className={`w-[42%] px-1.5 py-1 text-[11px] font-semibold bg-white border rounded ${
+                      isMissingVal
+                        ? "text-[#B45309] border-[#FCD34D]"
+                        : "text-[#444B52] border-[#E4E4DD]"
+                    }`}
                   />
                   <input
                     type="text"
@@ -2633,8 +2644,14 @@ export function ListingStudioPanel({
                         )
                       )
                     }
-                    placeholder="Value"
-                    className="flex-1 px-1.5 py-1 text-[11px] text-[#14151A] bg-white border border-[#E4E4DD] rounded"
+                    placeholder={
+                      isMissingVal ? "Required by eBay" : "Value"
+                    }
+                    className={`flex-1 px-1.5 py-1 text-[11px] text-[#14151A] bg-white border rounded ${
+                      isMissingVal
+                        ? "border-[#F59E0B] placeholder:text-[#D97706] placeholder:font-semibold"
+                        : "border-[#E4E4DD]"
+                    }`}
                   />
                   <button
                     type="button"
@@ -2646,7 +2663,8 @@ export function ListingStudioPanel({
                     <Trash2 className="w-3 h-3" />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
