@@ -15,6 +15,7 @@ import {
   Loader2,
   Plus,
   Printer,
+  RefreshCw,
   RotateCw,
   Rocket,
   Search,
@@ -34,7 +35,7 @@ import type {
 } from "@/lib/ebay";
 import { printThermalSkuLabels } from "@/lib/thermal-label";
 import type { InventoryItem, MarketplaceType } from "@/lib/types";
-import { generateSubjectCutoutPng } from "@/lib/white-bg-ai";
+import { removeBackgroundSmart } from "@/lib/white-bg-ai";
 import {
   PhotoCropModal,
   type NormalizedCropRect,
@@ -55,9 +56,11 @@ interface ListingStudioPanelProps {
 interface StudioPhoto {
   id: string;
   name: string;
-  originalDataUrl: string; // EXIF-stripped resized <= 1600px JPEG
+  originalDataUrl: string; // EXIF-stripped resized <= 1600px JPEG (or recovered HTTPS URL)
   processedDataUrl: string; // after rotation + crop + enhance + whiteBg
-  cutoutDataUrl?: string | null; // cached AI transparent PNG cutout of originalDataUrl
+  cutoutDataUrl?: string | null; // cached AI cutout or studio-white render of originalDataUrl
+  cutoutEngine?: "studio_ai" | "local_isnet" | null;
+  cutoutEngineLabel?: string | null;
   rotation: number; // 0 | 90 | 180 | 270
   crop: NormalizedCropRect | null;
   enhanced: boolean;
@@ -215,6 +218,9 @@ async function renderProcessedPhoto(
 
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
+    if (/^https?:\/\//i.test(sourceUrl)) {
+      el.crossOrigin = "anonymous";
+    }
     el.onload = () => resolve(el);
     el.onerror = () => reject(new Error("Image processing failed"));
     el.src = sourceUrl;
@@ -258,7 +264,7 @@ async function renderProcessedPhoto(
     : rotH;
 
   if (useCutout) {
-    // Extract cropped transparent subject
+    // Extract cropped subject (transparent PNG from matting or pure-white studio image from Gemini)
     const subCanvas = document.createElement("canvas");
     subCanvas.width = srcW;
     subCanvas.height = srcH;
@@ -266,14 +272,81 @@ async function renderProcessedPhoto(
     if (!subCtx) return originalDataUrl;
     subCtx.drawImage(rotCanvas, cropX, cropY, srcW, srcH, 0, 0, srcW, srcH);
 
+    // Detect whether the cutout carries real alpha transparency or is an opaque white-studio image
+    const imgData = subCtx.getImageData(0, 0, srcW, srcH);
+    const px = imgData.data;
+    const totalPx = srcW * srcH;
+    let hasTransparency = false;
+    const stride = Math.max(1, Math.floor(totalPx / 4000));
+    for (let idx = 0; idx < totalPx; idx += stride) {
+      if (px[idx * 4 + 3] < 220) {
+        hasTransparency = true;
+        break;
+      }
+    }
+
+    // For opaque studio-white renders (e.g. Gemini), normalize edge-connected near-white
+    // background (#F4F4F4-#FFFFFF) to transparent so it blends into #FFFFFF with zero box seam
+    if (!hasTransparency) {
+      const visited = new Uint8Array(totalPx);
+      const queue = new Int32Array(totalPx);
+      let head = 0;
+      let tail = 0;
+
+      const isOuterNearWhite = (pos: number) => {
+        const o = pos * 4;
+        const r = px[o];
+        const g = px[o + 1];
+        const b = px[o + 2];
+        const minC = Math.min(r, g, b);
+        const maxC = Math.max(r, g, b);
+        return minC >= 242 && maxC - minC <= 10;
+      };
+
+      const enqueue = (x: number, y: number) => {
+        const pos = y * srcW + x;
+        if (visited[pos] || !isOuterNearWhite(pos)) return;
+        visited[pos] = 1;
+        queue[tail++] = pos;
+      };
+
+      for (let x = 0; x < srcW; x++) {
+        enqueue(x, 0);
+        enqueue(x, srcH - 1);
+      }
+      for (let y = 1; y < srcH - 1; y++) {
+        enqueue(0, y);
+        enqueue(srcW - 1, y);
+      }
+
+      while (head < tail) {
+        const pos = queue[head++];
+        const x = pos % srcW;
+        const y = (pos - x) / srcW;
+        if (x > 0) enqueue(x - 1, y);
+        if (x + 1 < srcW) enqueue(x + 1, y);
+        if (y > 0) enqueue(x, y - 1);
+        if (y + 1 < srcH) enqueue(x, y + 1);
+      }
+
+      // Only apply background transparency if >= 8% of subject pixels remain intact
+      const remainingRatio = (totalPx - tail) / totalPx;
+      if (tail > 0 && remainingRatio >= 0.08) {
+        for (let i = 0; i < tail; i++) {
+          px[queue[i] * 4 + 3] = 0;
+        }
+        subCtx.putImageData(imgData, 0, 0);
+        hasTransparency = true;
+      }
+    }
+
     // Auto-trim transparent border around subject when no manual crop was specified
     let trimX = 0;
     let trimY = 0;
     let trimW = srcW;
     let trimH = srcH;
 
-    if (!opts.crop) {
-      const alphaData = subCtx.getImageData(0, 0, srcW, srcH).data;
+    if (!opts.crop && hasTransparency) {
       let minX = srcW;
       let minY = srcH;
       let maxX = -1;
@@ -281,7 +354,7 @@ async function renderProcessedPhoto(
       for (let y = 0; y < srcH; y++) {
         const rowOffset = y * srcW;
         for (let x = 0; x < srcW; x++) {
-          if (alphaData[(rowOffset + x) * 4 + 3] > 20) {
+          if (px[(rowOffset + x) * 4 + 3] > 20) {
             if (x < minX) minX = x;
             if (x > maxX) maxX = x;
             if (y < minY) minY = y;
@@ -651,15 +724,22 @@ export function ListingStudioPanel({
     setErrorBanner(null);
     setProcessingPhotoId(photoId);
     setProcessingPhotoLabel(
-      nextOpts.whiteBg && !target.cutoutDataUrl ? "Loading AI cutout…" : null
+      nextOpts.whiteBg && !target.cutoutDataUrl
+        ? "Removing background (Studio AI)…"
+        : null
     );
     try {
       let cutoutDataUrl = target.cutoutDataUrl ?? null;
+      let cutoutEngine = target.cutoutEngine ?? null;
+      let cutoutEngineLabel = target.cutoutEngineLabel ?? null;
       if (nextOpts.whiteBg && !cutoutDataUrl) {
-        cutoutDataUrl = await generateSubjectCutoutPng(
-          target.originalDataUrl,
-          (label) => setProcessingPhotoLabel(label)
-        );
+        const bgResult = await removeBackgroundSmart(target.originalDataUrl, {
+          mode: "auto",
+          onProgress: (label) => setProcessingPhotoLabel(label),
+        });
+        cutoutDataUrl = bgResult.dataUrl;
+        cutoutEngine = bgResult.engine;
+        cutoutEngineLabel = bgResult.engineLabel;
       }
       const processed = await renderProcessedPhoto(target.originalDataUrl, {
         ...nextOpts,
@@ -672,6 +752,8 @@ export function ListingStudioPanel({
                 ...p,
                 ...nextOpts,
                 cutoutDataUrl,
+                cutoutEngine,
+                cutoutEngineLabel,
                 processedDataUrl: processed,
                 hostedUrl: null, // Re-upload since pixels changed
               }
@@ -682,8 +764,60 @@ export function ListingStudioPanel({
       console.error("[ListingStudio] Photo edit failed:", err);
       setErrorBanner(
         err instanceof Error
-          ? `White BG AI cutout failed: ${err.message}`
-          : "White BG AI cutout failed. Please try again."
+          ? `White BG failed: ${err.message}`
+          : "White BG failed. Please try again."
+      );
+    } finally {
+      setProcessingPhotoId(null);
+      setProcessingPhotoLabel(null);
+    }
+  };
+
+  const switchPhotoBgEngine = async (photoId: string) => {
+    const target = photos.find((p) => p.id === photoId);
+    if (!target || !target.whiteBg) return;
+    const nextMode =
+      target.cutoutEngine === "studio_ai" ? "local_isnet" : "studio_ai";
+    setErrorBanner(null);
+    setProcessingPhotoId(photoId);
+    setProcessingPhotoLabel(
+      nextMode === "local_isnet"
+        ? "Switching to Local AI cutout…"
+        : "Switching to Studio AI…"
+    );
+    try {
+      const bgResult = await removeBackgroundSmart(target.originalDataUrl, {
+        mode: nextMode,
+        onProgress: (label) => setProcessingPhotoLabel(label),
+      });
+      const processed = await renderProcessedPhoto(target.originalDataUrl, {
+        rotation: target.rotation,
+        crop: target.crop,
+        enhanced: target.enhanced,
+        whiteBg: true,
+        cutoutDataUrl: bgResult.dataUrl,
+      });
+      setPhotos((prev) =>
+        prev.map((p) =>
+          p.id === photoId
+            ? {
+                ...p,
+                whiteBg: true,
+                cutoutDataUrl: bgResult.dataUrl,
+                cutoutEngine: bgResult.engine,
+                cutoutEngineLabel: bgResult.engineLabel,
+                processedDataUrl: processed,
+                hostedUrl: null,
+              }
+            : p
+        )
+      );
+    } catch (err) {
+      console.error("[ListingStudio] Switch BG engine failed:", err);
+      setErrorBanner(
+        err instanceof Error
+          ? `Could not switch background model: ${err.message}`
+          : "Could not switch background model. Please try again."
       );
     } finally {
       setProcessingPhotoId(null);
@@ -1703,6 +1837,24 @@ export function ListingStudioPanel({
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
+                    {p.whiteBg && !busy && (
+                      <button
+                        type="button"
+                        onClick={() => switchPhotoBgEngine(p.id)}
+                        title={
+                          p.cutoutEngine === "studio_ai"
+                            ? "Processed with Studio AI — click to try Local AI pixel cutout instead"
+                            : "Processed with Local AI cutout — click to try Studio AI instead"
+                        }
+                        className="absolute bottom-1.5 left-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/70 hover:bg-[#1D4ED8] text-white text-[9px] font-semibold transition cursor-pointer"
+                      >
+                        <RefreshCw className="w-2.5 h-2.5" />
+                        {p.cutoutEngineLabel ||
+                          (p.cutoutEngine === "local_isnet"
+                            ? "Local AI"
+                            : "Studio AI")}
+                      </button>
+                    )}
                   </div>
 
                   {/* Per-photo controls */}

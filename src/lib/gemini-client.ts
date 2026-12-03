@@ -34,6 +34,14 @@ export const DEFAULT_MAPPER_MODELS = [
   "gemini-3.8-flash",
 ] as const;
 
+export const DEFAULT_IMAGE_EDIT_MODELS = [
+  "gemini-3.1-flash-image",
+  "gemini-3.1-flash-image-preview",
+  "gemini-nano-banana-2.1",
+  "gemini-3.1-flash-lite-image",
+  "gemini-2.5-flash-image",
+] as const;
+
 export function getGeminiApiKey(): string {
   return (
     process.env.GEMINI_API_KEY ||
@@ -54,6 +62,17 @@ export function getCandidateModels(task: GeminiTaskKind): string[] {
 
   const ordered: string[] = [];
   for (const candidate of [specificOverride, sharedOverride, ...defaults]) {
+    if (candidate && !ordered.includes(candidate)) {
+      ordered.push(candidate);
+    }
+  }
+  return ordered;
+}
+
+export function getCandidateImageModels(): string[] {
+  const override = process.env.GEMINI_IMAGE_MODEL?.trim();
+  const ordered: string[] = [];
+  for (const candidate of [override, ...DEFAULT_IMAGE_EDIT_MODELS]) {
     if (candidate && !ordered.includes(candidate)) {
       ordered.push(candidate);
     }
@@ -209,5 +228,149 @@ export async function generateGeminiJson<T>(params: {
     errors.length > 0
       ? errors.join(" | ")
       : "All configured Gemini models failed to respond"
+  );
+}
+
+interface GeminiImagePartResponse {
+  text?: string;
+  thought?: boolean;
+  inlineData?: {
+    mimeType?: string;
+    data?: string;
+  };
+  inline_data?: {
+    mime_type?: string;
+    data?: string;
+  };
+}
+
+interface GeminiImageApiResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: GeminiImagePartResponse[];
+    };
+    finishReason?: string;
+  }>;
+}
+
+export interface GeminiImageEditResult {
+  mimeType: string;
+  base64Data: string;
+  modelUsed: string;
+}
+
+/**
+ * Calls the Gemini native image editing REST endpoint (`responseModalities: ["IMAGE"]`),
+ * automatically falling back through the active image model chain if a model ID is
+ * unavailable, throttled, or returns no image payload.
+ */
+export async function generateGeminiImageEdit(params: {
+  imageBase64: string;
+  mimeType: string;
+  prompt: string;
+  apiKey?: string;
+}): Promise<GeminiImageEditResult> {
+  const apiKey = (params.apiKey ?? getGeminiApiKey()).trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
+
+  const candidates = getCandidateImageModels();
+  const errors: string[] = [];
+
+  for (const model of candidates) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    inline_data: {
+                      mime_type: params.mimeType,
+                      data: params.imageBase64,
+                    },
+                  },
+                  { text: params.prompt },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ["IMAGE"],
+            },
+          }),
+          cache: "no-store",
+        }
+      );
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        let detail = `HTTP ${res.status} (${model})`;
+        try {
+          const parsedErr = JSON.parse(errBody) as {
+            error?: { message?: string };
+          };
+          if (parsedErr.error?.message) {
+            detail = `${detail}: ${parsedErr.error.message}`;
+          }
+        } catch {
+          if (errBody) detail = `${detail}: ${errBody.slice(0, 180)}`;
+        }
+        errors.push(detail);
+
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(detail);
+        }
+        continue;
+      }
+
+      const json = (await res.json()) as GeminiImageApiResponse;
+      const parts = json.candidates?.[0]?.content?.parts ?? [];
+      for (const part of parts) {
+        if (part.thought) continue;
+        const inline = part.inlineData ?? part.inline_data;
+        const data = inline?.data;
+        if (data && data.length > 100) {
+          const mimeType =
+            ("mimeType" in (inline ?? {})
+              ? (inline as { mimeType?: string }).mimeType
+              : undefined) ||
+            ("mime_type" in (inline ?? {})
+              ? (inline as { mime_type?: string }).mime_type
+              : undefined) ||
+            "image/png";
+          return {
+            mimeType,
+            base64Data: data,
+            modelUsed: model,
+          };
+        }
+      }
+
+      const finishReason = json.candidates?.[0]?.finishReason || "no_image";
+      errors.push(`${model}: returned no image (${finishReason})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("HTTP 401") || msg.includes("HTTP 403")) {
+        throw err;
+      }
+      if (!errors.includes(msg)) {
+        errors.push(`${model}: ${msg}`);
+      }
+    }
+  }
+
+  throw new Error(
+    errors.length > 0
+      ? errors.join(" | ")
+      : "All configured Gemini image models failed to respond"
   );
 }
