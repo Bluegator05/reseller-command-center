@@ -57,47 +57,135 @@ export async function POST() {
     ]);
     const syncedAt = new Date().toISOString();
 
-    // 1. Fetch existing inventory item IDs + item_specifics by SKU in chunks of 200
-    const skuToExisting = new Map<
-      string,
-      { id: string; imageCount: number; itemSpecifics: Record<string, unknown> }
-    >();
-    const allSkus = offers.map((o) => o.sku);
-    for (const skuChunk of chunkArray(allSkus, 200)) {
-      const { data: existingRows, error: lookupError } = await supabase!
-        .from("inventory_items")
-        .select("id, sku, image_urls, item_specifics")
-        .in("sku", skuChunk);
-      if (lookupError) throw lookupError;
-      for (const row of existingRows ?? []) {
-        const imgs = Array.isArray(row.image_urls) ? row.image_urls : [];
-        skuToExisting.set(row.sku as string, {
-          id: row.id as string,
-          imageCount: imgs.length,
-          itemSpecifics:
-            (row.item_specifics as Record<string, unknown> | null) ?? {},
-        });
+    // 1. Match existing inventory items by eBay external_listing_id FIRST (so SKU renames
+    //    made in eBay Seller Hub update the existing row instead of creating duplicates!),
+    //    then fall back to exact SKU or slash/dash-normalized SKU.
+    type ExistingItemMeta = {
+      id: string;
+      sku: string;
+      status: string;
+      imageCount: number;
+      itemSpecifics: Record<string, unknown>;
+    };
+
+    const normalizeSkuKey = (s: string) =>
+      s.trim().replace(/\//g, "-").toLowerCase();
+
+    const extIdToItemId = new Map<string, string>();
+    const allExtIds = Array.from(
+      new Set(
+        offers
+          .map((o) => o.externalListingId)
+          .filter((id): id is string => Boolean(id && id.trim()))
+      )
+    );
+    for (const extChunk of chunkArray(allExtIds, 200)) {
+      const { data: extRows, error: extErr } = await supabase!
+        .from("marketplace_listings")
+        .select("external_listing_id, item_id")
+        .eq("marketplace", "ebay")
+        .in("external_listing_id", extChunk);
+      if (extErr) throw extErr;
+      for (const row of extRows ?? []) {
+        if (row.external_listing_id && row.item_id) {
+          extIdToItemId.set(
+            String(row.external_listing_id),
+            String(row.item_id)
+          );
+        }
       }
     }
 
-    const skuToId = new Map<string, string>();
-    for (const [sku, meta] of skuToExisting.entries()) {
-      skuToId.set(sku, meta.id);
+    const idToExisting = new Map<string, ExistingItemMeta>();
+    const skuToExisting = new Map<string, ExistingItemMeta>();
+    const normSkuToExisting = new Map<string, ExistingItemMeta>();
+
+    const registerExisting = (row: {
+      id: unknown;
+      sku: unknown;
+      status?: unknown;
+      image_urls?: unknown;
+      item_specifics?: unknown;
+    }) => {
+      const id = String(row.id);
+      const sku = String(row.sku || "");
+      const imgs = Array.isArray(row.image_urls) ? row.image_urls : [];
+      const meta: ExistingItemMeta = {
+        id,
+        sku,
+        status: String(row.status || "active"),
+        imageCount: imgs.length,
+        itemSpecifics:
+          (row.item_specifics as Record<string, unknown> | null) ?? {},
+      };
+      idToExisting.set(id, meta);
+      if (sku) {
+        skuToExisting.set(sku, meta);
+        normSkuToExisting.set(normalizeSkuKey(sku), meta);
+      }
+    };
+
+    // Fetch existing inventory_items referenced by matched external_listing_ids
+    const matchedIdsByExt = Array.from(new Set(extIdToItemId.values()));
+    for (const idChunk of chunkArray(matchedIdsByExt, 200)) {
+      const { data: existingRows, error: lookupError } = await supabase!
+        .from("inventory_items")
+        .select("id, sku, status, image_urls, item_specifics")
+        .in("id", idChunk);
+      if (lookupError) throw lookupError;
+      for (const row of existingRows ?? []) {
+        registerExisting(row);
+      }
     }
 
+    // Fetch existing inventory_items by SKU (including slash <-> dash date variants)
+    const skuCandidates = Array.from(
+      new Set(
+        offers.flatMap((o) => {
+          const s = o.sku;
+          const dashed = s.replace(/\//g, "-");
+          const slashed = s.replace(/(\b\d{1,2})-(\d{1,2})-(\d{2,4}\b)/g, "$1/$2/$3");
+          return [s, dashed, slashed].filter(Boolean);
+        })
+      )
+    );
+    for (const skuChunk of chunkArray(skuCandidates, 200)) {
+      const { data: existingRows, error: lookupError } = await supabase!
+        .from("inventory_items")
+        .select("id, sku, status, image_urls, item_specifics")
+        .in("sku", skuChunk);
+      if (lookupError) throw lookupError;
+      for (const row of existingRows ?? []) {
+        registerExisting(row);
+      }
+    }
+
+    const offerToItemId = new Map<NormalizedEbayOffer, string>();
+    const claimedItemIds = new Set<string>();
     const newOffers: NormalizedEbayOffer[] = [];
     const existingOffers: Array<{
       id: string;
+      existingSku: string;
       existingImageCount: number;
       existingSpecs: Record<string, unknown>;
       offer: NormalizedEbayOffer;
     }> = [];
 
     for (const offer of offers) {
-      const existing = skuToExisting.get(offer.sku);
-      if (existing) {
+      const byExtId = offer.externalListingId
+        ? extIdToItemId.get(offer.externalListingId)
+        : undefined;
+      const existing =
+        (byExtId ? idToExisting.get(byExtId) : undefined) ??
+        skuToExisting.get(offer.sku) ??
+        normSkuToExisting.get(normalizeSkuKey(offer.sku));
+
+      if (existing && !claimedItemIds.has(existing.id)) {
+        claimedItemIds.add(existing.id);
+        offerToItemId.set(offer, existing.id);
         existingOffers.push({
           id: existing.id,
+          existingSku: existing.sku,
           existingImageCount: existing.imageCount,
           existingSpecs: existing.itemSpecifics,
           offer,
@@ -107,10 +195,25 @@ export async function POST() {
       }
     }
 
-    // 2. Batch-insert brand-new SKUs in chunks of 100
-    for (const batch of chunkArray(newOffers, 100)) {
-      const rows = batch.map((offer) => ({
-        sku: offer.sku,
+    // 2. Batch-insert brand-new SKUs in chunks of 100 (deduplicating any duplicate SKUs from eBay)
+    const usedNewSkus = new Set<string>(skuToExisting.keys());
+    const newOfferInsertPairs: Array<{
+      offer: NormalizedEbayOffer;
+      insertSku: string;
+    }> = [];
+    for (const offer of newOffers) {
+      let insertSku = offer.sku;
+      if (usedNewSkus.has(insertSku)) {
+        const suffix = (offer.externalListingId || Date.now().toString()).slice(-5);
+        insertSku = `${offer.sku.slice(0, 42)}-${suffix}`;
+      }
+      usedNewSkus.add(insertSku);
+      newOfferInsertPairs.push({ offer, insertSku });
+    }
+
+    for (const batch of chunkArray(newOfferInsertPairs, 100)) {
+      const rows = batch.map(({ offer, insertSku }) => ({
+        sku: insertSku,
         title: offer.title,
         description_html: offer.descriptionHtml || null,
         description_plain: offer.descriptionPlain || null,
@@ -140,15 +243,22 @@ export async function POST() {
         .insert(rows)
         .select("id, sku");
       if (insertErr) throw insertErr;
+      const insertedBySku = new Map<string, string>();
       for (const row of inserted ?? []) {
-        skuToId.set(row.sku as string, row.id as string);
+        insertedBySku.set(String(row.sku), String(row.id));
+      }
+      for (const { offer, insertSku } of batch) {
+        const createdId = insertedBySku.get(insertSku);
+        if (createdId) {
+          offerToItemId.set(offer, createdId);
+        }
       }
     }
 
-    // 3. Update existing SKUs in parallel chunks of 20 (preserving user COGS/bins/notes/floor/audit flags & enriched full photo galleries)
+    // 3. Update existing items in parallel chunks of 20 (preserving user COGS/bins/notes/floor/audit flags & syncing Seller Hub SKU renames)
     for (const batch of chunkArray(existingOffers, 20)) {
       await Promise.all(
-        batch.map(async ({ id, existingImageCount, existingSpecs, offer }) => {
+        batch.map(async ({ id, existingSku, existingImageCount, existingSpecs, offer }) => {
           const patch: Record<string, unknown> = {
             title: offer.title,
             condition: offer.condition,
@@ -156,6 +266,25 @@ export async function POST() {
             status: "active",
             updated_at: syncedAt,
           };
+
+          // Sync Seller Hub SKU renames cleanly without crashing on unique constraint
+          if (offer.sku && offer.sku !== existingSku) {
+            const occupant = skuToExisting.get(offer.sku);
+            if (!occupant) {
+              patch.sku = offer.sku;
+            } else if (occupant.id !== id && !claimedItemIds.has(occupant.id)) {
+              // Move non-live ghost/archived occupant's SKU aside so the live listing claims the clean SKU
+              const retiredSku = `${occupant.sku.slice(0, 38)}-OLD-${occupant.id.slice(0, 5)}`;
+              const { error: retireErr } = await supabase!
+                .from("inventory_items")
+                .update({ sku: retiredSku, updated_at: syncedAt })
+                .eq("id", occupant.id);
+              if (!retireErr) {
+                patch.sku = offer.sku;
+              }
+            }
+          }
+
           if (offer.imageUrls.length >= existingImageCount && offer.imageUrls.length > 0) {
             patch.image_urls = offer.imageUrls;
           }
@@ -189,7 +318,19 @@ export async function POST() {
             .from("inventory_items")
             .update(patch)
             .eq("id", id);
-          if (updErr) throw updErr;
+          if (updErr) {
+            // If a rare SKU race occurred, retry the metadata update without changing SKU
+            if (patch.sku) {
+              delete patch.sku;
+              const { error: retryErr } = await supabase!
+                .from("inventory_items")
+                .update(patch)
+                .eq("id", id);
+              if (retryErr) throw retryErr;
+            } else {
+              throw updErr;
+            }
+          }
         })
       );
     }
@@ -199,13 +340,7 @@ export async function POST() {
     //    (e.g., Sell Inventory API offers without listingStartDate) NEVER overwrite
     //    older items' real listed_at with `syncedAt` and push newly listed items down.
     const existingListedAtByItemId = new Map<string, string>();
-    const allSyncedItemIds = Array.from(
-      new Set(
-        offers
-          .map((o) => skuToId.get(o.sku))
-          .filter((id): id is string => Boolean(id))
-      )
-    );
+    const allSyncedItemIds = Array.from(new Set(offerToItemId.values()));
     for (const idChunk of chunkArray(allSyncedItemIds, 200)) {
       const { data: existingListings } = await supabase!
         .from("marketplace_listings")
@@ -221,7 +356,7 @@ export async function POST() {
 
     const listingRows = offers
       .map((offer) => {
-        const itemId = skuToId.get(offer.sku);
+        const itemId = offerToItemId.get(offer);
         if (!itemId) return null;
         const resolvedListedAt =
           offer.hasRealListedAt !== false

@@ -105,7 +105,7 @@ const STORAGE_KEY_SKU_PREFS = "rcc_listing_studio_sku_prefs_v1";
 
 function todayShortDate(): string {
   const d = new Date();
-  return `${d.getMonth() + 1}/${d.getDate()}/${String(d.getFullYear()).slice(-2)}`;
+  return `${d.getMonth() + 1}-${d.getDate()}-${String(d.getFullYear()).slice(-2)}`;
 }
 
 function buildSkuString(parts: {
@@ -115,10 +115,10 @@ function buildSkuString(parts: {
   locCode: string;
   itemNum: string;
 }): string {
-  const src = parts.source.trim();
-  const dt = parts.dateStr.trim();
-  const code = parts.locCode.trim().toUpperCase();
-  const num = parts.itemNum.trim();
+  const src = parts.source.trim().replace(/\//g, "-");
+  const dt = parts.dateStr.trim().replace(/\//g, "-");
+  const code = parts.locCode.trim().toUpperCase().replace(/\//g, "-");
+  const num = parts.itemNum.trim().replace(/\//g, "-");
 
   let locChunk = "";
   if (parts.locKind === "Shelf") {

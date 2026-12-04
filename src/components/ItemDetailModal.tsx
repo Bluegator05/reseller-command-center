@@ -47,6 +47,7 @@ interface ItemDetailModalProps {
     itemId: string,
     disposition: "donated" | "discarded"
   ) => Promise<void>;
+  onDeleteLocalOnly?: (itemId: string) => Promise<void>;
   onAssignToBulkBuy?: (params: {
     bulkBuyId: string;
     itemIds: string[];
@@ -130,6 +131,7 @@ function ItemDetailModalInner({
   onClose,
   onSave,
   onDispose,
+  onDeleteLocalOnly,
   onAssignToBulkBuy,
   onSetNotBulkBuy,
 }: {
@@ -142,6 +144,7 @@ function ItemDetailModalInner({
     itemId: string,
     disposition: "donated" | "discarded"
   ) => Promise<void>;
+  onDeleteLocalOnly?: (itemId: string) => Promise<void>;
   onAssignToBulkBuy?: (params: {
     bulkBuyId: string;
     itemIds: string[];
@@ -155,6 +158,7 @@ function ItemDetailModalInner({
   const [disposingAs, setDisposingAs] = useState<"donated" | "discarded" | null>(
     null
   );
+  const [removingLocal, setRemovingLocal] = useState(false);
   const [assignBulkBuyId, setAssignBulkBuyId] = useState(
     row.bulk_buy_id ?? ""
   );
@@ -427,6 +431,24 @@ function ItemDetailModalInner({
       onClose();
     } finally {
       setDisposingAs(null);
+    }
+  };
+
+  const handleRemoveLocalClick = async () => {
+    if (!onDeleteLocalOnly) return;
+    if (
+      !window.confirm(
+        `Remove "${row.title}" (${row.sku}) from Command Center ONLY?\n\nThis will NOT end, delist, or touch anything on eBay, Poshmark, Mercari, or Etsy.`
+      )
+    ) {
+      return;
+    }
+    setRemovingLocal(true);
+    try {
+      await onDeleteLocalOnly(row.item_id);
+      onClose();
+    } finally {
+      setRemovingLocal(false);
     }
   };
 
@@ -1326,7 +1348,7 @@ function ItemDetailModalInner({
                     </button>
                     <button
                       type="button"
-                      disabled={disposingAs !== null}
+                      disabled={disposingAs !== null || removingLocal}
                       onClick={() => handleDisposeClick("discarded")}
                       className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-xs font-semibold text-[#B91C1C] transition cursor-pointer disabled:opacity-50"
                     >
@@ -1338,6 +1360,22 @@ function ItemDetailModalInner({
                       Discarded
                     </button>
                   </>
+                )}
+                {onDeleteLocalOnly && (
+                  <button
+                    type="button"
+                    disabled={disposingAs !== null || removingLocal}
+                    onClick={handleRemoveLocalClick}
+                    title="Removes this row from Command Center ONLY — does NOT end or touch eBay, Poshmark, or Mercari"
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-[#D4D8D5] bg-[#F7F9F8] hover:bg-[#ECEFED] text-xs font-semibold text-[#4B525A] transition cursor-pointer disabled:opacity-50"
+                  >
+                    {removingLocal ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <X className="w-3.5 h-3.5" />
+                    )}
+                    Remove Row Only
+                  </button>
                 )}
               </div>
 
@@ -1378,6 +1416,7 @@ export function ItemDetailModal({
   onClose,
   onSave,
   onDispose,
+  onDeleteLocalOnly,
   onAssignToBulkBuy,
   onSetNotBulkBuy,
 }: ItemDetailModalProps) {
@@ -1391,6 +1430,7 @@ export function ItemDetailModal({
       onClose={onClose}
       onSave={onSave}
       onDispose={onDispose}
+      onDeleteLocalOnly={onDeleteLocalOnly}
       onAssignToBulkBuy={onAssignToBulkBuy}
       onSetNotBulkBuy={onSetNotBulkBuy}
     />

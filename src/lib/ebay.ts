@@ -1123,22 +1123,28 @@ async function resolveInventoryOfferId(
     }
   }
 
+  const trimmedTargetId = offerOrListingId.trim();
+
   for (const candSku of candidateSkus) {
     try {
       const res = await ebayRequest<{ offers?: EbayOfferRecord[] }>(
         `/sell/inventory/v1/offer?sku=${encodeURIComponent(candSku)}`
       );
-      const match =
-        (res.offers ?? []).find(
-          (o) =>
-            o.offerId === offerOrListingId ||
-            o.listing?.listingId === offerOrListingId
-        ) ||
-        (res.offers ?? []).find(
+      const exactMatch = (res.offers ?? []).find(
+        (o) =>
+          o.offerId === trimmedTargetId ||
+          o.listing?.listingId === trimmedTargetId
+      );
+      if (exactMatch?.offerId) return exactMatch.offerId;
+      // Only allow status-based fallback when no specific listing/offer ID was provided;
+      // otherwise we risk withdrawing/modifying a DIFFERENT live listing that shares a SKU.
+      if (!trimmedTargetId) {
+        const pubMatch = (res.offers ?? []).find(
           (o) =>
             o.status === "PUBLISHED" || o.listing?.listingStatus === "ACTIVE"
         );
-      if (match?.offerId) return match.offerId;
+        if (pubMatch?.offerId) return pubMatch.offerId;
+      }
     } catch {
       // Try next SKU or migration
     }
@@ -5623,6 +5629,7 @@ export async function publishEbayFixedPriceListing(
   listingUrl: string;
   conditionId: number | null;
   conditionName: string;
+  sku: string;
 }> {
   const { webBase } = getEbayBaseUrls();
   // Clean control chars, smart quotes, em-dashes, and collapse whitespace so eBay never rejects title chars
@@ -6058,6 +6065,7 @@ ${picXml}
     listingUrl: string;
     conditionId: number | null;
     conditionName: string;
+    sku: string;
   }> => {
     const fulfillmentPolicyId =
       chosenShippingProfileId ||
@@ -6192,6 +6200,32 @@ ${picXml}
 
     // Sell Inventory REST API rejects forward slashes in the {sku} path segment
     const restSku = cleanSku.replace(/[^a-zA-Z0-9._ -]/g, "-").slice(0, 50);
+
+    // Safety guard: NEVER overwrite an already-PUBLISHED active eBay listing sharing this SKU!
+    try {
+      const existingCheck = await ebayRequest<{ offers?: EbayOfferRecord[] }>(
+        `/sell/inventory/v1/offer?sku=${encodeURIComponent(restSku)}`
+      );
+      const liveCollision = (existingCheck.offers ?? []).find(
+        (o) =>
+          o.status === "PUBLISHED" || o.listing?.listingStatus === "ACTIVE"
+      );
+      if (liveCollision) {
+        const liveId = liveCollision.listing?.listingId || liveCollision.offerId;
+        throw new Error(
+          `SKU "${restSku}" is already used by an active eBay listing (#${liveId}). Please bump or change the SKU before publishing so you don't overwrite that listing.`
+        );
+      }
+    } catch (checkErr) {
+      if (
+        checkErr instanceof Error &&
+        checkErr.message.includes("already used by an active eBay listing")
+      ) {
+        throw checkErr;
+      }
+      // 404 / no existing offers for this SKU is expected for brand-new SKUs
+    }
+
     const triedRestConds = new Set<string>();
     const isPlaceholderBrandOrMpn = (v: string) =>
       !v ||
@@ -6407,23 +6441,32 @@ ${picXml}
               offerErr instanceof Error ? offerErr.message : String(offerErr);
             if (/already exists/i.test(msg)) {
               const existingRes = await ebayRequest<{
-                offers?: Array<{ offerId?: string; status?: string }>;
+                offers?: Array<{
+                  offerId?: string;
+                  status?: string;
+                  listing?: { listingId?: string; listingStatus?: string };
+                }>;
               }>(
                 `/sell/inventory/v1/offer?sku=${encodeURIComponent(restSku)}`
               );
-              const existingOffer =
-                existingRes.offers?.find((o) => o.status !== "PUBLISHED") ??
-                existingRes.offers?.[0];
-              offerId = existingOffer?.offerId || "";
-              if (offerId) {
-                await ebayRequest(
-                  `/sell/inventory/v1/offer/${encodeURIComponent(offerId)}`,
-                  {
-                    method: "PUT",
-                    body: JSON.stringify(offerBody),
-                  }
+              const existingUnpublished = existingRes.offers?.find(
+                (o) =>
+                  o.status !== "PUBLISHED" &&
+                  o.listing?.listingStatus !== "ACTIVE"
+              );
+              if (!existingUnpublished?.offerId) {
+                throw new Error(
+                  `SKU "${restSku}" already has a live eBay offer. Please change the SKU so you don't overwrite that listing.`
                 );
               }
+              offerId = existingUnpublished.offerId;
+              await ebayRequest(
+                `/sell/inventory/v1/offer/${encodeURIComponent(offerId)}`,
+                {
+                  method: "PUT",
+                  body: JSON.stringify(offerBody),
+                }
+              );
             } else {
               throw offerErr;
             }
@@ -6451,6 +6494,7 @@ ${picXml}
           listingUrl: `${webBase}/${listingId}`,
           conditionId: activeCond.id,
           conditionName: activeCond.name,
+          sku: restSku,
         };
       } catch (restErr) {
         const errMsg =
@@ -6934,6 +6978,7 @@ ${picXml}
     listingUrl: `${webBase}/${newItemId}`,
     conditionId: activeCond.id,
     conditionName: activeCond.name,
+    sku: cleanSku,
   };
 }
 

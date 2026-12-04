@@ -1185,6 +1185,24 @@ export async function DELETE(request: Request) {
         .eq("id", id);
 
       if (error) {
+        // If sales_orders references this item, archive it locally without touching eBay/Poshmark/Mercari
+        if (/foreign key|23503/i.test(`${error.code || ""} ${error.message || ""}`)) {
+          const nowIso = new Date().toISOString();
+          await supabase
+            .from("marketplace_listings")
+            .update({ status: "ended", last_synced_at: nowIso })
+            .eq("item_id", id)
+            .in("status", ["active", "draft"]);
+          await supabase
+            .from("inventory_items")
+            .update({ status: "archived", updated_at: nowIso })
+            .eq("id", id);
+          return NextResponse.json({
+            mode: "live",
+            deletedId: id,
+            archivedInstead: true,
+          });
+        }
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
       return NextResponse.json({ mode: "live", deletedId: id });

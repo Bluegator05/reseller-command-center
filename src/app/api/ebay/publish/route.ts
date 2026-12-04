@@ -109,6 +109,7 @@ export async function POST(request: Request) {
     listingUrl: string;
     conditionId: number | null;
     conditionName: string;
+    sku?: string;
   } | null = null;
 
   // 1. Publish directly to eBay Production if requested & configured
@@ -228,10 +229,12 @@ export async function POST(request: Request) {
       listingUrl: `https://www.ebay.com/itm/${demoId}`,
       conditionId: 3000,
       conditionName: CONDITION_DISPLAY[body.conditionChoice || "pre_owned"],
+      sku,
     };
   }
 
   // 2. Save / Promote into Supabase inventory_items + marketplace_listings
+  const persistedSku = ebayResult?.sku || sku;
   const nowIso = new Date().toISOString();
   const specsRecord: Record<string, string | string[]> = {};
   for (const s of body.itemSpecifics || []) {
@@ -248,7 +251,7 @@ export async function POST(request: Request) {
 
   if (supabase && envReadiness.isSupabaseReady) {
     const itemPayload = {
-      sku,
+      sku: persistedSku,
       title,
       description_html: body.descriptionHtml || null,
       description_plain: body.descriptionPlain || null,

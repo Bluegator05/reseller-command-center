@@ -2187,6 +2187,32 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
         onClose={() => setDetailModalItemId(null)}
         onAssignToBulkBuy={handleAssignItemsToBulkBuy}
         onSetNotBulkBuy={handleSetNotBulkBuy}
+        onDeleteLocalOnly={async (itemId) => {
+          const res = await fetch(
+            `/api/inventory?id=${encodeURIComponent(itemId)}`,
+            { method: "DELETE" }
+          );
+          const payload = (await res.json()) as {
+            error?: string;
+            archivedInstead?: boolean;
+          };
+          if (!res.ok) {
+            pushToast(
+              "error",
+              "Failed to Remove Row",
+              payload.error || "Could not remove local inventory row."
+            );
+            return;
+          }
+          await refreshInventory();
+          pushToast(
+            "info",
+            payload.archivedInstead
+              ? "Row Archived Locally"
+              : "Row Removed from Command Center",
+            "Removed from Command Center only — no eBay, Poshmark, or Mercari listings were touched."
+          );
+        }}
         onDispose={async (itemId, disposition) => {
           const res = await fetch("/api/inventory", {
             method: "POST",
