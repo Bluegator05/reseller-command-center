@@ -1798,14 +1798,28 @@ export function sanitizeConditionDescriptionForEbay(
   return kept.join(" ").trim().slice(0, 1000);
 }
 
+function cleanEbayErrorText(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&ldquo;|&rdquo;|&quot;/gi, '"')
+    .replace(/&lsquo;|&rsquo;|&#39;|&apos;/gi, "'")
+    .replace(/&gt;/gi, ">")
+    .replace(/&lt;/gi, "<")
+    .replace(/&amp;/gi, "&")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\(e\d+-\d+[a-z]?\)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Parses raw eBay Sell Inventory REST JSON error payloads into concise,
- * human-readable actionable text instead of raw JSON blobs.
+ * human-readable actionable text instead of raw JSON/HTML blobs.
  */
 export function formatFriendlyEbayError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err || "eBay publish failed");
   const jsonStart = raw.indexOf("{");
-  if (jsonStart === -1) return raw;
+  if (jsonStart === -1) return cleanEbayErrorText(raw);
 
   try {
     const parsed = JSON.parse(raw.slice(jsonStart)) as {
@@ -1817,19 +1831,34 @@ export function formatFriendlyEbayError(err: unknown): string {
       }>;
     };
     const first = parsed.errors?.[0];
-    if (!first) return raw;
+    if (!first) return cleanEbayErrorText(raw);
 
     const code = first.errorId ? `eBay Error ${first.errorId}` : "eBay Error";
-    const baseMsg = (first.longMessage || first.message || "").trim();
-    const paramDetails = (first.parameters || [])
-      .map((p) => (p.value || "").trim())
-      .filter((v) => v.length > 6 && !/^\d+$/.test(v));
+    const baseMsg = cleanEbayErrorText(first.longMessage || first.message || "");
+    const seen = new Set<string>();
+    const paramDetails: string[] = [];
+    for (const p of first.parameters || []) {
+      const cleaned = cleanEbayErrorText(p.value || "");
+      if (
+        cleaned.length <= 6 ||
+        /^\d+$/.test(cleaned) ||
+        /^LP_[A-Za-z0-9_]+$/i.test(cleaned)
+      ) {
+        continue;
+      }
+      const norm = cleaned.toLowerCase();
+      if (seen.has(norm)) continue;
+      // Skip shorter duplicates already contained inside a previously added detail
+      if (paramDetails.some((d) => d.toLowerCase().includes(norm))) continue;
+      seen.add(norm);
+      paramDetails.push(cleaned);
+    }
 
     const detailStr =
       paramDetails.length > 0 ? ` Details: ${paramDetails.join(" ")}` : "";
     return `${code}: ${baseMsg}${detailStr}`.trim();
   } catch {
-    return raw;
+    return cleanEbayErrorText(raw);
   }
 }
 
@@ -6239,6 +6268,8 @@ ${picXml}
       !isPlaceholderBrandOrMpn(prodBrand) && !isPlaceholderBrandOrMpn(prodMpn);
     let includeConditionDesc = Boolean(cleanConditionDesc);
     let includeAutoDecline = floorVal > 0 && floorVal < Number(priceStr);
+    let activeTitle = cleanTitle;
+    let addedBundleToTitle = false;
     let activeCategoryId = params.categoryId;
     let activeDescHtml = safeDescHtml;
     let strippedHtml = false;
@@ -6357,7 +6388,7 @@ ${picXml}
           },
         },
         product: {
-          title: cleanTitle,
+          title: activeTitle,
           description: activeDescHtml,
           aspects: aspectsMap,
           ...(includeBrandMpn ? { brand: prodBrand, mpn: prodMpn } : {}),
@@ -6733,6 +6764,40 @@ ${picXml}
             `[ebay REST] publish(${restSku}) conditionDescription rejected by eBay SPx filter — retrying without conditionDescription`
           );
           includeConditionDesc = false;
+          continue;
+        }
+
+        // Self-heal 4c-bundle: eBay LP_Miscat_* (error 25019) requires the word "Bundle" in the title
+        // when selling an electronic device (GPS, camera, console, etc.) with accessories
+        if (
+          !addedBundleToTitle &&
+          !/\bbundle\b/i.test(activeTitle) &&
+          /LP_Miscat_|include the word\s+(?:["“']|&ldquo;|&quot;)?bundle/i.test(
+            fullText
+          )
+        ) {
+          const inserted = /\bw\/|\bwith\b/i.test(activeTitle)
+            ? activeTitle.replace(/\s+(w\/|with)\b/i, " Bundle $1")
+            : `${activeTitle} Bundle`;
+          if (inserted.length <= 80) {
+            activeTitle = inserted;
+          } else {
+            const trimmed = inserted
+              .replace(
+                /\b(Automotive|Portable|Original|Genuine|Complete|Vehicle)\s+/gi,
+                ""
+              )
+              .replace(/\s+/g, " ")
+              .trim();
+            activeTitle =
+              trimmed.length <= 80
+                ? trimmed
+                : trimmed.slice(0, 80).replace(/\s+\S*$/, "").trim();
+          }
+          addedBundleToTitle = true;
+          console.warn(
+            `[ebay REST] publish(${restSku}) eBay LP_Miscat bundle filter triggered — auto-updated title to "${activeTitle}" and retrying`
+          );
           continue;
         }
 

@@ -218,6 +218,7 @@ Important rules for conditionChoice & itemSpecifics:
 - CRITICAL Jeans, Pants & Trousers rule: eBay REQUIRES "Inseam" AND "Waist Size" AND "Size"! ALWAYS include "Waist Size" (e.g. "34 in" — read from tag like 34x30 OR double the flat waist reading on any visible yardstick/tape measure!) and "Inseam" (e.g. "30 in" — read from tag like 34x30 OR directly off the yardstick/tape measure along the inner leg in the photos!). Also include "Style", "Fit", "Rise", "Closure", "Fabric Type", and "Department".
 - For shoes, use "US Shoe Size" (number only like "9" or "10.5"), "Department", "Style", "Type", "Color", "Upper Material", "Toe Shape", "Closure", and "Brand".
 - For books/media/games, ALWAYS include "Language" ("English"), "Format", and "Author"/"Book Title" or "Platform"/"Game Name" or "Movie/TV Title".
+- CRITICAL eBay Electronics / GPS Accessory Bundle rule (prevents Error 25019 LP_Miscat_*): Whenever selling an electronic device (GPS navigator, camera, camcorder, game console, phone, tablet, laptop, headphones, etc.) WITH accessories mentioned in the title (e.g. suction mount, car charger, power cord, cables, case, cradle, controllers, games, remote), you MUST include the word "Bundle" in the title (e.g. "Garmin Nuvi 765 GPS Navigator Bundle w/ Suction Mount & Car Charger"). Otherwise eBay's category bot flags it as accessories-only and blocks publishing!
 - MAXIMIZE eBay Cassini filter visibility: include 12 to 16 factual, high-traffic eBay Item Specifics visible in the photos/tags (e.g. Brand, Type, Model, Color, Size, Size Type, Waist Size, Inseam, Department, Material, Fabric Type, Pattern, Style, Neckline, Sleeve Length, Dress Length, Closure, Accents, Features, Occasion, Season, Theme, Garment Care, Vintage, MPN, Country/Region of Manufacture). Only include specifics you can genuinely see or infer with high confidence — NEVER fabricate.
 - Never include empty values or "N/A". Each value must be <= 60 chars.
 - If the seller specified flaws, missing items, or testing status, reflect them accurately and honestly.`;
@@ -246,9 +247,33 @@ Important rules for conditionChoice & itemSpecifics:
     }
   }
 
-  const title = (ai.title || body.whatIsIt || "Pre-Owned Collectible Item")
+  let title = (ai.title || body.whatIsIt || "Pre-Owned Collectible Item")
     .trim()
     .slice(0, 80);
+
+  // Deterministic guard: eBay blocks GPS/electronics titles mentioning accessories
+  // (mount, charger, cables, case, cradle) without the word "Bundle" (Error 25019 LP_Miscat_*).
+  if (
+    !/\bbundle\b/i.test(title) &&
+    /\b(gps|nuvi|garmin|tomtom|magellan|navigator|sat\s*nav)\b/i.test(title) &&
+    /\b(mount|charger|cable|cord|cradle|adapter|case|dock|accessor)/i.test(title)
+  ) {
+    const inserted = /\bw\/|\bwith\b/i.test(title)
+      ? title.replace(/\s+(w\/|with)\b/i, " Bundle $1")
+      : `${title} Bundle`;
+    if (inserted.length <= 80) {
+      title = inserted;
+    } else {
+      const trimmedFiller = inserted
+        .replace(/\b(Automotive|Portable|Original|Genuine|Car|Vehicle)\s+/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      title =
+        trimmedFiller.length <= 80
+          ? trimmedFiller
+          : trimmedFiller.slice(0, 80).replace(/\s+\S*$/, "").trim();
+    }
+  }
   const brand = (ai.brand || "Unbranded").trim();
 
   const validStudioConditions = new Set<StudioConditionChoice>([
