@@ -11,46 +11,79 @@ export const maxDuration = 30;
  */
 export async function POST(request: Request) {
   try {
-    const body = (await request.json()) as {
-      imageBase64?: string;
-      fileName?: string;
-    };
+    const contentType = (request.headers.get("content-type") || "").toLowerCase();
+    let buffer: Buffer | null = null;
+    let fileName = "listing-photo.jpg";
+    let passthroughUrl: string | null = null;
+    let demoDataUrl: string | null = null;
 
-    const raw = (body.imageBase64 || "").trim();
-    if (!raw) {
-      return NextResponse.json(
-        { error: "Missing imageBase64 payload" },
-        { status: 400 }
-      );
+    if (contentType.includes("multipart/form-data")) {
+      const form = await request.formData();
+      const file = form.get("file");
+      const nameField = form.get("fileName");
+      if (typeof nameField === "string" && nameField.trim()) {
+        fileName = nameField.trim();
+      }
+      if (file instanceof File) {
+        if (!fileName || fileName === "listing-photo.jpg") {
+          fileName = file.name || fileName;
+        }
+        const ab = await file.arrayBuffer();
+        buffer = Buffer.from(ab);
+        if (!isEbayConfigured()) {
+          const mime = file.type || "image/jpeg";
+          demoDataUrl = `data:${mime};base64,${buffer.toString("base64")}`;
+        }
+      } else {
+        return NextResponse.json(
+          { error: "Missing file field in multipart upload" },
+          { status: 400 }
+        );
+      }
+    } else {
+      const body = (await request.json()) as {
+        imageBase64?: string;
+        fileName?: string;
+      };
+      if (body.fileName?.trim()) fileName = body.fileName.trim();
+      const raw = (body.imageBase64 || "").trim();
+      if (!raw) {
+        return NextResponse.json(
+          { error: "Missing imageBase64 payload" },
+          { status: 400 }
+        );
+      }
+
+      // If it's already an HTTPS URL (e.g. from an existing Death Pile draft), pass straight through
+      if (/^https?:\/\//i.test(raw)) {
+        passthroughUrl = raw;
+      } else if (!isEbayConfigured()) {
+        demoDataUrl = raw.startsWith("data:")
+          ? raw
+          : `data:image/jpeg;base64,${raw}`;
+      } else {
+        const match = raw.match(/^data:([^;]+);base64,(.+)$/);
+        const cleanB64 = match ? match[2] : raw;
+        buffer = Buffer.from(cleanB64, "base64");
+      }
     }
 
-    // If it's already an HTTPS URL (e.g. from an existing Death Pile draft), pass straight through
-    if (/^https?:\/\//i.test(raw)) {
-      return NextResponse.json({ mode: "passthrough", url: raw });
+    if (passthroughUrl) {
+      return NextResponse.json({ mode: "passthrough", url: passthroughUrl });
     }
 
     if (!isEbayConfigured()) {
-      return NextResponse.json({
-        mode: "demo",
-        url: raw.startsWith("data:") ? raw : `data:image/jpeg;base64,${raw}`,
-      });
+      return NextResponse.json({ mode: "demo", url: demoDataUrl || "" });
     }
 
-    const match = raw.match(/^data:([^;]+);base64,(.+)$/);
-    const cleanB64 = match ? match[2] : raw;
-    const buffer = Buffer.from(cleanB64, "base64");
-
-    if (buffer.byteLength < 64) {
+    if (!buffer || buffer.byteLength < 64) {
       return NextResponse.json(
         { error: "Uploaded image buffer is empty or invalid" },
         { status: 400 }
       );
     }
 
-    const url = await uploadEbayHostedPicture(
-      buffer,
-      body.fileName || "listing-photo.jpg"
-    );
+    const url = await uploadEbayHostedPicture(buffer, fileName);
 
     return NextResponse.json({ mode: "live", url });
   } catch (err) {

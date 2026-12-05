@@ -67,15 +67,17 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 }
 
 /**
- * Ensures large data URLs fit comfortably inside Vercel's request body limit
- * before sending to `/api/ai/remove-bg`.
+ * Resizes data URLs down to <= 1280px JPEG 0.85 before sending to `/api/ai/remove-bg`
+ * to minimize Vercel Fast Origin Transfer while preserving full crispness for Gemini Image (~1K output).
  */
 async function ensureUploadSizedDataUrl(dataUrl: string): Promise<string> {
-  if (dataUrl.length <= MAX_UPLOAD_DATA_URL_CHARS) return dataUrl;
   const img = await loadImage(dataUrl);
-  const maxDim = 1500;
+  const maxDim = 1280;
   let w = img.naturalWidth || img.width;
   let h = img.naturalHeight || img.height;
+  if (w <= maxDim && h <= maxDim && dataUrl.length <= 350_000) {
+    return dataUrl;
+  }
   if (w > maxDim || h > maxDim) {
     const ratio = Math.min(maxDim / w, maxDim / h);
     w = Math.max(1, Math.round(w * ratio));
@@ -89,7 +91,10 @@ async function ensureUploadSizedDataUrl(dataUrl: string): Promise<string> {
   ctx.fillStyle = "#FFFFFF";
   ctx.fillRect(0, 0, w, h);
   ctx.drawImage(img, 0, 0, w, h);
-  return canvas.toDataURL("image/jpeg", 0.88);
+  const compact = canvas.toDataURL("image/jpeg", 0.85);
+  return compact.length <= MAX_UPLOAD_DATA_URL_CHARS
+    ? compact
+    : canvas.toDataURL("image/jpeg", 0.78);
 }
 
 /**

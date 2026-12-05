@@ -241,8 +241,8 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
     return () => window.removeEventListener("message", handleExtensionMsg);
   }, [pushToast, refreshInventory]);
 
-  // Auto-refresh every 10s while Mac Mini Auto-Pilot jobs are pending/processing
-  // so iMac / MacBook Air / iPhone tabs automatically flip to "Listed ↗" with no manual reload
+  // Poll lightweight (~1 KB) job-status summary every 20s while Auto-Pilot jobs are in-flight,
+  // and ONLY reload full /api/inventory when a job actually changes status (cuts Outgoing transfer ~95%!).
   const hasInFlightExtensionJobs = useMemo(
     () =>
       data.extensionJobs.some(
@@ -253,11 +253,39 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
 
   useEffect(() => {
     if (!hasInFlightExtensionJobs) return;
+    let lastSig: string | null = null;
+    let cancelled = false;
+
+    const checkSummary = async () => {
+      if (cancelled || document.visibilityState === "hidden") return;
+      try {
+        const res = await fetch("/api/extension/jobs?summary=1", {
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const body = (await res.json()) as { sig?: string };
+        if (typeof body.sig !== "string") return;
+        if (lastSig === null) {
+          lastSig = body.sig;
+          return;
+        }
+        if (body.sig !== lastSig) {
+          lastSig = body.sig;
+          await refreshInventory();
+        }
+      } catch {
+        // ignore transient network glitches
+      }
+    };
+
+    void checkSummary();
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "hidden") return;
-      refreshInventory().catch(() => {});
-    }, 10_000);
-    return () => window.clearInterval(timer);
+      void checkSummary();
+    }, 20_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [hasInFlightExtensionJobs, refreshInventory]);
 
   const handleSyncEbay = useCallback(async () => {

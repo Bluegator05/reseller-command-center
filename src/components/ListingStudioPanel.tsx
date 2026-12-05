@@ -173,7 +173,7 @@ async function normalizeUploadedPhoto(file: File): Promise<string> {
     el.src = dataUrl;
   });
 
-  const maxDim = 1600;
+  const maxDim = 1400;
   let w = img.naturalWidth || img.width;
   let h = img.naturalHeight || img.height;
   if (w > maxDim || h > maxDim) {
@@ -190,7 +190,7 @@ async function normalizeUploadedPhoto(file: File): Promise<string> {
   ctx.fillStyle = "#FFFFFF";
   ctx.fillRect(0, 0, w, h);
   ctx.drawImage(img, 0, 0, w, h);
-  return canvas.toDataURL("image/jpeg", 0.9);
+  return canvas.toDataURL("image/jpeg", 0.85);
 }
 
 /**
@@ -372,7 +372,7 @@ async function renderProcessedPhoto(
 
     // Center subject onto crisp pure #FFFFFF 1:1 studio square with ~6% clean margin
     const side = Math.min(
-      1600,
+      1400,
       Math.max(1000, Math.round(Math.max(trimW, trimH) / 0.88))
     );
     const sq = document.createElement("canvas");
@@ -398,7 +398,7 @@ async function renderProcessedPhoto(
         dw,
         dh
       );
-      return sq.toDataURL("image/jpeg", 0.92);
+      return sq.toDataURL("image/jpeg", 0.86);
     }
   }
 
@@ -412,7 +412,7 @@ async function renderProcessedPhoto(
   ctx.fillRect(0, 0, srcW, srcH);
   ctx.drawImage(rotCanvas, cropX, cropY, srcW, srcH, 0, 0, srcW, srcH);
 
-  return canvas.toDataURL("image/jpeg", 0.91);
+  return canvas.toDataURL("image/jpeg", 0.85);
 }
 
 /** Resize down to <= 800px JPEG 0.74 solely for fast Gemini Vision analysis payload */
@@ -1143,14 +1143,26 @@ export function ListingStudioPanel({
           completedCount += 1;
           return;
         }
-        const upRes = await fetch("/api/ebay/upload-photo", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            imageBase64: p.processedDataUrl,
-            fileName: p.name,
-          }),
-        });
+        let upRes: Response;
+        if (p.processedDataUrl.startsWith("data:")) {
+          const blob = await (await fetch(p.processedDataUrl)).blob();
+          const form = new FormData();
+          form.append("file", blob, p.name || `photo-${idx + 1}.jpg`);
+          form.append("fileName", p.name || `photo-${idx + 1}.jpg`);
+          upRes = await fetch("/api/ebay/upload-photo", {
+            method: "POST",
+            body: form,
+          });
+        } else {
+          upRes = await fetch("/api/ebay/upload-photo", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              imageBase64: p.processedDataUrl,
+              fileName: p.name,
+            }),
+          });
+        }
         const upData = (await upRes.json()) as { url?: string; error?: string };
         if (!upRes.ok || !upData.url) {
           throw new Error(

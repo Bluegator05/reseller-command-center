@@ -57,6 +57,7 @@ export async function OPTIONS() {
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const filterAction = searchParams.get("action")?.trim() || "";
+  const isSummaryOnly = searchParams.get("summary") === "1";
   const rawLimit = Number(searchParams.get("limit") || 0);
   const queryLimit =
     Number.isFinite(rawLimit) && rawLimit > 0
@@ -69,6 +70,31 @@ export async function GET(request: Request) {
 
   if (supabase && isSupabaseConfigured()) {
     try {
+      // Ultra-lightweight summary poll for CommandCenterShell (~1 KB instead of 1-3 MB full inventory)
+      if (isSummaryOnly) {
+        const { data, error } = await supabase
+          .from("channel_jobs")
+          .select("id, status, completed_at, started_at, attempts")
+          .eq("execution_mode", "extension")
+          .order("created_at", { ascending: false })
+          .limit(30);
+        if (error) throw error;
+        const rows = data ?? [];
+        const sig = rows
+          .map(
+            (r) =>
+              `${r.id}:${r.status}:${r.completed_at || ""}:${r.attempts || 0}`
+          )
+          .join("|");
+        const activeCount = rows.filter(
+          (r) => r.status === "pending" || r.status === "processing"
+        ).length;
+        return NextResponse.json(
+          { mode: "live", sig, activeCount },
+          { headers: CORS_HEADERS }
+        );
+      }
+
       if (filterAction !== "delist") {
         // Auto-recover any extension job stranded in `processing` for > 6 minutes (e.g. tab closed or Chrome restarted mid-job)
         const staleCutoffIso = new Date(Date.now() - 6 * 60 * 1000).toISOString();
@@ -84,6 +110,44 @@ export async function GET(request: Request) {
           .lt("attempts", 3);
       }
 
+      const slimFinishedPayload = (
+        status: string,
+        rawPayload: Record<string, unknown> | null | undefined
+      ): Record<string, unknown> => {
+        if (!rawPayload || typeof rawPayload !== "object") return {};
+        // Keep 100% full payload for actionable & retryable jobs
+        if (
+          status === "pending" ||
+          status === "processing" ||
+          status === "needs_user_confirm" ||
+          status === "failed"
+        ) {
+          return rawPayload;
+        }
+        // Completed/cancelled history rows only need lightweight display metadata
+        const slim: Record<string, unknown> = {};
+        for (const key of [
+          "sku",
+          "mappedTitle",
+          "title",
+          "suggestedPrice",
+          "listedPrice",
+          "externalUrl",
+          "externalListingId",
+          "reason",
+          "orderId",
+          "marketplace",
+        ]) {
+          if (rawPayload[key] !== undefined) {
+            slim[key] = rawPayload[key];
+          }
+        }
+        if (Array.isArray(rawPayload.imageUrls) && rawPayload.imageUrls.length > 0) {
+          slim.imageUrls = [rawPayload.imageUrls[0]];
+        }
+        return slim;
+      };
+
       const mapRow = (row: unknown): ChannelJob => {
         const rec = row as ChannelJob & {
           inventory_items?:
@@ -96,6 +160,10 @@ export async function GET(request: Request) {
           : rec.inventory_items;
         return {
           ...rec,
+          payload: slimFinishedPayload(
+            rec.status,
+            rec.payload as Record<string, unknown> | null | undefined
+          ),
           item_sku: inv?.sku,
           item_title: inv?.title,
         };
@@ -155,6 +223,17 @@ export async function GET(request: Request) {
   }
 
   const store = getDemoStore();
+  if (isSummaryOnly) {
+    const ext = store.jobs.filter((j) => j.execution_mode === "extension");
+    const sig = ext.map((r) => `${r.id}:${r.status}`).join("|");
+    const activeCount = ext.filter(
+      (r) => r.status === "pending" || r.status === "processing"
+    ).length;
+    return NextResponse.json(
+      { mode: "demo", sig, activeCount },
+      { headers: CORS_HEADERS }
+    );
+  }
   const jobs =
     filterAction === "delist"
       ? store.jobs.filter((j) => j.action === "delist")
