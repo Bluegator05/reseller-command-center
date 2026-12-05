@@ -659,20 +659,54 @@ export function ExtensionQueuePanel({
       {/* Needs User Confirm (Manual Action / Delist Recovery / FB Safety Gate) */}
       {needsConfirmJobs.length > 0 && (
         <section className="bg-white border border-[#FDE68A] rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(20,21,26,0.03)]">
-          <div className="px-4 py-3 border-b border-[#FDE68A] bg-[#FFFBEB] flex items-center justify-between">
+          <div className="px-4 py-3 border-b border-[#FDE68A] bg-[#FFFBEB] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-[#B45309]" />
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[#92400E]">
                 Needs Manual Attention &amp; Confirmation (needs_user_confirm)
               </h3>
             </div>
-            <span className="font-mono text-xs text-[#B45309]">
-              {needsConfirmJobs.length} paused
-            </span>
+            <div className="flex items-center gap-2">
+              {needsConfirmJobs.some((j) => j.action === "delist") && (
+                <button
+                  type="button"
+                  disabled={busyJobId === "__retry_all__"}
+                  onClick={async () => {
+                    const pausedDelists = needsConfirmJobs.filter(
+                      (j) => j.action === "delist"
+                    );
+                    setBusyJobId("__retry_all__");
+                    try {
+                      for (const dj of pausedDelists) {
+                        await onUpdateJobStatus({
+                          jobId: dj.id,
+                          status: "pending",
+                        });
+                      }
+                      if (onRefresh) await onRefresh();
+                    } finally {
+                      setBusyJobId(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[#0F766E] text-white hover:bg-[#115E59] disabled:opacity-50 transition cursor-pointer"
+                >
+                  {busyJobId === "__retry_all__" ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  Retry All Paused Delists (
+                  {needsConfirmJobs.filter((j) => j.action === "delist").length})
+                </button>
+              )}
+              <span className="font-mono text-xs text-[#B45309]">
+                {needsConfirmJobs.length} paused
+              </span>
+            </div>
           </div>
           <div className="divide-y divide-[#FEF3C7]">
             {needsConfirmJobs.map((job) => {
-              const isBusy = busyJobId === job.id;
+              const isBusy = busyJobId === job.id || busyJobId === "__retry_all__";
               const price = Number(job.payload?.suggestedPrice ?? 0);
               const isDelist = job.action === "delist";
               const targetLink = resolveChannelJobUrl(job);
@@ -720,6 +754,27 @@ export function ExtensionQueuePanel({
                       <span>{targetLink.label}</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
+                    {isDelist && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          setBusyJobId(job.id);
+                          try {
+                            await onUpdateJobStatus({
+                              jobId: job.id,
+                              status: "pending",
+                            });
+                          } finally {
+                            setBusyJobId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold bg-white border border-[#DCE1DE] text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-50 transition cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry</span>
+                      </button>
+                    )}
                     {onDeleteJob && (
                       <button
                         type="button"

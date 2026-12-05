@@ -100,6 +100,7 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
         joinedRows,
         accountsRes,
         jobsRes,
+        activeExtJobsRes,
         delistStatusRes,
         ordersRes,
         draftsRes,
@@ -115,6 +116,13 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
           .select("*, inventory_items(sku, title)")
           .order("created_at", { ascending: false })
           .limit(50),
+        supabase
+          .from("channel_jobs")
+          .select("*, inventory_items(sku, title)")
+          .eq("execution_mode", "extension")
+          .in("status", ["pending", "processing", "needs_user_confirm"])
+          .order("created_at", { ascending: false })
+          .limit(100),
         supabase
           .from("channel_jobs")
           .select("item_id, marketplace, status")
@@ -287,22 +295,29 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
         );
       }
 
-      const allJobs: ChannelJob[] = (jobsRes.data ?? []).map((j) => {
+      const seenJobIds = new Set<string>();
+      const allJobs: ChannelJob[] = [];
+      for (const j of [
+        ...(activeExtJobsRes.data ?? []),
+        ...(jobsRes.data ?? []),
+      ]) {
         const record = j as ChannelJob & {
           inventory_items?:
             | { sku?: string; title?: string }
             | Array<{ sku?: string; title?: string }>
             | null;
         };
+        if (!record.id || seenJobIds.has(record.id)) continue;
+        seenJobIds.add(record.id);
         const inv = Array.isArray(record.inventory_items)
           ? record.inventory_items[0]
           : record.inventory_items;
-        return {
+        allJobs.push({
           ...record,
           item_sku: inv?.sku,
           item_title: inv?.title,
-        };
-      });
+        });
+      }
 
       const delistJobsByItem = new Map<
         string,

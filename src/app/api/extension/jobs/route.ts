@@ -925,6 +925,9 @@ export async function PATCH(request: Request) {
       .update({
         status,
         listing_id: listingId,
+        ...(status === "pending"
+          ? { started_at: null, attempts: 0 }
+          : {}),
         completed_at:
           status === "completed" || status === "failed" ? nowIso : null,
         error_message: errorMessage ?? null,
