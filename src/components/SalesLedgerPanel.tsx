@@ -1771,6 +1771,22 @@ export function SalesLedgerPanel({
                             Mark Shipped
                           </button>
                         )}
+                        {order.fulfillment_status === "shipped" && (
+                          <button
+                            type="button"
+                            disabled={busyOrderId === order.id}
+                            onClick={() => handlePickStatus(order, "to_ship")}
+                            title="Move back to Needs Shipping"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border border-[#DDE2DF] bg-white text-[#444B52] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-50 transition cursor-pointer"
+                          >
+                            {busyOrderId === order.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Box className="w-3 h-3" />
+                            )}
+                            To Ship
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openReturnModal(order)}

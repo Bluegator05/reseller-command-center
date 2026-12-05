@@ -1472,19 +1472,29 @@ async function scrapeSoldOrdersFromDom(marketplace) {
   }
 
   function inferStatus(text, fallback = "shipped") {
-    const lower = String(text || "").toLowerCase();
+    const rawLower = String(text || "").toLowerCase();
+    // Strip UI button/action labels so buttons like Etsy's "Complete order" / "Mark complete"
+    // or "Mark as shipped" never misclassify an unshipped order as shipped!
+    const lower = rawLower
+      .replace(
+        /\b(?:mark\s+(?:as\s+)?(?:complete|completed|shipped)|complete\s+order|confirm\s+shipment|get\s+shipping\s+labels?|update\s+progress)\b/g,
+        " "
+      )
+      .replace(/\s+/g, " ");
+
     if (/\bcancel(?:ed|led)\b/.test(lower)) return "unpaid";
     if (/\b(return(?:ed)?|refund(?:ed)?)\b/.test(lower)) return "returned";
 
     // Explicit unshipped signals (must NOT match generic "in progress" or "order placed" which also appear on shipped/completed cards!)
     const explicitlyNeedsShip =
-      /\b(needs?\s+shipping|please\s+ship|ready\s+to\s+ship|pending\s+shipment|awaiting\s+shipment|not\s+shipped|ship\s+by|to\s+ship|print\s+label|create\s+label|confirm\s+shipment|waiting\s+for\s+(?:seller\s+to\s+)?ship(?:ment)?|prepare\s+to\s+ship|drop\s+off\s+by)\b/.test(
+      /\b(needs?\s+shipping|please\s+ship|ready\s+to\s+ship|pending\s+shipment|awaiting\s+shipment|not\s+shipped|ship\s+by|to\s+ship|print\s+label|create\s+label|waiting\s+for\s+(?:seller\s+to\s+)?ship(?:ment)?|prepare\s+to\s+ship|drop\s+off\s+by|overdue)\b/.test(
         lower
       );
 
-    // Check shipped / in-transit / delivered / awaiting-rating / completed FIRST!
+    // Check shipped / in-transit / delivered / awaiting-rating / completed FIRST
+    // (NOTE: never match bare verb "complete" — only "completed" or "order/sale/transaction complete")
     const explicitlyShippedOrDone =
-      /\b(delivered|complete|completed|order\s+complete|sale\s+complete|item\s+shipped|in\s+transit|out\s+for\s+delivery|dropped\s+off|carrier\s+picked|carrier\s+has|on\s+its\s+way|arriving|accepted|rated|rate\s+buyer|please\s+rate|waiting\s+for\s+(?:buyer|rating)|awaiting\s+rating|funds\s+released|transaction\s+complete)\b/.test(
+      /\b(delivered|completed|order\s+complete|sale\s+complete|item\s+shipped|in\s+transit|out\s+for\s+delivery|dropped\s+off|carrier\s+picked|carrier\s+has|on\s+its\s+way|arriving|accepted|rated|rate\s+buyer|please\s+rate|waiting\s+for\s+(?:buyer|rating)|awaiting\s+rating|funds\s+released|transaction\s+complete)\b/.test(
         lower
       ) ||
       (/\bshipped\b/.test(lower) && !/\bnot\s+shipped\b/.test(lower));
@@ -2218,7 +2228,16 @@ async function scrapeSoldOrdersFromDom(marketplace) {
             : 0;
 
         const soldAt = parseDateFromText(cardText);
-        const fulfillmentStatus = inferStatus(cardText, defaultStatus);
+        const inferredStatus = inferStatus(cardText, defaultStatus);
+        const fulfillmentStatus =
+          defaultStatus === "shipped"
+            ? inferredStatus === "to_ship"
+              ? "shipped"
+              : inferredStatus
+            : inferredStatus === "shipped" &&
+                !/\b(delivered|in\s+transit|out\s+for\s+delivery)\b/i.test(cardText)
+              ? "to_ship"
+              : inferredStatus;
         const cardImage = extractEtsyOrderImage(card);
 
         const extractQtyFromText = (txt) => {
@@ -2335,6 +2354,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
 
     // 2. Also click the "Completed" (or "New") sibling tab to capture shipped + open Etsy orders
     const wantTabPrefix = isCompletedUrl ? "new" : "completed";
+    const wantTabRegex = new RegExp(`^${wantTabPrefix}\\s*\\d+$`);
     const siblingTab = Array.from(
       document.querySelectorAll('button, a, [role="tab"]')
     ).find((el) => {
@@ -2345,8 +2365,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         t === wantTabPrefix ||
         t.startsWith(`${wantTabPrefix} `) ||
         t.startsWith(`${wantTabPrefix}(`) ||
-        /^completed\s*\d+$/.test(t) ||
-        /^new\s*\d+$/.test(t)
+        wantTabRegex.test(t)
       );
     });
 
