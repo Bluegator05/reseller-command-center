@@ -13,10 +13,12 @@ import {
   ChevronsUpDown,
   History,
   MapPin,
+  Plus,
   Printer,
   RotateCcw,
   Search,
   Tag,
+  X,
 } from "lucide-react";
 import {
   printBinAuditSheet,
@@ -47,11 +49,51 @@ interface BinAuditPanelProps {
   }) => Promise<void>;
 }
 
-type SubBinLetter = "A" | "B" | "C" | "D" | "Mom";
+type SubBinName = string;
+
+const CUSTOM_SHELF_BINS_STORAGE_KEY = "rcc_custom_shelf_bins_v1";
+
+function normalizeSubBinLabel(raw: string): string {
+  const cleaned = raw
+    .replace(/^bin\s*[-#:]?\s*/i, "")
+    .replace(/[^A-Za-z0-9 _-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 24);
+  if (!cleaned) return "";
+  if (/^[a-z]$/i.test(cleaned)) return cleaned.toUpperCase();
+  if (/^mom$/i.test(cleaned)) return "Mom";
+  return cleaned;
+}
+
+function getDefaultSubBinsForShelf(shelfId: string): string[] {
+  const upper = shelfId.toUpperCase();
+  if (upper === "H") return ["A", "B", "C", "Mom"];
+  if (upper === "I" || upper === "J") return ["A", "B", "C", "D"];
+  return [];
+}
+
+function getSubBinColorClass(name: string, index: number): string {
+  if (name === "A") return "bg-[#0F766E] text-white";
+  if (name === "B") return "bg-[#1D4ED8] text-white";
+  if (name === "C") return "bg-[#7C3AED] text-white";
+  if (name === "D") return "bg-[#D97706] text-white";
+  if (name === "Mom") return "bg-[#BE185D] text-white";
+  const palette = [
+    "bg-[#0F766E] text-white",
+    "bg-[#1D4ED8] text-white",
+    "bg-[#7C3AED] text-white",
+    "bg-[#D97706] text-white",
+    "bg-[#0369A1] text-white",
+    "bg-[#15803D] text-white",
+    "bg-[#C2410C] text-white",
+  ];
+  return palette[index % palette.length];
+}
 
 interface ParsedSkuMeta {
   bin: string;
-  subBin: SubBinLetter | null;
+  subBin: SubBinName | null;
   source: string | null;
   dateStr: string | null;
   itemNumber: string | null;
@@ -67,7 +109,7 @@ interface BinEntry {
       parsedSource?: string | null;
       parsedDate?: string | null;
       parsedItemNumber?: string | null;
-      subBin: SubBinLetter | null;
+      subBin: SubBinName | null;
       auditStatus: AuditStatus;
       auditVerifiedAt: string | null;
       quantity: number;
@@ -92,12 +134,13 @@ const CLOTHING_HINT_RE =
   /\b(clothing|apparel|shirt|t-shirt|tshirt|tee|polo|blouse|top|sweater|sweatshirt|hoodie|pullover|cardigan|jacket|coat|blazer|vest|parka|windbreaker|fleece|pants|jeans|denim|trousers|slacks|chinos|shorts|leggings|joggers|sweatpants|skirt|dress|romper|jumpsuit|suit|tuxedo|jersey|flannel|henley|tunic|tank|camisole|bodysuit|swimsuit|bikini|trunks|robe|pajama|sleepwear|lingerie|bra|underwear|socks|tie|necktie|scarf|beanie|hat|cap|gloves|belt|womens|women's|mens|men's|boys|girls|youth|kids|size\s*(?:xxs|xs|s|m|l|xl|xxl|2xl|3xl|4xl))\b/i;
 
 /**
- * Matches "Shelf <Letter>" keeping the shelf as ONE top-level dropdown (e.g. "Shelf H")
- * while separately extracting optional sub-bins (A/B/C/Mom on H, A/B/C/D on I & J).
+ * Matches "Shelf <Letter/Number>" keeping the shelf as ONE top-level dropdown (e.g. "Shelf H" or "Shelf C")
+ * while separately extracting optional sub-bins (e.g. "Shelf C · Bin A", "Shelf C · Bin Toys",
+ * "Shelf H · Bin Mom", or shorthand "Shelf H-A", "Shelf I-D").
  */
 function matchShelfWithSubBin(
   raw: string
-): { bin: string; subBin: SubBinLetter | null } | null {
+): { bin: string; subBin: SubBinName | null } | null {
   // 1a. Shelf H "Mom" bin ("Shelf H · Bin Mom", "Shelf H - Mom", "Shelf H Mom")
   if (
     /\bshelf\s*[-#:]?\s*H(?:[\s,.\-–—·/()]+(?:bin[\s\-#:]+)?)mom\b/i.test(raw)
@@ -105,14 +148,16 @@ function matchShelfWithSubBin(
     return { bin: "Shelf H", subBin: "Mom" };
   }
 
-  // 1b. Explicit "Shelf H - Bin A", "Shelf I · Bin D", "Shelf J Bin C"
+  // 1b. Explicit "Shelf C · Bin A", "Shelf G - Bin Small", "Shelf 1 · Bin 2"
   const explicitSub = raw.match(
-    /\bshelf\s*[-#:]?\s*([A-Za-z])[\s,.\-–—·/()]*bin\s*[-#:]?\s*([ABCD])(?=\b|[^A-Za-z]|$)/i
+    /\bshelf\s*[-#:]?\s*([A-Za-z]|\d{1,2})[\s,.\-–—·/()]*\bbin\s*[-#:]?\s*([A-Za-z0-9][A-Za-z0-9 _-]{0,23})/i
   );
   if (explicitSub) {
+    const shelfId = explicitSub[1].toUpperCase();
+    const subLabel = normalizeSubBinLabel(explicitSub[2]);
     return {
-      bin: `Shelf ${explicitSub[1].toUpperCase()}`,
-      subBin: explicitSub[2].toUpperCase() as SubBinLetter,
+      bin: `Shelf ${shelfId}`,
+      subBin: subLabel || null,
     };
   }
 
@@ -123,7 +168,7 @@ function matchShelfWithSubBin(
   if (hijSub) {
     return {
       bin: `Shelf ${hijSub[1].toUpperCase()}`,
-      subBin: hijSub[2].toUpperCase() as SubBinLetter,
+      subBin: hijSub[2].toUpperCase(),
     };
   }
 
@@ -143,7 +188,7 @@ function matchShelfWithSubBin(
 
 function normalizeExplicitBin(
   raw: string
-): { bin: string; subBin: SubBinLetter | null } | null {
+): { bin: string; subBin: SubBinName | null } | null {
   const cleaned = raw
     .replace(/^[\s()[\]{}*.,;:\-–—/\\]+|[\s()[\]{}*.,;:\-–—/\\]+$/g, "")
     .replace(/\s+/g, " ")
@@ -171,7 +216,7 @@ function normalizeExplicitBin(
 
 /**
  * Parses custom reseller SKUs into clean physical locations:
- *  1) Any "Shelf <Letter>" anywhere in SKU (with internal Bin A/B/C sub-groups on Shelves H/I/J)
+ *  1) Any "Shelf <Letter>" anywhere in SKU (with optional internal Bin sub-groups on any shelf)
  *  2) Garage bins G1–G9 anywhere in SKU (incl. G4001, G4016) -> "G1"–"G5", ...
  *  3) Any "Closet" anywhere in SKU         -> "Closet" (all floor items in shipping closet)
  *  4) Any "Rack" anywhere in SKU           -> "Rack"   (all items on shipping rack)
@@ -219,11 +264,14 @@ function parseCustomSkuLocation(
 
   // Respect explicit manually-assigned bin_location if clean
   if (explicit) {
-    // If explicit bin_location didn't specify a subBin, still check SKU for Shelf H/I/J sub-bin
-    const skuSub =
-      !explicit.subBin && /^Shelf [HIJ]$/i.test(explicit.bin)
-        ? matchShelfWithSubBin(sku)?.subBin ?? null
-        : explicit.subBin;
+    // If explicit bin_location didn't specify a subBin, still check SKU for matching shelf sub-bin
+    let skuSub = explicit.subBin;
+    if (!skuSub && /^Shelf\s+(?:[A-Za-z]|\d{1,2})$/i.test(explicit.bin)) {
+      const skuMatch = matchShelfWithSubBin(sku);
+      if (skuMatch && skuMatch.bin.toLowerCase() === explicit.bin.toLowerCase()) {
+        skuSub = skuMatch.subBin;
+      }
+    }
     return {
       bin: explicit.bin,
       subBin: skuSub,
@@ -233,7 +281,7 @@ function parseCustomSkuLocation(
     };
   }
 
-  // Priority 1: "Shelf <Letter>" (with optional internal Bin A/B/C sub-bin on Shelves H, I, J)
+  // Priority 1: "Shelf <Letter>" (with optional internal Bin sub-group on any shelf)
   const shelfMatched = matchShelfWithSubBin(sku);
   if (shelfMatched) {
     return {
@@ -382,11 +430,99 @@ export function BinAuditPanel({
   const [auditFilter, setAuditFilter] = useState<AuditFilterMode>("all");
   const [expandedBins, setExpandedBins] = useState<Set<string>>(new Set());
   const [shelfSubFilter, setShelfSubFilter] = useState<
-    Record<string, "ALL" | SubBinLetter | "NONE">
+    Record<string, "ALL" | SubBinName | "NONE">
   >({});
+  const [customShelfBins, setCustomShelfBins] = useState<
+    Record<string, string[]>
+  >(() => {
+    if (typeof window === "undefined") return {};
+    try {
+      const raw = window.localStorage.getItem(CUSTOM_SHELF_BINS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const clean: Record<string, string[]> = {};
+        for (const [shelfKey, arr] of Object.entries(
+          parsed as Record<string, unknown>
+        )) {
+          if (!Array.isArray(arr)) continue;
+          const labels = Array.from(
+            new Set(
+              arr
+                .map((x) => normalizeSubBinLabel(String(x || "")))
+                .filter(Boolean)
+            )
+          );
+          if (labels.length > 0) clean[shelfKey] = labels;
+        }
+        return clean;
+      }
+    } catch {
+      // ignore localStorage read errors
+    }
+    return {};
+  });
+  const [addingBinForShelf, setAddingBinForShelf] = useState<string | null>(
+    null
+  );
+  const [newSubBinInput, setNewSubBinInput] = useState("");
   const [isCompletingAudit, setIsCompletingAudit] = useState(false);
   const [showAuditHistory, setShowAuditHistory] = useState(false);
   const [mountNowMs] = useState(() => Date.now());
+
+  const persistCustomShelfBins = (next: Record<string, string[]>) => {
+    setCustomShelfBins(next);
+    try {
+      window.localStorage.setItem(
+        CUSTOM_SHELF_BINS_STORAGE_KEY,
+        JSON.stringify(next)
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const addBinsToShelf = (shelfKey: string, rawNames: string[]) => {
+    const normalized = rawNames
+      .map((n) => normalizeSubBinLabel(n))
+      .filter(Boolean);
+    if (normalized.length === 0) return;
+    const shelfMatch = shelfKey.match(/^Shelf\s+([A-Za-z]|\d{1,2})$/i);
+    const defaults = shelfMatch ? getDefaultSubBinsForShelf(shelfMatch[1]) : [];
+    const existing = customShelfBins[shelfKey] ?? [];
+    const seenLower = new Set(
+      [...defaults, ...existing].map((x) => x.toLowerCase())
+    );
+    const additions: string[] = [];
+    for (const label of normalized) {
+      if (!seenLower.has(label.toLowerCase())) {
+        seenLower.add(label.toLowerCase());
+        additions.push(label);
+      }
+    }
+    if (additions.length === 0) return;
+    persistCustomShelfBins({
+      ...customShelfBins,
+      [shelfKey]: [...existing, ...additions],
+    });
+  };
+
+  const removeCustomBinFromShelf = (shelfKey: string, binLabel: string) => {
+    const existing = customShelfBins[shelfKey] ?? [];
+    const filtered = existing.filter(
+      (x) => x.toLowerCase() !== binLabel.toLowerCase()
+    );
+    const next = { ...customShelfBins };
+    if (filtered.length > 0) {
+      next[shelfKey] = filtered;
+    } else {
+      delete next[shelfKey];
+    }
+    persistCustomShelfBins(next);
+    setShelfSubFilter((prev) =>
+      prev[shelfKey] === binLabel ? { ...prev, [shelfKey]: "ALL" } : prev
+    );
+  };
 
   const allBins = useMemo<BinEntry[]>(() => {
     const map = new Map<string, BinEntry>();
@@ -1125,8 +1261,89 @@ export function BinAuditPanel({
                 {open && (
                   <div className="border-t border-[#ECECE6]">
                     {(() => {
-                      const hijMatch = b.bin.match(/^Shelf ([HIJ])$/i);
-                      const shelfLetter = hijMatch?.[1]?.toUpperCase() || null;
+                      const shelfMatch = b.bin.match(
+                        /^Shelf\s+([A-Za-z]|\d{1,2})$/i
+                      );
+                      const shelfId = shelfMatch?.[1]?.toUpperCase() || null;
+                      const defaultSubs = shelfId
+                        ? getDefaultSubBinsForShelf(shelfId)
+                        : [];
+                      const customSubs = shelfId
+                        ? (customShelfBins[b.bin] ?? [])
+                        : [];
+                      const itemSubs = shelfId
+                        ? b.items
+                            .map((x) => x.subBin)
+                            .filter((x): x is string => Boolean(x))
+                        : [];
+
+                      // Merge built-in defaults + user-added bins + any bins already present on items
+                      const shelfSubBins: string[] = [];
+                      const seenSubLower = new Set<string>();
+                      for (const name of [
+                        ...defaultSubs,
+                        ...customSubs,
+                        ...itemSubs,
+                      ]) {
+                        const key = name.toLowerCase();
+                        if (!seenSubLower.has(key)) {
+                          seenSubLower.add(key);
+                          shelfSubBins.push(name);
+                        }
+                      }
+                      const defaultSubLower = new Set(
+                        defaultSubs.map((x) => x.toLowerCase())
+                      );
+                      const hasSubBins = Boolean(
+                        shelfId && shelfSubBins.length > 0
+                      );
+
+                      const handleAddSubBinSubmit = () => {
+                        const parts = newSubBinInput
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        if (parts.length === 0) return;
+                        addBinsToShelf(b.bin, parts);
+                        setNewSubBinInput("");
+                        setAddingBinForShelf(null);
+                      };
+
+                      const renderAddBinForm = () => (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleAddSubBinSubmit();
+                          }}
+                          className="inline-flex flex-wrap items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={newSubBinInput}
+                            onChange={(e) => setNewSubBinInput(e.target.value)}
+                            placeholder="Bin name (e.g. A, B or Small)"
+                            className="px-2 py-1 text-[11px] rounded-md border border-[#0F766E] bg-white text-[#14151A] placeholder:text-[#8E969D] focus:outline-none w-44"
+                          />
+                          <button
+                            type="submit"
+                            className="px-2 py-1 rounded-md bg-[#0F766E] text-white text-[10px] font-bold hover:bg-[#0B5B55] transition cursor-pointer"
+                          >
+                            Add
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAddingBinForShelf(null);
+                              setNewSubBinInput("");
+                            }}
+                            className="p-1 rounded-md text-[#6B7280] hover:text-[#14151A] hover:bg-[#ECEFE9] transition cursor-pointer"
+                            title="Cancel"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </form>
+                      );
 
                       const renderItemRow = (it: BinEntry["items"][number]) => {
                         const isVerified = it.auditStatus === "verified";
@@ -1228,21 +1445,19 @@ export function BinAuditPanel({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
-                              {onSetBinLocation && shelfLetter && (
+                              {onSetBinLocation && shelfId && hasSubBins && (
                                 <div
-                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-[#FAF9F6] border border-[#E4E4DD]"
-                                  title={`Move inside Shelf ${shelfLetter}`}
+                                  className="inline-flex flex-wrap items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-[#FAF9F6] border border-[#E4E4DD]"
+                                  title={`Move inside Shelf ${shelfId}`}
                                 >
                                   <span className="text-[9px] font-bold uppercase text-[#5C606B] mr-0.5">
                                     Bin
                                   </span>
-                                  {(
-                                    shelfLetter === "H"
-                                      ? (["A", "B", "C", "Mom"] as const)
-                                      : (["A", "B", "C", "D"] as const)
-                                  ).map((sub) => {
-                                    const isCurrent = it.subBin === sub;
-                                    const targetBin = `Shelf ${shelfLetter} · Bin ${sub}`;
+                                  {shelfSubBins.map((sub, subIdx) => {
+                                    const isCurrent =
+                                      (it.subBin || "").toLowerCase() ===
+                                      sub.toLowerCase();
+                                    const targetBin = `Shelf ${shelfId} · Bin ${sub}`;
                                     return (
                                       <button
                                         key={sub}
@@ -1255,14 +1470,10 @@ export function BinAuditPanel({
                                           );
                                         }}
                                         className={`h-5 ${
-                                          sub === "Mom" ? "px-1.5" : "w-5"
+                                          sub.length > 1 ? "px-1.5" : "w-5"
                                         } rounded text-[10px] font-mono font-bold transition cursor-pointer ${
                                           isCurrent
-                                            ? sub === "Mom"
-                                              ? "bg-[#BE185D] text-white"
-                                              : sub === "D"
-                                                ? "bg-[#D97706] text-white"
-                                                : "bg-[#0F766E] text-white"
+                                            ? getSubBinColorClass(sub, subIdx)
                                             : "bg-white border border-[#DDE2DF] text-[#444B52] hover:border-[#0F766E] hover:text-[#0F766E]"
                                         }`}
                                       >
@@ -1270,6 +1481,21 @@ export function BinAuditPanel({
                                       </button>
                                     );
                                   })}
+                                  {it.subBin && (
+                                    <button
+                                      type="button"
+                                      title={`Remove from Bin ${it.subBin} (keep on Shelf ${shelfId})`}
+                                      onClick={() =>
+                                        void onSetBinLocation(
+                                          it.id,
+                                          `Shelf ${shelfId}`
+                                        )
+                                      }
+                                      className="h-5 px-1 rounded text-[10px] text-[#8E969D] hover:text-[#B91C1C] hover:bg-white transition cursor-pointer"
+                                    >
+                                      ×
+                                    </button>
+                                  )}
                                 </div>
                               )}
 
@@ -1335,96 +1561,107 @@ export function BinAuditPanel({
                         );
                       };
 
-                      // Standard shelves & locations: simple flat list
-                      if (!shelfLetter) {
-                        if (b.items.length === 0) {
-                          return (
-                            <div className="px-4 py-5 text-center text-xs text-[#6B7280]">
-                              No items assigned to <strong>{b.bin}</strong> yet
-                              — select <strong>{b.bin}</strong> in Listing
-                              Studio or Item Details to start stocking it.
-                            </div>
-                          );
-                        }
+                      // Shelves without bins yet (or non-shelf locations): flat list + optional "+ Add Bin" bar on shelves
+                      if (!hasSubBins) {
                         return (
-                          <div className="divide-y divide-[#F1F1EC]">
-                            {b.items.map(renderItemRow)}
+                          <div>
+                            {shelfId && (
+                              <div className="px-4 py-2 bg-[#F8FAF9] border-b border-[#ECEFE9] flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] text-[#5C606B]">
+                                  Organize <strong>Shelf {shelfId}</strong> into
+                                  sub-bins:
+                                </span>
+                                {addingBinForShelf === b.bin ? (
+                                  renderAddBinForm()
+                                ) : (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        addBinsToShelf(b.bin, [
+                                          "A",
+                                          "B",
+                                          "C",
+                                          "D",
+                                        ])
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DDE2DF] bg-white text-[11px] font-semibold text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E] transition cursor-pointer"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>Add Bins A–D</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setAddingBinForShelf(b.bin);
+                                        setNewSubBinInput("");
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#0F766E] text-white text-[11px] font-semibold hover:bg-[#0B5B55] transition cursor-pointer"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                      <span>Add Bin</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {b.items.length === 0 ? (
+                              <div className="px-4 py-5 text-center text-xs text-[#6B7280]">
+                                No items assigned to <strong>{b.bin}</strong> yet
+                                — select <strong>{b.bin}</strong> in Listing
+                                Studio or Item Details to start stocking it.
+                              </div>
+                            ) : (
+                              <div className="divide-y divide-[#F1F1EC]">
+                                {b.items.map(renderItemRow)}
+                              </div>
+                            )}
                           </div>
                         );
                       }
 
-                      // Shelves H (A/B/C/Mom) and I, J (A/B/C/D): separated right INSIDE the shelf dropdown
+                      // Shelves with sub-bins (H/I/J defaults OR any shelf where user added bins)
                       const activeSubFilter = shelfSubFilter[b.bin] ?? "ALL";
-                      const binA = b.items.filter((x) => x.subBin === "A");
-                      const binB = b.items.filter((x) => x.subBin === "B");
-                      const binC = b.items.filter((x) => x.subBin === "C");
-                      const binD =
-                        shelfLetter !== "H"
-                          ? b.items.filter((x) => x.subBin === "D")
-                          : [];
-                      const binMom =
-                        shelfLetter === "H"
-                          ? b.items.filter((x) => x.subBin === "Mom")
-                          : [];
+                      const subBinGroups = shelfSubBins.map((name, idx) => ({
+                        key: name,
+                        label: `Bin ${name}`,
+                        items: b.items.filter(
+                          (x) =>
+                            (x.subBin || "").toLowerCase() ===
+                            name.toLowerCase()
+                        ),
+                        pillBg: getSubBinColorClass(name, idx),
+                        isRemovable:
+                          !defaultSubLower.has(name.toLowerCase()) &&
+                          b.items.every(
+                            (x) =>
+                              (x.subBin || "").toLowerCase() !==
+                              name.toLowerCase()
+                          ),
+                      }));
+
                       const binNone = b.items.filter(
                         (x) =>
                           !x.subBin ||
-                          (x.subBin === "Mom" && shelfLetter !== "H") ||
-                          (x.subBin === "D" && shelfLetter === "H")
+                          !shelfSubBins.some(
+                            (name) =>
+                              name.toLowerCase() ===
+                              (x.subBin || "").toLowerCase()
+                          )
                       );
 
                       const subSections: Array<{
-                        key: SubBinLetter | "NONE";
+                        key: SubBinName | "NONE";
                         label: string;
                         items: BinEntry["items"];
                         pillBg: string;
                       }> = [
-                        {
-                          key: "A",
-                          label: `Bin A`,
-                          items: binA,
-                          pillBg: "bg-[#0F766E] text-white",
-                        },
-                        {
-                          key: "B",
-                          label: `Bin B`,
-                          items: binB,
-                          pillBg: "bg-[#1D4ED8] text-white",
-                        },
-                        {
-                          key: "C",
-                          label: `Bin C`,
-                          items: binC,
-                          pillBg: "bg-[#7C3AED] text-white",
-                        },
-                        ...(shelfLetter !== "H"
-                          ? [
-                              {
-                                key: "D" as const,
-                                label: "Bin D",
-                                items: binD,
-                                pillBg: "bg-[#D97706] text-white",
-                              },
-                            ]
-                          : []),
-                        ...(shelfLetter === "H"
-                          ? [
-                              {
-                                key: "Mom" as const,
-                                label: "Bin Mom",
-                                items: binMom,
-                                pillBg: "bg-[#BE185D] text-white",
-                              },
-                            ]
-                          : []),
+                        ...subBinGroups,
                         ...(binNone.length > 0
                           ? [
                               {
                                 key: "NONE" as const,
-                                label:
-                                  shelfLetter === "H"
-                                    ? "Not Yet Assigned to Bin A / B / C / Mom"
-                                    : "Not Yet Assigned to Bin A / B / C / D",
+                                label: `Not Yet Assigned to a Bin (${shelfSubBins.join(" / ")})`,
                                 items: binNone,
                                 pillBg: "bg-[#E5E7EB] text-[#4B5563]",
                               },
@@ -1434,94 +1671,140 @@ export function BinAuditPanel({
 
                       const shownSections = subSections.filter((sec) => {
                         if (activeSubFilter !== "ALL") {
-                          return sec.key === activeSubFilter;
+                          return (
+                            sec.key.toLowerCase() ===
+                            activeSubFilter.toLowerCase()
+                          );
                         }
                         return sec.items.length > 0;
                       });
 
+                      const binListSummary = shelfSubBins.join(" / ");
+
                       return (
                         <div>
-                          {/* Sub-bin quick filter strip inside Shelf H / I / J */}
+                          {/* Sub-bin quick filter strip + "+ Add Bin" inside shelf */}
                           <div className="px-4 py-2 bg-[#F8FAF9] border-b border-[#ECEFE9] flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-[10px] font-bold uppercase tracking-wider text-[#5C606B] mr-1">
-                                Shelf {shelfLetter} Bins:
+                                Shelf {shelfId} Bins:
                               </span>
-                              {(
-                                [
-                                  { id: "ALL", label: `All (${b.items.length})` },
-                                  { id: "A", label: `Bin A (${binA.length})` },
-                                  { id: "B", label: `Bin B (${binB.length})` },
-                                  { id: "C", label: `Bin C (${binC.length})` },
-                                  ...(shelfLetter !== "H"
-                                    ? [
-                                        {
-                                          id: "D" as const,
-                                          label: `Bin D (${binD.length})`,
-                                        },
-                                      ]
-                                    : []),
-                                  ...(shelfLetter === "H"
-                                    ? [
-                                        {
-                                          id: "Mom" as const,
-                                          label: `Mom (${binMom.length})`,
-                                        },
-                                      ]
-                                    : []),
-                                  ...(binNone.length > 0
-                                    ? [
-                                        {
-                                          id: "NONE" as const,
-                                          label: `Unassigned (${binNone.length})`,
-                                        },
-                                      ]
-                                    : []),
-                                ] as const
-                              ).map((tab) => {
-                                const isSel = activeSubFilter === tab.id;
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setShelfSubFilter((prev) => ({
+                                    ...prev,
+                                    [b.bin]: "ALL",
+                                  }))
+                                }
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition cursor-pointer ${
+                                  activeSubFilter === "ALL"
+                                    ? "bg-[#14151A] border-[#14151A] text-white"
+                                    : "bg-white border-[#DDE2DF] text-[#5C606B] hover:border-[#0F766E] hover:text-[#14151A]"
+                                }`}
+                              >
+                                All ({b.items.length})
+                              </button>
+                              {subBinGroups.map((grp) => {
+                                const isSel =
+                                  activeSubFilter.toLowerCase() ===
+                                  grp.key.toLowerCase();
                                 return (
-                                  <button
-                                    key={tab.id}
-                                    type="button"
-                                    onClick={() =>
-                                      setShelfSubFilter((prev) => ({
-                                        ...prev,
-                                        [b.bin]: tab.id,
-                                      }))
-                                    }
-                                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition cursor-pointer ${
-                                      isSel
-                                        ? "bg-[#14151A] border-[#14151A] text-white"
-                                        : "bg-white border-[#DDE2DF] text-[#5C606B] hover:border-[#0F766E] hover:text-[#14151A]"
-                                    }`}
+                                  <span
+                                    key={grp.key}
+                                    className="inline-flex items-center"
                                   >
-                                    {tab.label}
-                                  </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setShelfSubFilter((prev) => ({
+                                          ...prev,
+                                          [b.bin]: grp.key,
+                                        }))
+                                      }
+                                      className={`px-2 py-0.5 ${
+                                        grp.isRemovable
+                                          ? "rounded-l-full border-r-0"
+                                          : "rounded-full"
+                                      } text-[10px] font-bold border transition cursor-pointer ${
+                                        isSel
+                                          ? "bg-[#14151A] border-[#14151A] text-white"
+                                          : "bg-white border-[#DDE2DF] text-[#5C606B] hover:border-[#0F766E] hover:text-[#14151A]"
+                                      }`}
+                                    >
+                                      {grp.key === "Mom"
+                                        ? `Mom (${grp.items.length})`
+                                        : `Bin ${grp.key} (${grp.items.length})`}
+                                    </button>
+                                    {grp.isRemovable && (
+                                      <button
+                                        type="button"
+                                        title={`Remove empty Bin ${grp.key}`}
+                                        onClick={() =>
+                                          removeCustomBinFromShelf(
+                                            b.bin,
+                                            grp.key
+                                          )
+                                        }
+                                        className={`px-1.5 py-0.5 rounded-r-full text-[10px] font-bold border border-l-0 transition cursor-pointer ${
+                                          isSel
+                                            ? "bg-[#14151A] border-[#14151A] text-white/80 hover:text-white"
+                                            : "bg-white border-[#DDE2DF] text-[#8E969D] hover:text-[#B91C1C]"
+                                        }`}
+                                      >
+                                        ×
+                                      </button>
+                                    )}
+                                  </span>
                                 );
                               })}
+                              {binNone.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShelfSubFilter((prev) => ({
+                                      ...prev,
+                                      [b.bin]: "NONE",
+                                    }))
+                                  }
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition cursor-pointer ${
+                                    activeSubFilter === "NONE"
+                                      ? "bg-[#14151A] border-[#14151A] text-white"
+                                      : "bg-white border-[#DDE2DF] text-[#5C606B] hover:border-[#0F766E] hover:text-[#14151A]"
+                                  }`}
+                                >
+                                  Unassigned ({binNone.length})
+                                </button>
+                              )}
+
+                              {addingBinForShelf === b.bin ? (
+                                renderAddBinForm()
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAddingBinForShelf(b.bin);
+                                    setNewSubBinInput("");
+                                  }}
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold border border-dashed border-[#0F766E] text-[#0F766E] bg-[#F0FDFA] hover:bg-[#CCFBF1] transition cursor-pointer"
+                                >
+                                  <Plus className="w-2.5 h-2.5" />
+                                  <span>Add Bin</span>
+                                </button>
+                              )}
                             </div>
                             <span className="text-[10px] text-[#5C606B]">
-                              Tap{" "}
-                              <strong>
-                                {shelfLetter === "H"
-                                  ? "A / B / C / Mom"
-                                  : "A / B / C / D"}
-                              </strong>{" "}
-                              on any item to file it into its bin
+                              Tap <strong>{binListSummary}</strong> on any item
+                              to file it into its bin
                             </span>
                           </div>
 
                           {shownSections.length === 0 ? (
                             <div className="px-4 py-6 text-center text-xs text-[#5C606B]">
-                              No items in this sub-bin yet — switch to{" "}
+                              No items in this bin yet — switch to{" "}
                               <strong>All</strong> and tap{" "}
-                              <strong>
-                                {shelfLetter === "H"
-                                  ? "A / B / C / Mom"
-                                  : "A / B / C / D"}
-                              </strong>{" "}
-                              on any item to move it here.
+                              <strong>{binListSummary}</strong> on any item to
+                              move it here.
                             </div>
                           ) : (
                             shownSections.map((sec) => {
