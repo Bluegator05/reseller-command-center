@@ -157,6 +157,7 @@ export interface ItemDetailUpdateRequest {
   length_in?: number | null;
   width_in?: number | null;
   height_in?: number | null;
+  forceSyncSkuToEbay?: boolean;
 }
 
 export interface MarketplaceAccount {

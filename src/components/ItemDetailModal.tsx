@@ -37,12 +37,23 @@ import type {
   StaleRadarRow,
 } from "@/lib/types";
 
+interface EbaySkuSyncResult {
+  attempted: boolean;
+  synced: boolean;
+  listingId?: string;
+  sku?: string;
+  liveEbaySku?: string | null;
+  warning?: string;
+}
+
 interface ItemDetailModalProps {
   row: StaleRadarRow | null;
   bulkBuys?: BulkBuyRecord[];
   jobs?: ChannelJob[];
   onClose: () => void;
-  onSave: (updates: ItemDetailUpdateRequest) => Promise<void>;
+  onSave: (
+    updates: ItemDetailUpdateRequest
+  ) => Promise<{ ebaySkuSync?: EbaySkuSyncResult } | void>;
   onDispose?: (
     itemId: string,
     disposition: "donated" | "discarded"
@@ -139,7 +150,9 @@ function ItemDetailModalInner({
   bulkBuys?: BulkBuyRecord[];
   jobs?: ChannelJob[];
   onClose: () => void;
-  onSave: (updates: ItemDetailUpdateRequest) => Promise<void>;
+  onSave: (
+    updates: ItemDetailUpdateRequest
+  ) => Promise<{ ebaySkuSync?: EbaySkuSyncResult } | void>;
   onDispose?: (
     itemId: string,
     disposition: "donated" | "discarded"
@@ -159,6 +172,9 @@ function ItemDetailModalInner({
     null
   );
   const [removingLocal, setRemovingLocal] = useState(false);
+  const [isPushingEbaySku, setIsPushingEbaySku] = useState(false);
+  const [ebaySkuSyncFeedback, setEbaySkuSyncFeedback] =
+    useState<EbaySkuSyncResult | null>(null);
   const [assignBulkBuyId, setAssignBulkBuyId] = useState(
     row.bulk_buy_id ?? ""
   );
@@ -295,14 +311,48 @@ function ItemDetailModalInner({
     return list;
   }, [row]);
 
+  const shelfMismatch = useMemo(() => {
+    const binMatch = binLocation.trim().match(/^Shelf\s+([A-Z])$/i);
+    const skuMatch = sku.match(/\bShelf\s+([A-Z])\b/i);
+    if (!binMatch || !skuMatch) return null;
+    const targetLetter = binMatch[1].toUpperCase();
+    const currentLetter = skuMatch[1].toUpperCase();
+    if (targetLetter === currentLetter) return null;
+    return {
+      fromLabel: skuMatch[0],
+      toLabel: `Shelf ${targetLetter}`,
+      nextSku: sku.replace(/\bShelf\s+[A-Z]\b/i, `Shelf ${targetLetter}`),
+    };
+  }, [binLocation, sku]);
+
+  const handlePushSkuToEbay = async () => {
+    const cleanSku = sku.trim() || row.sku;
+    setIsPushingEbaySku(true);
+    setEbaySkuSyncFeedback(null);
+    try {
+      const res = await onSave({
+        itemId: row.item_id,
+        sku: cleanSku,
+        bin_location: binLocation.trim() || null,
+        forceSyncSkuToEbay: true,
+      });
+      if (res?.ebaySkuSync) {
+        setEbaySkuSyncFeedback(res.ebaySkuSync);
+      }
+    } finally {
+      setIsPushingEbaySku(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSaving(true);
     try {
+      const cleanSku = sku.trim() || row.sku;
       await onSave({
         itemId: row.item_id,
         title: title.trim() || row.title,
-        sku: sku.trim() || row.sku,
+        sku: cleanSku,
         condition: condition.trim() || row.condition,
         brand: brand.trim() || null,
         bin_location: binLocation.trim() || null,
@@ -321,6 +371,9 @@ function ItemDetailModalInner({
         width_in: widthIn.trim() ? Number(widthIn) : null,
         height_in: heightIn.trim() ? Number(heightIn) : null,
         notes: notes.trim() || null,
+        forceSyncSkuToEbay: Boolean(
+          row.external_listing_id && cleanSku !== row.sku.trim()
+        ),
       });
       onClose();
     } finally {
@@ -856,21 +909,69 @@ function ItemDetailModalInner({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-[11px] font-medium text-[#5F666D] mb-1">
-                    Custom SKU
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-medium text-[#5F666D]">
+                      Custom SKU
+                    </label>
+                    {row.external_listing_id && (
+                      <button
+                        type="button"
+                        disabled={isPushingEbaySku || isSaving}
+                        onClick={handlePushSkuToEbay}
+                        title="Save this Custom SKU and push it directly to the live eBay listing"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#F0FDFA] text-[#0F766E] border border-[#99F6E4] hover:bg-[#CCFBF1] disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {isPushingEbaySku ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-2.5 h-2.5" />
+                        )}
+                        Push to eBay
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     maxLength={50}
                     value={sku}
-                    onChange={(e) => setSku(e.target.value)}
+                    onChange={(e) => {
+                      setSku(e.target.value);
+                      if (ebaySkuSyncFeedback) setEbaySkuSyncFeedback(null);
+                    }}
                     placeholder="e.g. CAM-OLY-01"
                     className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-[#DCE1DE] bg-white text-[#171A1D] focus:outline-none focus:border-[#0F766E]"
                   />
-                  {row.external_listing_id && (
-                    <p className="mt-1 text-[10px] text-[#7A8189]">
-                      Syncs to eBay Custom Label on Save (max 50 chars)
+                  {shelfMismatch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSku(shelfMismatch.nextSku);
+                        setEbaySkuSyncFeedback(null);
+                      }}
+                      className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A] text-[10px] font-semibold hover:bg-[#FDE68A] transition cursor-pointer"
+                    >
+                      Replace &ldquo;{shelfMismatch.fromLabel}&rdquo; → &ldquo;{shelfMismatch.toLabel}&rdquo; in SKU
+                    </button>
+                  )}
+                  {ebaySkuSyncFeedback ? (
+                    <p
+                      className={`mt-1 text-[10px] font-medium ${
+                        ebaySkuSyncFeedback.synced
+                          ? "text-[#0F766E]"
+                          : "text-[#B45309]"
+                      }`}
+                    >
+                      {ebaySkuSyncFeedback.synced
+                        ? `✓ Verified on eBay (#${ebaySkuSyncFeedback.listingId || row.external_listing_id})`
+                        : ebaySkuSyncFeedback.warning ||
+                          "eBay did not confirm the SKU update."}
                     </p>
+                  ) : (
+                    row.external_listing_id && (
+                      <p className="mt-1 text-[10px] text-[#7A8189]">
+                        Syncs to eBay Custom Label on Save (max 50 chars)
+                      </p>
+                    )
                   )}
                 </div>
                 <div>

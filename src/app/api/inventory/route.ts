@@ -1180,38 +1180,72 @@ export async function PATCH(request: Request) {
             method?: "trading" | "skipped_rest" | "error";
             listingId?: string;
             sku?: string;
+            liveEbaySku?: string | null;
             warning?: string;
           }
         | undefined;
 
-      if (
-        requestedSku &&
-        previousSku !== null &&
-        requestedSku !== previousSku &&
-        isEbayConfigured()
-      ) {
-        const { data: ebayRows } = await supabase
-          .from("marketplace_listings")
-          .select("external_listing_id")
-          .eq("item_id", body.itemId)
-          .eq("marketplace", "ebay")
-          .eq("status", "active")
-          .order("last_synced_at", { ascending: false })
-          .limit(1);
+      const forceSyncSku = Boolean(body.forceSyncSkuToEbay);
+      const effectiveSku =
+        requestedSku ||
+        (typeof data?.sku === "string" ? data.sku.trim() : "") ||
+        "";
+      const skuChanged = Boolean(
+        requestedSku && previousSku !== null && requestedSku !== previousSku
+      );
 
-        const activeListingId = ebayRows?.[0]?.external_listing_id
-          ? String(ebayRows[0].external_listing_id).trim()
-          : "";
-
-        if (activeListingId) {
-          const result = await updateEbayListingSku({
-            listingId: activeListingId,
-            newSku: requestedSku,
-          });
+      if (effectiveSku && (skuChanged || forceSyncSku)) {
+        if (!isEbayConfigured()) {
           ebaySkuSync = {
             attempted: true,
-            ...result,
+            synced: false,
+            sku: effectiveSku,
+            warning: "eBay API is not connected in Command Center.",
           };
+        } else {
+          const { data: ebayRows } = await supabase
+            .from("marketplace_listings")
+            .select("external_listing_id, status")
+            .eq("item_id", body.itemId)
+            .eq("marketplace", "ebay")
+            .order("last_synced_at", { ascending: false })
+            .limit(5);
+
+          const activeRow =
+            (ebayRows ?? []).find(
+              (r) =>
+                r.status === "active" &&
+                typeof r.external_listing_id === "string" &&
+                r.external_listing_id.trim().length > 0
+            ) ??
+            (ebayRows ?? []).find(
+              (r) =>
+                typeof r.external_listing_id === "string" &&
+                r.external_listing_id.trim().length > 0
+            );
+
+          const activeListingId = activeRow?.external_listing_id
+            ? String(activeRow.external_listing_id).trim()
+            : "";
+
+          if (!activeListingId) {
+            ebaySkuSync = {
+              attempted: true,
+              synced: false,
+              sku: effectiveSku,
+              warning:
+                "No linked eBay Item ID was found on this item — run Sync eBay first, then retry.",
+            };
+          } else {
+            const result = await updateEbayListingSku({
+              listingId: activeListingId,
+              newSku: effectiveSku,
+            });
+            ebaySkuSync = {
+              attempted: true,
+              ...result,
+            };
+          }
         }
       }
 

@@ -3297,7 +3297,8 @@ export async function updateEbayOfferPrice(params: {
 
 /**
  * Updates the Custom Label (SKU) on a live eBay fixed-price listing via
- * Trading API `ReviseFixedPriceItem`.
+ * Trading API `ReviseFixedPriceItem` (with `ReviseItem` fallback) and verifies
+ * that eBay actually persisted the new `<SKU>` via response/GetItem check.
  * - Works on Seller Hub / mobile app / Trading API listings (12-digit ItemID).
  * - Gracefully detects eBay Sell Inventory API listings (where eBay locks the
  *   SKU after publishing) and returns a clear warning without crashing.
@@ -3310,6 +3311,7 @@ export async function updateEbayListingSku(params: {
   method: "trading" | "skipped_rest" | "error";
   listingId: string;
   sku: string;
+  liveEbaySku?: string | null;
   warning?: string;
 }> {
   const rawId = String(params.listingId || "").trim();
@@ -3351,17 +3353,112 @@ export async function updateEbayListingSku(params: {
       <SKU>${escapeXml(cleanSku)}</SKU>
     </Item>`;
 
-  const attemptRevise = async (siteId: string) => {
-    await ebayTradingRequest("ReviseFixedPriceItem", bodyXml, siteId);
+  const extractWarnings = (xml: string): string[] => {
+    const blocks = extractAllXmlTags(xml, "Errors");
+    const notes: string[] = [];
+    for (const blk of blocks) {
+      const code = extractXmlTag(blk, "ErrorCode");
+      const msg = decodeXmlEntities(
+        extractXmlTag(blk, "LongMessage") ||
+          extractXmlTag(blk, "ShortMessage") ||
+          ""
+      ).trim();
+      if (!msg) continue;
+      // Ignore noisy generic eBay deprecation/policy advisories unrelated to SKU
+      if (/return policy|listing designer|shipping service|dispatch time/i.test(msg)) {
+        continue;
+      }
+      const line = code ? `[#${code}] ${msg}` : msg;
+      if (!notes.includes(line)) notes.push(line);
+    }
+    return notes;
   };
 
+  const readLiveEbaySku = async (siteId: string): Promise<string | null> => {
+    try {
+      const getXml = await ebayTradingRequest(
+        "GetItem",
+        `<ItemID>${rawId}</ItemID>
+         <OutputSelector>Item.SKU</OutputSelector>`,
+        siteId
+      );
+      const rawSkuTag = extractXmlTag(getXml, "SKU");
+      return rawSkuTag !== null ? decodeXmlEntities(rawSkuTag).trim() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const runAndVerify = async (
+    callName: "ReviseFixedPriceItem" | "ReviseItem",
+    siteId: string
+  ): Promise<{
+    verified: boolean;
+    liveSku: string | null;
+    warnings: string[];
+  }> => {
+    const respXml = await ebayTradingRequest(callName, bodyXml, siteId);
+    const warnings = extractWarnings(respXml);
+    const respSkuRaw = extractXmlTag(respXml, "SKU");
+    const respSku = respSkuRaw !== null ? decodeXmlEntities(respSkuRaw).trim() : null;
+    if (respSku === cleanSku) {
+      return { verified: true, liveSku: respSku, warnings };
+    }
+    // Always verify live SKU via lightweight GetItem when response omits or differs from cleanSku
+    const liveSku = await readLiveEbaySku(siteId);
+    if (liveSku === cleanSku) {
+      return { verified: true, liveSku, warnings };
+    }
+    return { verified: false, liveSku: liveSku ?? respSku, warnings };
+  };
+
+  let activeSiteId = "0";
+  let lastWarnings: string[] = [];
+  let lastLiveSku: string | null = null;
+
   try {
-    await attemptRevise("0");
+    let check = await runAndVerify("ReviseFixedPriceItem", activeSiteId);
+    lastWarnings = check.warnings;
+    lastLiveSku = check.liveSku;
+    if (check.verified) {
+      return {
+        synced: true,
+        method: "trading",
+        listingId: rawId,
+        sku: cleanSku,
+        liveEbaySku: check.liveSku,
+      };
+    }
+
+    // Fallback to ReviseItem if ReviseFixedPriceItem returned OK/Warning without updating SKU
+    try {
+      check = await runAndVerify("ReviseItem", activeSiteId);
+      if (check.warnings.length > 0) lastWarnings = check.warnings;
+      if (check.liveSku !== null) lastLiveSku = check.liveSku;
+      if (check.verified) {
+        return {
+          synced: true,
+          method: "trading",
+          listingId: rawId,
+          sku: cleanSku,
+          liveEbaySku: check.liveSku,
+        };
+      }
+    } catch {
+      // fall through to clear unverified warning below
+    }
+
+    const warnDetail =
+      lastWarnings.length > 0
+        ? `eBay warning: ${lastWarnings.join(" | ")}`
+        : `eBay accepted the call but live listing #${rawId} still has Custom Label "${lastLiveSku ?? "(blank)"}".`;
     return {
-      synced: true,
-      method: "trading",
+      synced: false,
+      method: "error",
       listingId: rawId,
       sku: cleanSku,
+      liveEbaySku: lastLiveSku,
+      warning: warnDetail,
     };
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err || "");
@@ -3371,13 +3468,17 @@ export async function updateEbayListingSku(params: {
       try {
         const details = await fetchEbayItemDetails(rawId);
         if (details?.siteId && details.siteId !== "0") {
-          await attemptRevise(details.siteId);
-          return {
-            synced: true,
-            method: "trading",
-            listingId: rawId,
-            sku: cleanSku,
-          };
+          activeSiteId = details.siteId;
+          const retryCheck = await runAndVerify("ReviseFixedPriceItem", activeSiteId);
+          if (retryCheck.verified) {
+            return {
+              synced: true,
+              method: "trading",
+              listingId: rawId,
+              sku: cleanSku,
+              liveEbaySku: retryCheck.liveSku,
+            };
+          }
         }
       } catch {
         // fall through to formatted error below
@@ -3397,6 +3498,22 @@ export async function updateEbayListingSku(params: {
         warning:
           "This eBay listing was created via Listing Studio (eBay Inventory API), where eBay locks the SKU after publishing. Next eBay Sync will restore eBay's SKU unless you use Sell Similar.",
       };
+    }
+
+    // If ReviseFixedPriceItem threw an error (e.g., non-fixed-price or Best Offer quirk), try ReviseItem once
+    try {
+      const fallbackCheck = await runAndVerify("ReviseItem", activeSiteId);
+      if (fallbackCheck.verified) {
+        return {
+          synced: true,
+          method: "trading",
+          listingId: rawId,
+          sku: cleanSku,
+          liveEbaySku: fallbackCheck.liveSku,
+        };
+      }
+    } catch {
+      // keep original formatted error
     }
 
     return {

@@ -2279,6 +2279,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               synced: boolean;
               listingId?: string;
               sku?: string;
+              liveEbaySku?: string | null;
               warning?: string;
             };
           };
@@ -2294,8 +2295,8 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           if (payload.ebaySkuSync?.synced) {
             pushToast(
               "success",
-              `Updated ${updates.sku || "Item"} · Synced to eBay`,
-              `Saved details and updated Custom Label (SKU) on live eBay listing #${payload.ebaySkuSync.listingId || ""}.`
+              `Updated ${updates.sku || "Item"} · Verified on eBay`,
+              `Saved details and verified Custom Label (SKU) on live eBay listing #${payload.ebaySkuSync.listingId || ""}.`
             );
           } else if (payload.ebaySkuSync?.attempted && payload.ebaySkuSync.warning) {
             pushToast(
@@ -2310,6 +2311,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               "Sourcing, COGS, SKU, and tax details saved & profit recalculated."
             );
           }
+          return { ebaySkuSync: payload.ebaySkuSync };
         }}
       />
 
