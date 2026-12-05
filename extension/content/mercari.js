@@ -270,76 +270,264 @@
 
   /**
    * Ensures a valid non-Priority Mercari prepaid shipping carrier is selected
-   * (Buyer pays · USPS Ground Advantage / UPS Ground Saver / FedEx Ground Economy).
-   * Strictly skips USPS Priority Mail.
+   * AND strictly enforces "Buyer pays" + "Mercari prepaid label" (NEVER
+   * "Ship on your own" and NEVER "I'll pay" / seller-paid free shipping).
    */
   async function ensureMercariShippingSelected(payload, helpers, debugLog, forceSelect = false) {
     const { setNativeValue, sleep, clickButtonByText } = helpers;
 
     const hasCarrierError = () =>
-      /please select a shipping carrier|select a shipping/i.test(
+      /please select a shipping carrier|select a shipping|choose a shipping/i.test(
         document.body?.innerText || ""
       );
 
-    // 1. Check if Mercari already auto-selected a valid non-Priority carrier
-    const pageText = document.body?.innerText || "";
-    const alreadyHasCarrier =
-      /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|home\s*delivery|ground))/i.test(
-        pageText
-      ) && !hasCarrierError();
+    const findDeliveryScope = () => {
+      const dialog = Array.from(
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"]')
+      ).find((d) => {
+        if (d.closest("#rcc-companion-hud")) return false;
+        const r = d.getBoundingClientRect();
+        if (r.width < 150 || r.height < 150) return false;
+        return /shipping|delivery|carrier|buyer pays|prepaid label|ship on your own/i.test(
+          d.innerText || ""
+        );
+      });
+      if (dialog) return dialog;
 
-    const openTrigger = Array.from(
-      document.querySelectorAll('button, [role="button"], a')
-    ).find((el) => {
-      if (el.disabled || el.closest("#rcc-companion-hud")) return false;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) return false;
-      const t = (el.textContent || "").replace(/\s+/g, " ").trim();
-      return /^(?:select|choose)\s+(?:a\s+)?(?:shipping\s+)?(?:carrier|shipping|delivery)$/i.test(t);
-    });
+      const heading = Array.from(
+        document.querySelectorAll("h1, h2, h3, h4, label, p, span, div")
+      ).find((el) => {
+        if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        return /^(?:delivery|shipping)$/i.test((el.textContent || "").trim());
+      });
+      if (heading) {
+        let box = heading.parentElement;
+        for (let up = 0; up < 5 && box; up++) {
+          const txt = box.innerText || "";
+          if (
+            /buyer pays|i['’]ll pay|prepaid label|ship on your own|select (?:a )?(?:shipping|carrier|delivery)|usps|ups|fedex/i.test(
+              txt
+            ) &&
+            box.getBoundingClientRect().height < 900
+          ) {
+            return box;
+          }
+          box = box.parentElement;
+        }
+      }
+      return document.body;
+    };
 
-    if (!forceSelect && alreadyHasCarrier && !openTrigger) {
-      debugLog.push("Shipping: Mercari auto-filled carrier ✓");
-      return true;
-    }
+    const isControlSelected = (el) => {
+      if (!el) return false;
+      const radio =
+        el.matches?.('input[type="radio"], input[type="checkbox"]')
+          ? el
+          : el.querySelector?.('input[type="radio"], input[type="checkbox"]');
+      if (radio) return Boolean(radio.checked);
+      if (
+        el.getAttribute?.("aria-checked") === "true" ||
+        el.getAttribute?.("aria-pressed") === "true" ||
+        el.getAttribute?.("aria-selected") === "true" ||
+        el.getAttribute?.("data-selected") === "true" ||
+        el.getAttribute?.("data-state") === "checked"
+      ) {
+        return true;
+      }
+      const nestedChecked = el.querySelector?.(
+        '[aria-checked="true"], [aria-pressed="true"], [data-state="checked"]'
+      );
+      return Boolean(nestedChecked);
+    };
 
-    // 2. Make sure "Buyer pays" / "Prepaid label" is selected (never Ship on your own)
-    const prepaidOption = Array.from(
-      document.querySelectorAll('label, button, [role="radio"], div[tabindex], div')
-    ).find((el) => {
-      if (el.closest("#rcc-companion-hud")) return false;
-      const r = el.getBoundingClientRect();
-      if (r.width < 60 || r.width > 700 || r.height < 28 || r.height > 140) return false;
-      const t = (el.innerText || "").trim();
-      return /^(?:buyer pays|prepaid label)\b/i.test(t) && t.length < 180;
-    });
-    if (prepaidOption) {
-      const radio = prepaidOption.querySelector('input[type="radio"]');
-      if (radio && !radio.checked) {
-        prepaidOption.scrollIntoView({ block: "center" });
+    const findSmallestOption = (patterns, scope, rejectRe) => {
+      const nodes = Array.from(
+        (scope || document).querySelectorAll(
+          'label, button, [role="radio"], [role="button"], [role="option"], div[tabindex], div'
+        )
+      );
+      let best = null;
+      let bestArea = Infinity;
+      for (const el of nodes) {
+        if (el.closest("#rcc-companion-hud") || el.disabled) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 55 || r.width > 760 || r.height < 24 || r.height > 170) continue;
+        const cs = window.getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+        const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (!t || t.length > 200) continue;
+        if (rejectRe && rejectRe.test(t)) continue;
+        if (!patterns.some((p) => p.test(t))) continue;
+        const area = r.width * r.height;
+        if (area < bestArea) {
+          bestArea = area;
+          best = el;
+        }
+      }
+      return best;
+    };
+
+    const clickOptionIfUnselected = async (patterns, label, scope, rejectRe) => {
+      const opt = findSmallestOption(patterns, scope, rejectRe);
+      if (!opt) return "missing";
+      if (isControlSelected(opt)) return "already";
+      opt.scrollIntoView({ block: "center" });
+      await sleep(120);
+      const radio = opt.querySelector?.('input[type="radio"]');
+      if (radio) {
         radio.click();
-        prepaidOption.click();
-        await sleep(400);
-        debugLog.push("Shipping: selected Prepaid / Buyer pays");
+      } else {
+        opt.click();
+      }
+      await sleep(400);
+      debugLog.push(`Shipping: selected ${label}`);
+      return "clicked";
+    };
+
+    const isSellerPaidOrOwnLabelActive = (scope) => {
+      const ownOpt = findSmallestOption(
+        [/^ship on your own\b/i, /\bship on your own\b/i],
+        scope,
+        /prepaid|buyer pays/i
+      );
+      if (ownOpt && isControlSelected(ownOpt)) return true;
+
+      const sellerPaysOpt = findSmallestOption(
+        [/^i['’]ll pay\b/i, /^seller pays\b/i, /^free shipping\b/i],
+        scope,
+        /buyer pays/i
+      );
+      if (sellerPaysOpt && isControlSelected(sellerPaysOpt)) return true;
+
+      // Collapsed summary row check (e.g. "Delivery: Ship on your own · Free shipping")
+      const scopeText = (scope?.innerText || "").replace(/\s+/g, " ");
+      const hasCollapsedOwnOrFree =
+        /\bship on your own\b/i.test(scopeText) &&
+        !/\b(?:mercari\s+)?prepaid\s+label\b/i.test(scopeText);
+      const hasCollapsedSellerPays =
+        /\b(?:i['’]ll pay|seller pays|free shipping)\b/i.test(scopeText) &&
+        !/\bbuyer pays\b/i.test(scopeText);
+      return hasCollapsedOwnOrFree || hasCollapsedSellerPays;
+    };
+
+    const findOpenOrEditTrigger = (scope, allowEditButton) =>
+      Array.from(
+        (scope || document).querySelectorAll('button, [role="button"], a')
+      ).find((el) => {
+        if (el.disabled || el.closest("#rcc-companion-hud")) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (
+          /^(?:select|choose)\s+(?:a\s+)?(?:shipping\s+)?(?:carrier|shipping|delivery)$/i.test(
+            t
+          )
+        ) {
+          return true;
+        }
+        if (allowEditButton && /^(?:edit|change)$/i.test(t)) {
+          return true;
+        }
+        return false;
+      });
+
+    let scope = findDeliveryScope();
+    let sellerOwnActive = isSellerPaidOrOwnLabelActive(scope);
+
+    // 1. If Mercari defaulted to "Ship on your own" or "I'll pay" in a collapsed card,
+    //    click Edit/Change inside the Delivery section so we can switch it back!
+    if (sellerOwnActive || forceSelect) {
+      const editTrigger = findOpenOrEditTrigger(scope, scope !== document.body);
+      if (editTrigger) {
+        editTrigger.scrollIntoView({ block: "center" });
+        await sleep(150);
+        editTrigger.click();
+        await sleep(550);
+        debugLog.push(
+          `Shipping: opened "${(editTrigger.textContent || "").trim()}" to enforce Buyer pays + Prepaid`
+        );
+        scope = findDeliveryScope();
       }
     }
 
-    // 3. Click "Select carrier" / "Select shipping" trigger if present
+    // 2. ALWAYS enforce "Buyer pays" + "Mercari prepaid label" (NEVER Ship on your own / I'll pay)
+    const buyerRes = await clickOptionIfUnselected(
+      [/^buyer pays\b/i],
+      "Buyer pays",
+      scope,
+      /i['’]ll pay|seller pays/i
+    );
+    if (buyerRes === "clicked") {
+      scope = findDeliveryScope();
+    }
+
+    const prepaidRes = await clickOptionIfUnselected(
+      [/^(?:mercari\s+)?prepaid\s+label\b/i, /^mercari\s+shipping\b/i],
+      "Mercari prepaid label",
+      scope,
+      /ship on your own|local/i
+    );
+    if (prepaidRes === "clicked") {
+      scope = findDeliveryScope();
+    }
+
+    // Re-check "Buyer pays" in case switching to Prepaid Label revealed the Who Pays toggle
+    if (buyerRes === "missing") {
+      await clickOptionIfUnselected(
+        [/^buyer pays\b/i],
+        "Buyer pays",
+        scope,
+        /i['’]ll pay|seller pays/i
+      );
+      scope = findDeliveryScope();
+    }
+
+    sellerOwnActive = isSellerPaidOrOwnLabelActive(scope);
+
+    // 3. Check if Mercari ALREADY has a valid non-Priority Buyer-Pays prepaid carrier selected
+    const scopeText = (scope?.innerText || "").replace(/\s+/g, " ");
+    const openTrigger = findOpenOrEditTrigger(scope, false);
+    const alreadyHasCarrier =
+      !sellerOwnActive &&
+      buyerRes !== "clicked" &&
+      prepaidRes !== "clicked" &&
+      /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|home\s*delivery|ground))/i.test(
+        scopeText
+      ) &&
+      !hasCarrierError();
+
+    if (!forceSelect && alreadyHasCarrier && !openTrigger) {
+      debugLog.push("Shipping: Buyer pays + Prepaid carrier ✓");
+      return true;
+    }
+
+    // 4. Click "Select carrier" / "Select shipping" trigger if present
     if (openTrigger) {
       openTrigger.scrollIntoView({ block: "center" });
       await sleep(150);
       openTrigger.click();
       await sleep(600);
       debugLog.push(`Shipping: opened "${(openTrigger.textContent || "").trim()}"`);
+      scope = findDeliveryScope();
     }
 
-    // 4. Fill package weight (lb / oz) if inputs are visible and blank/zero
-    const lbInput = document.querySelector(
-      'input[data-testid*="Pound"], input[name*="pound" i], input[placeholder*="lb" i], input[aria-label*="pound" i]'
-    );
-    const ozInput = document.querySelector(
-      'input[data-testid*="Ounce"], input[name*="ounce" i], input[placeholder*="oz" i], input[aria-label*="ounce" i]'
-    );
+    // 5. Fill package weight (lb / oz) if inputs are visible and blank/zero
+    const lbInput =
+      scope.querySelector(
+        'input[data-testid*="Pound"], input[name*="pound" i], input[placeholder*="lb" i], input[aria-label*="pound" i]'
+      ) ||
+      document.querySelector(
+        'input[data-testid*="Pound"], input[name*="pound" i], input[placeholder*="lb" i], input[aria-label*="pound" i]'
+      );
+    const ozInput =
+      scope.querySelector(
+        'input[data-testid*="Ounce"], input[name*="ounce" i], input[placeholder*="oz" i], input[aria-label*="ounce" i]'
+      ) ||
+      document.querySelector(
+        'input[data-testid*="Ounce"], input[name*="ounce" i], input[placeholder*="oz" i], input[aria-label*="ounce" i]'
+      );
     if (lbInput || ozInput) {
       const curLb = Number(lbInput?.value || 0);
       const curOz = Number(ozInput?.value || 0);
@@ -353,10 +541,11 @@
         debugLog.push(`Shipping: set weight ${lbs}lb ${oz}oz`);
         await clickButtonByText([/^calculate$/i, /^next$/i, /^continue$/i], 1200);
         await sleep(500);
+        scope = findDeliveryScope();
       }
     }
 
-    // 5. Pick the best non-Priority carrier card/radio (strictly NO USPS Priority Mail)
+    // 6. Pick the best non-Priority prepaid carrier card/radio (NO Priority Mail, NO Ship on your own)
     const carrierPatterns = [
       /usps\s*ground\s*advantage/i,
       /ups\s*(?:ground\s*saver|surepost)/i,
@@ -368,7 +557,9 @@
 
     const pickCarrier = async () => {
       const nodes = Array.from(
-        document.querySelectorAll('label, [role="radio"], [role="option"], button, div[tabindex], div')
+        (scope || document).querySelectorAll(
+          'label, [role="radio"], [role="option"], button, div[tabindex], div'
+        )
       );
       for (const pat of carrierPatterns) {
         let best = null;
@@ -381,8 +572,14 @@
           if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
           const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
           if (!txt || txt.length > 220) continue;
-          // Strictly forbid USPS Priority Mail!
-          if (/priority\s*mail|\bpriority\b/i.test(txt)) continue;
+          // Strictly forbid USPS Priority Mail, Ship on your own, and Free/Seller-paid shipping!
+          if (
+            /priority\s*mail|\bpriority\b|ship on your own|i['’]ll pay|seller pays/i.test(
+              txt
+            )
+          ) {
+            continue;
+          }
           if (!pat.test(txt)) continue;
           const area = r.width * r.height;
           if (area < bestArea) {
@@ -394,12 +591,15 @@
           best.scrollIntoView({ block: "center" });
           await sleep(150);
           const radio = best.querySelector('input[type="radio"]');
-          if (radio) radio.click();
-          best.click();
-          const outer = best.closest('label, button, [role="radio"]');
-          if (outer && outer !== best) outer.click();
+          if (radio) {
+            radio.click();
+          } else {
+            best.click();
+          }
           await sleep(350);
-          debugLog.push(`Shipping: selected carrier "${(best.innerText || "").replace(/\s+/g, " ").trim().slice(0, 50)}"`);
+          debugLog.push(
+            `Shipping: selected carrier "${(best.innerText || "").replace(/\s+/g, " ").trim().slice(0, 50)}"`
+          );
           return true;
         }
       }
@@ -408,8 +608,16 @@
 
     const picked = await pickCarrier();
 
-    // 6. Save modal if a shipping carrier modal is open
-    if (picked) {
+    // 7. Final check on "Buyer pays" in case it appeared after selecting weight/carrier
+    await clickOptionIfUnselected(
+      [/^buyer pays\b/i],
+      "Buyer pays",
+      findDeliveryScope(),
+      /i['’]ll pay|seller pays/i
+    );
+
+    // 8. Save modal if a shipping carrier modal is open
+    if (picked || buyerRes === "clicked" || prepaidRes === "clicked") {
       await clickButtonByText([/^save$/i, /^confirm$/i, /^done$/i, /^select$/i], 1500);
       await sleep(350);
       return true;
