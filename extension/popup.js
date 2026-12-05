@@ -61,6 +61,52 @@ if (autoSyncEl) {
   });
 }
 
+function resolvePopupJobUrl(job) {
+  const payload = job.payload || {};
+  const extUrl = typeof payload.externalUrl === "string" ? payload.externalUrl.trim() : "";
+  const extId = typeof payload.externalListingId === "string" ? payload.externalListingId.trim() : "";
+  const title = String(payload.mappedTitle || payload.title || job.item_title || job.item_sku || "").trim();
+  const isDelist = job.action === "delist";
+  const isSynth = (s) =>
+    !s ||
+    /^(poshmark|mercari|facebook)-(?:draft-)?\d{5,}$/i.test(s) ||
+    /\/(?:listing|item)\/(poshmark|mercari|facebook)-(?:draft-)?\d{5,}/i.test(s);
+  const hasRealUrl = Boolean(extUrl && /^https?:\/\//i.test(extUrl) && !isSynth(extUrl));
+  const hasRealId = Boolean(extId && !isSynth(extId));
+
+  if (job.marketplace === "poshmark") {
+    const m =
+      (hasRealId ? extId.match(/([0-9a-f]{24})/i) : null) ||
+      (hasRealUrl ? extUrl.match(/([0-9a-f]{24})/i) : null);
+    if (m?.[1]) {
+      return isDelist
+        ? `https://poshmark.com/edit-listing/${m[1]}`
+        : `https://poshmark.com/listing/${m[1]}`;
+    }
+    if (hasRealUrl) return extUrl;
+    return title
+      ? `https://poshmark.com/search?query=${encodeURIComponent(title)}&type=listings`
+      : "https://poshmark.com/closet";
+  }
+
+  if (job.marketplace === "mercari") {
+    if (hasRealUrl && /\/mypage\/listings\/draft/i.test(extUrl)) return extUrl;
+    const m =
+      (hasRealId ? extId.match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i) : null) ||
+      (hasRealUrl ? extUrl.match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i) : null);
+    if (m?.[1]) {
+      return isDelist
+        ? `https://www.mercari.com/sell/edit/${m[1]}/`
+        : `https://www.mercari.com/us/item/${m[1]}/`;
+    }
+    if (hasRealUrl) return extUrl;
+    return "https://www.mercari.com/mypage/listings/active/";
+  }
+
+  if (hasRealUrl) return extUrl;
+  return "https://www.facebook.com/marketplace/you/selling";
+}
+
 function renderJobs(jobs) {
   const activeJobs = (jobs || []).filter(
     (j) =>
@@ -92,17 +138,41 @@ function renderJobs(jobs) {
     const price = job.payload?.suggestedPrice
       ? `$${Number(job.payload.suggestedPrice).toFixed(2)}`
       : "";
+    const itemTitle =
+      job.payload?.mappedTitle ||
+      job.payload?.title ||
+      job.item_title ||
+      (isDelist ? "Sold item" : "Cross-list job");
+    const subtitle = isDelist
+      ? `${itemTitle}${job.error_message ? ` — ${job.error_message}` : ` (${job.payload?.reason || "auto-delist"})`}`
+      : job.error_message && job.status === "needs_user_confirm"
+        ? `${itemTitle} — ${job.error_message}`
+        : itemTitle;
 
     row.innerHTML = `
       <div class="job-top">
         <span class="sku">${isDelist ? "⚠ DELIST · " : ""}${job.item_sku || job.item_id.slice(0, 8)} · ${job.marketplace.toUpperCase()} ${price}</span>
-        <span class="pill ${pillCls}">${isDelist ? "URGENT DELIST" : job.status === "needs_user_confirm" ? "DRAFT / CONFIRM" : job.status.replace(/_/g, " ")}</span>
+        <span class="pill ${pillCls}">${isDelist ? (job.status === "needs_user_confirm" ? "NEEDS ACTION" : "URGENT DELIST") : job.status === "needs_user_confirm" ? "DRAFT / CONFIRM" : job.status.replace(/_/g, " ")}</span>
       </div>
-      <div class="title">${isDelist ? `Sold on another channel (${job.payload?.reason || "auto-delist"}) — end listing immediately` : job.error_message && job.status === "needs_user_confirm" ? job.error_message : job.payload?.mappedTitle || job.item_title || "Cross-list job"}</div>
+      <div class="title"></div>
       <div class="actions"></div>
     `;
+    row.querySelector(".title").textContent = subtitle;
 
     const actionsEl = row.querySelector(".actions");
+
+    if (job.status === "needs_user_confirm" || isDelist) {
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn";
+      openBtn.style.color = "#1d4ed8";
+      openBtn.style.borderColor = "#bfdbfe";
+      openBtn.style.background = "#eff6ff";
+      openBtn.textContent = "Open ↗";
+      openBtn.addEventListener("click", () => {
+        chrome.tabs.create({ url: resolvePopupJobUrl(job), active: true });
+      });
+      actionsEl.appendChild(openBtn);
+    }
 
     const cancelBtn = document.createElement("button");
     cancelBtn.className = "btn";
@@ -121,15 +191,33 @@ function renderJobs(jobs) {
     actionsEl.appendChild(cancelBtn);
 
     if (job.status === "needs_user_confirm") {
+      if (isDelist) {
+        const retryBtn = document.createElement("button");
+        retryBtn.className = "btn";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", async () => {
+          retryBtn.disabled = true;
+          retryBtn.textContent = "Running...";
+          await chrome.runtime.sendMessage({
+            type: "RCC_RUN_JOB",
+            job,
+            autoPilot: false,
+          });
+          window.close();
+        });
+        actionsEl.appendChild(retryBtn);
+      }
+
       const confirmBtn = document.createElement("button");
       confirmBtn.className = "btn btn-confirm";
-      confirmBtn.textContent = "Confirm Published";
+      confirmBtn.textContent = isDelist ? "Mark Delisted" : "Confirm Published";
       confirmBtn.addEventListener("click", async () => {
         confirmBtn.disabled = true;
         await chrome.runtime.sendMessage({
           type: "RCC_JOB_STATUS_UPDATE",
           jobId: job.id,
           status: "completed",
+          extra: { marketplace: job.marketplace },
         });
         await loadState();
       });
@@ -137,8 +225,9 @@ function renderJobs(jobs) {
     } else {
       const runBtn = document.createElement("button");
       runBtn.className = "btn btn-primary";
-      runBtn.textContent =
-        job.marketplace === "facebook"
+      runBtn.textContent = isDelist
+        ? `Delist ${job.marketplace}`
+        : job.marketplace === "facebook"
           ? "Auto-Fill & Review"
           : `Auto-Fill ${job.marketplace}`;
       runBtn.addEventListener("click", async () => {
