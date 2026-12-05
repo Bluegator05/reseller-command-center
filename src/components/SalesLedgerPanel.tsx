@@ -8,6 +8,7 @@ import {
   ClipboardCheck,
   DollarSign,
   Download,
+  ExternalLink,
   Image as ImageIcon,
   Loader2,
   Mail,
@@ -25,6 +26,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { resolveChannelJobUrl } from "@/lib/marketplace-links";
 import { printThermal4x6PickList } from "@/lib/thermal-label";
 import { LogLocalFacebookSaleModal } from "./LogLocalFacebookSaleModal";
 import type {
@@ -1262,6 +1264,9 @@ export function SalesLedgerPanel({
               {delistJobs.slice(0, 25).map((job) => {
                 const isDone = job.status === "completed";
                 const isFailed = job.status === "failed";
+                const isNeedsAction =
+                  job.status === "needs_user_confirm" || Boolean(job.error_message);
+                const targetLink = resolveChannelJobUrl(job);
                 return (
                   <div
                     key={job.id}
@@ -1273,7 +1278,7 @@ export function SalesLedgerPanel({
                           className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
                             isDone
                               ? "bg-[#ECFDF5] border border-[#A7F3D0] text-[#0F766E]"
-                              : isFailed
+                              : isFailed || isNeedsAction
                                 ? "bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C]"
                                 : "bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E]"
                           }`}
@@ -1282,7 +1287,9 @@ export function SalesLedgerPanel({
                             ? `✓ Delisted ${job.marketplace}`
                             : isFailed
                               ? `⚠ Failed (${job.marketplace})`
-                              : `Queued (${job.marketplace})`}
+                              : isNeedsAction
+                                ? `⚠ Needs Action (${job.marketplace})`
+                                : `Queued (${job.marketplace})`}
                         </span>
                         <span className="font-mono text-[11px] font-semibold text-[#14151A]">
                           {job.item_sku || job.item_id.slice(0, 8)}
@@ -1300,9 +1307,22 @@ export function SalesLedgerPanel({
                         ) : null}
                       </div>
                     </div>
-                    <span className="text-[11px] font-mono text-[#5C606B] shrink-0">
-                      {fmtDate(job.completed_at || job.created_at)}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!isDone && (
+                        <a
+                          href={targetLink.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] hover:bg-[#DBEAFE] transition"
+                        >
+                          <span>{targetLink.label}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      <span className="text-[11px] font-mono text-[#5C606B]">
+                        {fmtDate(job.completed_at || job.created_at)}
+                      </span>
+                    </div>
                   </div>
                 );
               })}

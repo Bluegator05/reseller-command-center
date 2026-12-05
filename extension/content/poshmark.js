@@ -720,16 +720,47 @@
           }
 
           const findVisibleDeleteListingBtn = () => {
-            const byData = document.querySelector('[data-et-name="delete_listing"]');
-            if (byData && isElementDisplayed(byData) && !byData.closest("#rcc-companion-hud")) {
-              return byData;
+            const directSelectors = [
+              '[data-et-name="delete_listing"]',
+              '[data-test="delete-listing"]',
+              '[data-testid="delete-listing"]',
+              '[data-et-name*="delete_listing" i]',
+              'button[aria-label*="delete listing" i]',
+              'a[aria-label*="delete listing" i]',
+            ];
+            for (const sel of directSelectors) {
+              const el = document.querySelector(sel);
+              if (el && isElementDisplayed(el) && !el.closest("#rcc-companion-hud") && !el.disabled) {
+                return el;
+              }
             }
-            return Array.from(document.querySelectorAll('button, a, [role="button"]')).find((el) => {
+            // Match clickable buttons, links, spans, or divs (Poshmark Vue often renders Delete Listing as a styled link/span)
+            const candidates = Array.from(
+              document.querySelectorAll('button, a, [role="button"], span, div')
+            ).filter((el) => {
               if (el.closest("#rcc-companion-hud") || el.disabled) return false;
               if (!isElementDisplayed(el)) return false;
               const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-              return /^delete listing$/i.test(txt);
+              if (!txt || txt.length > 32) return false;
+              return /^delete(?:\s+this)?\s+listing$/i.test(txt);
             });
+            // Prefer the innermost clickable node (smallest area)
+            candidates.sort((a, b) => {
+              const ra = a.getBoundingClientRect();
+              const rb = b.getBoundingClientRect();
+              return ra.width * ra.height - rb.width * rb.height;
+            });
+            return candidates[0] || null;
+          };
+
+          const scrollEditPageToBottom = () => {
+            window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
+            document.documentElement.scrollTop = document.documentElement.scrollHeight;
+            for (const container of document.querySelectorAll("main, [role='main'], .listing-editor, .editor, .page__content")) {
+              if (container.scrollHeight > container.clientHeight + 40) {
+                container.scrollTop = container.scrollHeight;
+              }
+            }
           };
 
           const hasExplicitPoshmark404 = () => {
@@ -738,22 +769,120 @@
               text.includes("page not found") ||
               text.includes("listing not found") ||
               text.includes("this listing has been deleted") ||
+              text.includes("this listing is no longer available") ||
               text.includes("sorry! we couldn't find") ||
               (text.includes("uh oh!") && text.includes("404"))
             );
           };
 
           const hasExplicitListingSoldBanner = () => {
-            if (!window.location.pathname.includes("/listing/")) return false;
             const soldEl = document.querySelector(
               '.listing__sold-tag, [data-et-name="sold_tag"], [data-test="sold-tag"], .sold-tag, .not-for-sale-tag, [data-test="not-for-sale-tag"]'
             );
-            return Boolean(soldEl && isElementDisplayed(soldEl));
+            if (soldEl && isElementDisplayed(soldEl)) return true;
+            const text = (document.body?.innerText || "").toLowerCase();
+            return (
+              text.includes("this listing has been sold") ||
+              text.includes("cannot edit a sold listing") ||
+              text.includes("sold listing cannot be edited") ||
+              text.includes("listing has already been sold")
+            );
           };
 
-          // Wait up to 4.5s for Poshmark's Vue SPA to render the edit form, listing page, or genuine 404
+          // Fallback when Poshmark hides/blocks Delete Listing (e.g. active Offer to Likers / Bundle):
+          // Switch Availability -> "Not For Sale" and save so no buyer can purchase it!
+          const tryMarkPoshmarkNotForSale = async () => {
+            // Find Availability dropdown/control
+            const availTrigger =
+              document.querySelector(
+                '[data-et-name="availability"], [data-test="availability"], [data-testid*="availability" i]'
+              ) ||
+              (() => {
+                const lbl = Array.from(
+                  document.querySelectorAll("label, h2, h3, h4, p, span, div")
+                ).find((el) => {
+                  if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
+                  if (!isElementDisplayed(el)) return false;
+                  return /^availability$/i.test((el.textContent || "").trim());
+                });
+                if (!lbl) return null;
+                let box = lbl.parentElement;
+                for (let up = 0; up < 4 && box; up++) {
+                  const ctrl = box.querySelector(
+                    'select, button, [role="button"], [role="combobox"], .dropdown__selector, [class*="dropdown"]'
+                  );
+                  if (ctrl && ctrl !== lbl && isElementDisplayed(ctrl)) return ctrl;
+                  box = box.parentElement;
+                }
+                return null;
+              })();
+
+            if (!availTrigger) return false;
+
+            availTrigger.scrollIntoView({ block: "center" });
+            await sleep(200);
+
+            // Already set to Not For Sale?
+            const curAvailTxt = (availTrigger.textContent || availTrigger.value || "").trim();
+            if (/^not\s+for\s+sale$/i.test(curAvailTxt)) {
+              return true;
+            }
+
+            if (availTrigger.tagName === "SELECT") {
+              const nfsOpt = Array.from(availTrigger.options || []).find((o) =>
+                /not\s+for\s+sale/i.test(o.textContent || o.value || "")
+              );
+              if (!nfsOpt) return false;
+              availTrigger.value = nfsOpt.value;
+              availTrigger.dispatchEvent(new Event("change", { bubbles: true }));
+              await sleep(400);
+            } else {
+              availTrigger.click();
+              await sleep(500);
+              const nfsItem = Array.from(
+                document.querySelectorAll('li, button, a, [role="option"], [role="menuitem"], span, div')
+              ).find((el) => {
+                if (el.closest("#rcc-companion-hud") || !isElementDisplayed(el)) return false;
+                const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+                return /^not\s+for\s+sale$/i.test(t);
+              });
+              if (!nfsItem) return false;
+              nfsItem.click();
+              await sleep(500);
+            }
+
+            // Click Next -> Update / List to save Availability = Not For Sale
+            scrollEditPageToBottom();
+            await sleep(300);
+            const clickedNext = await clickButtonByText(
+              [/^next$/i, /^update(?:\s+listing)?$/i, /^save$/i],
+              3000
+            );
+            if (!clickedNext) return false;
+            await sleep(1000);
+            // Poshmark edit flow has a second confirmation screen ("Update" / "List This Item")
+            await clickButtonByText(
+              [/^update(?:\s+listing)?$/i, /^list(?:\s+this\s+item)?$/i, /^save$/i, /^confirm$/i],
+              3000
+            );
+
+            // Verify Poshmark saved and left /edit-listing/
+            const nfsWaitStart = Date.now();
+            while (Date.now() - nfsWaitStart < 6000) {
+              await sleep(400);
+              if (
+                !window.location.pathname.includes("/edit-listing") ||
+                hasExplicitListingSoldBanner()
+              ) {
+                return true;
+              }
+            }
+            return false;
+          };
+
+          // Wait up to 7.5s for Poshmark's Vue SPA to render the edit form, listing page, or genuine 404
           const loadStart = Date.now();
-          while (Date.now() - loadStart < 4500) {
+          while (Date.now() - loadStart < 7500) {
             if (/\/login\b|\/signin\b/i.test(window.location.pathname)) {
               await failToManualConfirm("Poshmark redirected to sign-in.");
               return;
@@ -766,7 +895,10 @@
             ) {
               break;
             }
-            await sleep(300);
+            if (Date.now() - loadStart > 2200) {
+              scrollEditPageToBottom();
+            }
+            await sleep(350);
           }
 
           // Strict alreadyGone check: ONLY when we navigated to a real 24-hex listing ID
@@ -779,7 +911,7 @@
             });
             showRccHud({
               title: `Poshmark Already Ended (${payload.sku || "SKU"})`,
-              message: "Verified listing is already deleted or sold — synced back to Command Center.",
+              message: "Verified listing is already deleted, sold, or Not For Sale — synced back to Command Center.",
               tone: "success",
             });
             if (isAutoPilot) {
@@ -790,8 +922,32 @@
             return;
           }
 
-          // If on /listing/<id> view, navigate cleanly to /edit-listing/<id>
+          // If on /listing/<id> view (or redirected off /edit-listing), check if listing is actually gone first
           if (!window.location.pathname.includes("/edit-listing")) {
+            if (realListingId) {
+              try {
+                const probe = await fetch(
+                  `https://poshmark.com/listing/${realListingId}`,
+                  { credentials: "include" }
+                );
+                if (probe.status === 404 || probe.status === 410) {
+                  await chrome.runtime.sendMessage({
+                    type: "RCC_JOB_STATUS_UPDATE",
+                    jobId: job.id,
+                    status: "completed",
+                    extra: { marketplace: "poshmark" },
+                  });
+                  if (isAutoPilot) {
+                    await sleep(1200);
+                    chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" });
+                  }
+                  sendResponse({ ok: true, delisted: true });
+                  return;
+                }
+              } catch {
+                // continue to redirect
+              }
+            }
             if (realListingId && Number(job._redirectAttempt || 0) < 2) {
               await chrome.runtime.sendMessage({
                 type: "RCC_REDIRECT_DELIST_TAB",
@@ -812,21 +968,46 @@
             }
           }
 
-          window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+          scrollEditPageToBottom();
           await sleep(800);
 
           let deleteBtn = findVisibleDeleteListingBtn();
           if (!deleteBtn) {
             const waitDelStart = Date.now();
-            while (Date.now() - waitDelStart < 3500 && !deleteBtn) {
-              window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
-              await sleep(350);
+            while (Date.now() - waitDelStart < 4500 && !deleteBtn) {
+              scrollEditPageToBottom();
+              await sleep(400);
               deleteBtn = findVisibleDeleteListingBtn();
             }
           }
 
+          // If Delete Listing is hidden/missing (common when Poshmark has an active Offer to Likers),
+          // fall back to Availability -> "Not For Sale" to immediately block double-selling!
           if (!deleteBtn) {
-            await failToManualConfirm("Could not find the Delete Listing button on this Poshmark page.");
+            const markedNotForSale = await tryMarkPoshmarkNotForSale();
+            if (markedNotForSale) {
+              await chrome.runtime.sendMessage({
+                type: "RCC_JOB_STATUS_UPDATE",
+                jobId: job.id,
+                status: "completed",
+                extra: { marketplace: "poshmark" },
+              });
+              showRccHud({
+                title: `Marked Not For Sale on Poshmark (${payload.sku || "SKU"})`,
+                message: "Delete Listing was locked (e.g. active offer), so Availability was set to Not For Sale & synced.",
+                tone: "success",
+              });
+              if (isAutoPilot) {
+                await sleep(1800);
+                chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" });
+              }
+              sendResponse({ ok: true, delisted: true });
+              return;
+            }
+
+            await failToManualConfirm(
+              `Could not find Delete Listing on Poshmark (${window.location.pathname}).`
+            );
             return;
           }
 
@@ -865,6 +1046,22 @@
           }
 
           if (!confirmBtn) {
+            // If Poshmark showed an active-offer block instead of Delete confirmation, fall back to Not For Sale!
+            const markedNotForSale = await tryMarkPoshmarkNotForSale();
+            if (markedNotForSale) {
+              await chrome.runtime.sendMessage({
+                type: "RCC_JOB_STATUS_UPDATE",
+                jobId: job.id,
+                status: "completed",
+                extra: { marketplace: "poshmark" },
+              });
+              if (isAutoPilot) {
+                await sleep(1800);
+                chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" });
+              }
+              sendResponse({ ok: true, delisted: true });
+              return;
+            }
             await failToManualConfirm(
               "Clicked Delete Listing, but Poshmark's confirmation dialog did not appear."
             );
@@ -967,6 +1164,14 @@
               } catch {
                 // keep waiting
               }
+            }
+          }
+
+          // If Poshmark blocked Delete due to an active offer, automatically mark Availability -> Not For Sale!
+          if (!verifiedDeleted && deleteBlockReason && /active offer|cannot.*delete/i.test(deleteBlockReason)) {
+            const markedNotForSale = await tryMarkPoshmarkNotForSale();
+            if (markedNotForSale) {
+              verifiedDeleted = true;
             }
           }
 

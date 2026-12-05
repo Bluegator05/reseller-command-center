@@ -7,6 +7,7 @@ import {
   Clock,
   Copy,
   Download,
+  ExternalLink,
   History,
   Loader2,
   OctagonX,
@@ -18,6 +19,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { resolveChannelJobUrl } from "@/lib/marketplace-links";
 import type { ChannelJob, JobStatusType } from "@/lib/types";
 
 interface ExtensionQueuePanelProps {
@@ -400,12 +402,12 @@ export function ExtensionQueuePanel({
                 {pendingDelistCount > 0 ? ` (${pendingDelistCount})` : ""}
               </button>
               <a
-                href="/rcc-companion-extension.zip?v=1.1.22"
-                download="rcc-companion-extension-v1.1.22.zip"
+                href="/rcc-companion-extension.zip?v=1.1.23"
+                download="rcc-companion-extension-v1.1.23.zip"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] transition shrink-0 whitespace-nowrap shadow-xs"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Extension v1.1.22 (.zip)
+                Download Extension v1.1.23 (.zip)
               </a>
             </div>
           </div>
@@ -551,6 +553,9 @@ export function ExtensionQueuePanel({
               const extId = String(p.externalListingId || "");
               const isDone = job.status === "completed";
               const isFailed = job.status === "failed";
+              const isNeedsAction =
+                job.status === "needs_user_confirm" || Boolean(job.error_message);
+              const targetLink = resolveChannelJobUrl(job);
               const canRequeue =
                 isDone &&
                 (job.marketplace === "poshmark" ||
@@ -568,12 +573,18 @@ export function ExtensionQueuePanel({
                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
                           isDone
                             ? "bg-[#ECFDF5] border border-[#A7F3D0] text-[#0F766E]"
-                            : isFailed
+                            : isFailed || isNeedsAction
                               ? "bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C]"
                               : "bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E]"
                         }`}
                       >
-                        {isDone ? "✓ Delisted" : isFailed ? "⚠ Failed" : job.status}
+                        {isDone
+                          ? "✓ Delisted"
+                          : isFailed
+                            ? "⚠ Failed"
+                            : isNeedsAction
+                              ? "⚠ Needs Action"
+                              : job.status}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase ${CHANNEL_BADGE[job.marketplace] || "bg-[#F1F1EC] text-[#14151A]"}`}
@@ -608,6 +619,17 @@ export function ExtensionQueuePanel({
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    {!isDone && (
+                      <a
+                        href={targetLink.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] hover:bg-[#DBEAFE] transition"
+                      >
+                        <span>{targetLink.label}</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
                     {canRequeue && (
                       <button
                         type="button"
@@ -634,14 +656,14 @@ export function ExtensionQueuePanel({
         )}
       </section>
 
-      {/* Needs User Confirm (Facebook Marketplace Safety Gate) */}
+      {/* Needs User Confirm (Manual Action / Delist Recovery / FB Safety Gate) */}
       {needsConfirmJobs.length > 0 && (
         <section className="bg-white border border-[#FDE68A] rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(20,21,26,0.03)]">
           <div className="px-4 py-3 border-b border-[#FDE68A] bg-[#FFFBEB] flex items-center justify-between">
             <div className="flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-[#B45309]" />
               <h3 className="text-xs font-semibold uppercase tracking-wider text-[#92400E]">
-                Awaiting Manual Publish Confirmation (needs_user_confirm)
+                Needs Manual Attention &amp; Confirmation (needs_user_confirm)
               </h3>
             </div>
             <span className="font-mono text-xs text-[#B45309]">
@@ -652,34 +674,52 @@ export function ExtensionQueuePanel({
             {needsConfirmJobs.map((job) => {
               const isBusy = busyJobId === job.id;
               const price = Number(job.payload?.suggestedPrice ?? 0);
+              const isDelist = job.action === "delist";
+              const targetLink = resolveChannelJobUrl(job);
               return (
                 <div
                   key={job.id}
                   className="p-4 flex flex-wrap items-center justify-between gap-3"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
                         className={`px-2 py-0.5 rounded text-[11px] font-semibold uppercase ${CHANNEL_BADGE[job.marketplace] || ""}`}
                       >
                         {job.marketplace}
                       </span>
+                      {isDelist && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA]">
+                          DELIST ACTION
+                        </span>
+                      )}
                       <code className="font-mono text-xs font-semibold text-[#14151A] bg-[#F1F1EC] px-1.5 py-0.5 rounded">
                         {job.item_sku || job.item_id}
                       </code>
-                      <span className="font-mono text-xs font-semibold text-[#14151A]">
-                        ${price.toFixed(2)}
-                      </span>
+                      {price > 0 && (
+                        <span className="font-mono text-xs font-semibold text-[#14151A]">
+                          ${price.toFixed(2)}
+                        </span>
+                      )}
                     </div>
                     <p className="text-sm font-medium text-[#14151A] mt-1">
                       {String(job.payload?.mappedTitle || job.item_title || "")}
                     </p>
-                    <p className="text-xs text-[#5C606B] mt-0.5">
+                    <p className="text-xs text-[#B91C1C] mt-0.5">
                       {job.error_message ||
-                        "DOM form & CDN photos injected — confirm once published on the marketplace."}
+                        "DOM form & CDN photos injected — confirm once completed on the marketplace."}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <a
+                      href={targetLink.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] hover:bg-[#DBEAFE] transition"
+                    >
+                      <span>{targetLink.label}</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
                     {onDeleteJob && (
                       <button
                         type="button"
@@ -704,13 +744,13 @@ export function ExtensionQueuePanel({
                       onClick={() => handleConfirmPublished(job)}
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#115E59] disabled:opacity-50 transition cursor-pointer"
                     >
-                    {isBusy ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    )}
-                    Confirm Published
-                  </button>
+                      {isBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      )}
+                      {isDelist ? "Mark Delisted" : "Confirm Published"}
+                    </button>
                   </div>
                 </div>
               );
@@ -745,6 +785,7 @@ export function ExtensionQueuePanel({
             {pendingJobs.map((job) => {
               const isBusy = busyJobId === job.id;
               const price = Number(job.payload?.suggestedPrice ?? 0);
+              const targetLink = resolveChannelJobUrl(job);
               return (
                 <div
                   key={job.id}
@@ -781,7 +822,18 @@ export function ExtensionQueuePanel({
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {job.action === "delist" && (
+                      <a
+                        href={targetLink.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] hover:bg-[#DBEAFE] transition"
+                      >
+                        <span>{targetLink.label}</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
                     {onDeleteJob && (
                       <button
                         type="button"
