@@ -3,6 +3,7 @@ import { simulateDemoEbaySync } from "@/lib/demo-store";
 import {
   fetchActiveEbayOffersWithMeta,
   fetchActivePromotedRates,
+  fetchEbayListingTrafficStats,
   isEbayConfigured,
   type NormalizedEbayOffer,
 } from "@/lib/ebay";
@@ -79,6 +80,8 @@ export async function POST() {
           .filter((id): id is string => Boolean(id && id.trim()))
       )
     );
+    // Fetch real 30-day Views & Impressions from eBay Sell Analytics in parallel with DB lookups
+    const trafficStatsPromise = fetchEbayListingTrafficStats(allExtIds, 30);
     for (const extChunk of chunkArray(allExtIds, 200)) {
       const { data: extRows, error: extErr } = await supabase!
         .from("marketplace_listings")
@@ -336,32 +339,60 @@ export async function POST() {
     }
 
     // 4. Batch-upsert marketplace_listings in chunks of 100
-    //    Look up existing listed_at first so offers lacking a real eBay StartTime
-    //    (e.g., Sell Inventory API offers without listingStartDate) NEVER overwrite
-    //    older items' real listed_at with `syncedAt` and push newly listed items down.
-    const existingListedAtByItemId = new Map<string, string>();
+    //    Look up existing listed_at (and views/impressions fallback) first so offers lacking
+    //    a real eBay StartTime never overwrite older listed_at, and transient Analytics API
+    //    failures never clobber previously synced views/impressions back to 0.
+    const existingListingMetaByItemId = new Map<
+      string,
+      { listedAt: string | null; viewsCount: number; impressionsCount: number }
+    >();
     const allSyncedItemIds = Array.from(new Set(offerToItemId.values()));
     for (const idChunk of chunkArray(allSyncedItemIds, 200)) {
       const { data: existingListings } = await supabase!
         .from("marketplace_listings")
-        .select("item_id, listed_at")
+        .select("item_id, listed_at, views_count, impressions_count")
         .eq("marketplace", "ebay")
         .in("item_id", idChunk);
       for (const row of existingListings ?? []) {
-        if (row.item_id && typeof row.listed_at === "string" && row.listed_at) {
-          existingListedAtByItemId.set(row.item_id as string, row.listed_at);
+        if (row.item_id) {
+          existingListingMetaByItemId.set(row.item_id as string, {
+            listedAt:
+              typeof row.listed_at === "string" && row.listed_at
+                ? row.listed_at
+                : null,
+            viewsCount: Number(row.views_count || 0) || 0,
+            impressionsCount: Number(row.impressions_count || 0) || 0,
+          });
         }
       }
     }
+
+    const trafficResult = await trafficStatsPromise;
+    let listingsWithViewsCount = 0;
 
     const listingRows = offers
       .map((offer) => {
         const itemId = offerToItemId.get(offer);
         if (!itemId) return null;
+        const prevMeta = existingListingMetaByItemId.get(itemId);
         const resolvedListedAt =
           offer.hasRealListedAt !== false
             ? offer.listedAt
-            : existingListedAtByItemId.get(itemId) || offer.listedAt;
+            : prevMeta?.listedAt || offer.listedAt;
+
+        const traffic = offer.externalListingId
+          ? trafficResult.stats.get(offer.externalListingId)
+          : undefined;
+        const resolvedViewsCount =
+          trafficResult.status === "ok"
+            ? Math.max(traffic?.views ?? 0, offer.viewsCount)
+            : Math.max(offer.viewsCount, prevMeta?.viewsCount ?? 0);
+        const resolvedImpressionsCount =
+          trafficResult.status === "ok"
+            ? Math.max(traffic?.impressions ?? 0, offer.impressionsCount)
+            : Math.max(offer.impressionsCount, prevMeta?.impressionsCount ?? 0);
+        if (resolvedViewsCount > 0) listingsWithViewsCount += 1;
+
         return {
           item_id: itemId,
           marketplace: "ebay",
@@ -370,9 +401,9 @@ export async function POST() {
           listed_price: offer.listedPrice,
           shipping_price: offer.shippingPrice,
           status: "active",
-          views_count: offer.viewsCount,
+          views_count: resolvedViewsCount,
           watchers_count: offer.watchersCount,
-          impressions_count: offer.impressionsCount,
+          impressions_count: resolvedImpressionsCount,
           promoted_ad_rate_pct:
             (offer.externalListingId
               ? promotedRates.get(offer.externalListingId)
@@ -554,6 +585,11 @@ export async function POST() {
     );
 
     const reconcileParts: string[] = [];
+    if (trafficResult.status === "ok" && listingsWithViewsCount > 0) {
+      reconcileParts.push(`synced 30d views (${listingsWithViewsCount} with views)`);
+    } else if (trafficResult.status === "missing_scope") {
+      reconcileParts.push("reconnect eBay once to grant Analytics scope for 30d Views");
+    }
     if (reconciledSoldCount > 0) {
       reconcileParts.push(
         `marked ${reconciledSoldCount} already-sold item${reconciledSoldCount === 1 ? "" : "s"} as Sold`
@@ -565,7 +601,7 @@ export async function POST() {
       );
     }
     const reconcileSuffix =
-      reconcileParts.length > 0 ? ` · ${reconcileParts.join(" & ")}` : "";
+      reconcileParts.length > 0 ? ` · ${reconcileParts.join(" · ")}` : "";
 
     const response: EbaySyncResponse = {
       mode: "live",

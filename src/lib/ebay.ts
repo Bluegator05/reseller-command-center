@@ -4380,6 +4380,202 @@ export async function fetchActivePromotedRates(): Promise<Map<string, number>> {
   return rates;
 }
 
+interface EbayTrafficReportResponse {
+  header?: {
+    dimensionKeys?: Array<{ key?: string }>;
+    metrics?: Array<{ key?: string }>;
+  };
+  records?: Array<{
+    dimensionValues?: Array<{ value?: string; applicable?: boolean }>;
+    metricValues?: Array<{ value?: number | string; applicable?: boolean }>;
+  }>;
+}
+
+function formatPacificYmd(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  })
+    .format(date)
+    .replace(/-/g, "");
+}
+
+/**
+ * Fetches real 30-day listing views (`LISTING_VIEWS_TOTAL`) and total
+ * impressions (`TOTAL_IMPRESSION_TOTAL` / `LISTING_IMPRESSION_TOTAL`) from
+ * eBay Sell Analytics `GET /sell/analytics/v1/traffic_report`.
+ * Replaces deprecated Trading API `HitCount` (which eBay now returns as 0).
+ */
+export async function fetchEbayListingTrafficStats(
+  listingIds: string[],
+  lookbackDays = 30
+): Promise<{
+  stats: Map<string, { views: number; impressions: number }>;
+  status: "ok" | "missing_scope" | "error";
+  warning?: string;
+}> {
+  const stats = new Map<string, { views: number; impressions: number }>();
+  const cleanIds = Array.from(
+    new Set(
+      listingIds
+        .map((id) => String(id || "").trim())
+        .filter((id) => /^\d{9,15}$/.test(id))
+    )
+  );
+
+  if (cleanIds.length === 0) {
+    return { stats, status: "ok" };
+  }
+
+  const batchSize = 150;
+  const batches: string[][] = [];
+  for (let i = 0; i < cleanIds.length; i += batchSize) {
+    batches.push(cleanIds.slice(i, i + batchSize));
+  }
+
+  const safeDays = Math.max(1, Math.min(90, Math.floor(lookbackDays)));
+  const buildDateRange = (endOffsetDays: number) => {
+    const endDate = new Date(Date.now() - endOffsetDays * 86_400_000);
+    const startDate = new Date(
+      endDate.getTime() - (safeDays - 1) * 86_400_000
+    );
+    return {
+      startYmd: formatPacificYmd(startDate),
+      endYmd: formatPacificYmd(endDate),
+    };
+  };
+
+  type ReportConfig = {
+    includeMarketplace: boolean;
+    metrics: string;
+    endOffsetDays: number;
+  };
+
+  const buildPath = (ids: string[], cfg: ReportConfig) => {
+    const { startYmd, endYmd } = buildDateRange(cfg.endOffsetDays);
+    const filterParts: string[] = [];
+    if (cfg.includeMarketplace) {
+      filterParts.push(`marketplace_ids:${encodeURIComponent("{EBAY_US}")}`);
+    }
+    filterParts.push(
+      `listing_ids:${encodeURIComponent(`{${ids.join("|")}}`)}`
+    );
+    filterParts.push(
+      `date_range:${encodeURIComponent(`[${startYmd}..${endYmd}]`)}`
+    );
+    return `/sell/analytics/v1/traffic_report?dimension=LISTING&filter=${filterParts.join(",")}&metric=${encodeURIComponent(cfg.metrics)}`;
+  };
+
+  const ingestReport = (res: EbayTrafficReportResponse) => {
+    const metricKeys = (res.header?.metrics ?? []).map((m) =>
+      String(m.key || "")
+    );
+    const viewsIdx = metricKeys.indexOf("LISTING_VIEWS_TOTAL");
+    const totalImpIdx = metricKeys.indexOf("TOTAL_IMPRESSION_TOTAL");
+    const listingImpIdx = metricKeys.indexOf("LISTING_IMPRESSION_TOTAL");
+    const impIdx = totalImpIdx !== -1 ? totalImpIdx : listingImpIdx;
+
+    for (const rec of res.records ?? []) {
+      const lid = String(rec.dimensionValues?.[0]?.value || "").trim();
+      if (!lid) continue;
+      const viewsRaw =
+        viewsIdx >= 0 ? rec.metricValues?.[viewsIdx]?.value : undefined;
+      const impRaw =
+        impIdx >= 0 ? rec.metricValues?.[impIdx]?.value : undefined;
+      const views = Math.max(0, Math.round(Number(viewsRaw ?? 0) || 0));
+      const impressions = Math.max(0, Math.round(Number(impRaw ?? 0) || 0));
+      stats.set(lid, { views, impressions });
+    }
+  };
+
+  const candidateConfigs: ReportConfig[] = [
+    {
+      includeMarketplace: false,
+      metrics: "LISTING_VIEWS_TOTAL,TOTAL_IMPRESSION_TOTAL",
+      endOffsetDays: 0,
+    },
+    {
+      includeMarketplace: true,
+      metrics: "LISTING_VIEWS_TOTAL,TOTAL_IMPRESSION_TOTAL",
+      endOffsetDays: 0,
+    },
+    {
+      includeMarketplace: false,
+      metrics: "LISTING_VIEWS_TOTAL,LISTING_IMPRESSION_TOTAL",
+      endOffsetDays: 1,
+    },
+    {
+      includeMarketplace: true,
+      metrics: "LISTING_VIEWS_TOTAL,LISTING_IMPRESSION_TOTAL",
+      endOffsetDays: 1,
+    },
+  ];
+
+  // Probe the first batch to lock in the working filter/metric combination
+  let winningConfig: ReportConfig | null = null;
+  let lastErrorMsg = "";
+  for (const cfg of candidateConfigs) {
+    try {
+      const firstRes = await ebayRequest<EbayTrafficReportResponse>(
+        buildPath(batches[0], cfg)
+      );
+      ingestReport(firstRes);
+      winningConfig = cfg;
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "");
+      lastErrorMsg = msg;
+      if (/\b403\b|access denied|insufficient permissions|unauthorized|scope/i.test(msg)) {
+        console.warn("[ebay] Analytics traffic_report missing OAuth scope:", msg);
+        return {
+          stats,
+          status: "missing_scope",
+          warning:
+            "Reconnect eBay once to grant Analytics permission for 30-day Views.",
+        };
+      }
+      // On 400/parameter issues, try next fallback config
+    }
+  }
+
+  if (!winningConfig) {
+    console.warn(
+      "[ebay] Could not fetch Analytics traffic_report views:",
+      lastErrorMsg
+    );
+    return {
+      stats,
+      status: "error",
+      warning: lastErrorMsg || "Could not fetch eBay 30-day traffic report.",
+    };
+  }
+
+  // Fetch remaining batches in small parallel chunks of 4
+  const remaining = batches.slice(1);
+  for (let i = 0; i < remaining.length; i += 4) {
+    const chunk = remaining.slice(i, i + 4);
+    await Promise.all(
+      chunk.map(async (batch) => {
+        try {
+          const res = await ebayRequest<EbayTrafficReportResponse>(
+            buildPath(batch, winningConfig!)
+          );
+          ingestReport(res);
+        } catch (err) {
+          console.warn(
+            "[ebay] Analytics traffic_report batch warning:",
+            err instanceof Error ? err.message : err
+          );
+        }
+      })
+    );
+  }
+
+  return { stats, status: "ok" };
+}
+
 /**
  * Promotes an active eBay listing via eBay Sell Marketing API (Promoted Listings General / CPS).
  * Automatically discovers or creates a running COST_PER_SALE campaign when
