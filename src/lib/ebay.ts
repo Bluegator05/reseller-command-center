@@ -3296,6 +3296,120 @@ export async function updateEbayOfferPrice(params: {
 }
 
 /**
+ * Updates the Custom Label (SKU) on a live eBay fixed-price listing via
+ * Trading API `ReviseFixedPriceItem`.
+ * - Works on Seller Hub / mobile app / Trading API listings (12-digit ItemID).
+ * - Gracefully detects eBay Sell Inventory API listings (where eBay locks the
+ *   SKU after publishing) and returns a clear warning without crashing.
+ */
+export async function updateEbayListingSku(params: {
+  listingId: string;
+  newSku: string;
+}): Promise<{
+  synced: boolean;
+  method: "trading" | "skipped_rest" | "error";
+  listingId: string;
+  sku: string;
+  warning?: string;
+}> {
+  const rawId = String(params.listingId || "").trim();
+  const cleanSku = String(params.newSku || "").trim();
+
+  if (!rawId || !/^\d{9,15}$/.test(rawId)) {
+    return {
+      synced: false,
+      method: "skipped_rest",
+      listingId: rawId,
+      sku: cleanSku,
+      warning:
+        "No live numeric eBay Item ID found for this listing — SKU saved locally only.",
+    };
+  }
+
+  if (!cleanSku) {
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      sku: cleanSku,
+      warning: "Custom SKU cannot be blank.",
+    };
+  }
+
+  if (cleanSku.length > 50) {
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      sku: cleanSku,
+      warning: `eBay Custom Labels are limited to 50 characters (yours is ${cleanSku.length}). Shorten it to sync to eBay.`,
+    };
+  }
+
+  const bodyXml = `<Item>
+      <ItemID>${rawId}</ItemID>
+      <SKU>${escapeXml(cleanSku)}</SKU>
+    </Item>`;
+
+  const attemptRevise = async (siteId: string) => {
+    await ebayTradingRequest("ReviseFixedPriceItem", bodyXml, siteId);
+  };
+
+  try {
+    await attemptRevise("0");
+    return {
+      synced: true,
+      method: "trading",
+      listingId: rawId,
+      sku: cleanSku,
+    };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err || "");
+
+    // Retry with the listing's actual site ID if eBay flags a site mismatch
+    if (/\bsite\b/i.test(rawMsg)) {
+      try {
+        const details = await fetchEbayItemDetails(rawId);
+        if (details?.siteId && details.siteId !== "0") {
+          await attemptRevise(details.siteId);
+          return {
+            synced: true,
+            method: "trading",
+            listingId: rawId,
+            sku: cleanSku,
+          };
+        }
+      } catch {
+        // fall through to formatted error below
+      }
+    }
+
+    if (
+      /inventory[- ]based|inventory api|21919067|not currently supported by this tool/i.test(
+        rawMsg
+      )
+    ) {
+      return {
+        synced: false,
+        method: "skipped_rest",
+        listingId: rawId,
+        sku: cleanSku,
+        warning:
+          "This eBay listing was created via Listing Studio (eBay Inventory API), where eBay locks the SKU after publishing. Next eBay Sync will restore eBay's SKU unless you use Sell Similar.",
+      };
+    }
+
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      sku: cleanSku,
+      warning: formatFriendlyEbayError(err),
+    };
+  }
+}
+
+/**
  * Executes TRUE End & Sell Similar on eBay so eBay assigns a brand-new 12-digit
  * eBay Item Number and fresh "Newly Listed" Cassini boost.
  * - For Inventory API offers: withdraw -> delete -> create fresh offer -> publish.

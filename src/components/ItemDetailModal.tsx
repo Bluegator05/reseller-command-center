@@ -861,11 +861,17 @@ function ItemDetailModalInner({
                   </label>
                   <input
                     type="text"
+                    maxLength={50}
                     value={sku}
                     onChange={(e) => setSku(e.target.value)}
                     placeholder="e.g. CAM-OLY-01"
                     className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-[#DCE1DE] bg-white text-[#171A1D] focus:outline-none focus:border-[#0F766E]"
                   />
+                  {row.external_listing_id && (
+                    <p className="mt-1 text-[10px] text-[#7A8189]">
+                      Syncs to eBay Custom Label on Save (max 50 chars)
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-[#5F666D] mb-1">

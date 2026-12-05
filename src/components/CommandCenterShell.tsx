@@ -2272,7 +2272,16 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(updates),
           });
-          const payload = (await res.json()) as { error?: string };
+          const payload = (await res.json()) as {
+            error?: string;
+            ebaySkuSync?: {
+              attempted: boolean;
+              synced: boolean;
+              listingId?: string;
+              sku?: string;
+              warning?: string;
+            };
+          };
           if (!res.ok) {
             pushToast(
               "error",
@@ -2282,11 +2291,25 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             throw new Error(payload.error || "Failed to save item");
           }
           await refreshInventory();
-          pushToast(
-            "success",
-            `Updated ${updates.sku || "Item"}`,
-            "Sourcing, COGS, SKU, and tax details saved & profit recalculated."
-          );
+          if (payload.ebaySkuSync?.synced) {
+            pushToast(
+              "success",
+              `Updated ${updates.sku || "Item"} · Synced to eBay`,
+              `Saved details and updated Custom Label (SKU) on live eBay listing #${payload.ebaySkuSync.listingId || ""}.`
+            );
+          } else if (payload.ebaySkuSync?.attempted && payload.ebaySkuSync.warning) {
+            pushToast(
+              "info",
+              `Saved ${updates.sku || "Item"} (eBay SKU unchanged)`,
+              payload.ebaySkuSync.warning
+            );
+          } else {
+            pushToast(
+              "success",
+              `Updated ${updates.sku || "Item"}`,
+              "Sourcing, COGS, SKU, and tax details saved & profit recalculated."
+            );
+          }
         }}
       />
 

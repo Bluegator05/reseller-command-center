@@ -8,7 +8,11 @@ import {
   promoteDemoDraftToActive,
   updateDemoInventoryItem,
 } from "@/lib/demo-store";
-import { isEbayConfigured, withdrawEbayOffer } from "@/lib/ebay";
+import {
+  isEbayConfigured,
+  updateEbayListingSku,
+  withdrawEbayOffer,
+} from "@/lib/ebay";
 import { deactivateEtsyListing, isEtsyConfigured } from "@/lib/etsy";
 import { loadCommandCenterData } from "@/lib/inventory-loader";
 import {
@@ -1135,8 +1139,27 @@ export async function PATCH(request: Request) {
       ];
       for (const field of allowedFields) {
         if (body[field] !== undefined) {
-          updates[field] = body[field];
+          updates[field] =
+            field === "sku" && typeof body.sku === "string"
+              ? body.sku.trim()
+              : body[field];
         }
+      }
+
+      // Check existing SKU before saving so we only call eBay when Custom SKU actually changes
+      let previousSku: string | null = null;
+      const requestedSku =
+        typeof updates.sku === "string" && updates.sku.length > 0
+          ? updates.sku
+          : null;
+      if (requestedSku) {
+        const { data: prevRow } = await supabase
+          .from("inventory_items")
+          .select("sku")
+          .eq("id", body.itemId)
+          .maybeSingle();
+        previousSku =
+          typeof prevRow?.sku === "string" ? prevRow.sku.trim() : null;
       }
 
       const { data, error } = await supabase
@@ -1149,7 +1172,50 @@ export async function PATCH(request: Request) {
       if (error) {
         return NextResponse.json({ error: error.message }, { status: 400 });
       }
-      return NextResponse.json({ mode: "live", item: data });
+
+      let ebaySkuSync:
+        | {
+            attempted: boolean;
+            synced: boolean;
+            method?: "trading" | "skipped_rest" | "error";
+            listingId?: string;
+            sku?: string;
+            warning?: string;
+          }
+        | undefined;
+
+      if (
+        requestedSku &&
+        previousSku !== null &&
+        requestedSku !== previousSku &&
+        isEbayConfigured()
+      ) {
+        const { data: ebayRows } = await supabase
+          .from("marketplace_listings")
+          .select("external_listing_id")
+          .eq("item_id", body.itemId)
+          .eq("marketplace", "ebay")
+          .eq("status", "active")
+          .order("last_synced_at", { ascending: false })
+          .limit(1);
+
+        const activeListingId = ebayRows?.[0]?.external_listing_id
+          ? String(ebayRows[0].external_listing_id).trim()
+          : "";
+
+        if (activeListingId) {
+          const result = await updateEbayListingSku({
+            listingId: activeListingId,
+            newSku: requestedSku,
+          });
+          ebaySkuSync = {
+            attempted: true,
+            ...result,
+          };
+        }
+      }
+
+      return NextResponse.json({ mode: "live", item: data, ebaySkuSync });
     }
 
     const updated = updateDemoInventoryItem(body);
