@@ -1,10 +1,11 @@
 /**
- * Depop DOM Auto-Filler & Auto-Delister Content Script (v1.1.26)
+ * Depop DOM Auto-Filler & Auto-Delister Content Script (v1.1.28)
  * Targets https://www.depop.com/products/create/, /products/edit/*, /products/*
  *
  * - Create: Uploads up to 8 photos, fills Description (headline + details + hashtags <= 1000 chars),
- *   Department/Category/Subcategory, Brand (with "Other" fallback), Condition, Size, Price,
- *   and US Depop Shipping parcel tier from weight_oz, then publishes & syncs live URL back to RCC.
+ *   clicks Depop AI Suggested Category pill (or selects Category combobox), respects Depop AI
+ *   auto-filled Brand (with fallback), selects Condition via real listbox click, selects Size &
+ *   Package size, fills Price, then publishes & syncs live URL back to RCC.
  * - Delist: Deletes the live listing (with "Mark as sold" fallback) to prevent double-selling.
  */
 (function initDepopAgent() {
@@ -25,41 +26,99 @@
     return r.width > 0 && r.height > 0;
   }
 
+  function clickElementRobust(el) {
+    if (!el) return;
+    try {
+      el.focus?.();
+    } catch {
+      // ignore
+    }
+    const opts = { bubbles: true, cancelable: true, view: window };
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+      try {
+        if (type.startsWith("pointer") && typeof PointerEvent !== "undefined") {
+          el.dispatchEvent(new PointerEvent(type, { ...opts, pointerId: 1, isPrimary: true }));
+        } else {
+          el.dispatchEvent(new MouseEvent(type, opts));
+        }
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (typeof el.click === "function") el.click();
+    } catch {
+      // ignore
+    }
+  }
+
   function mapDepopCondition(raw) {
     const c = norm(raw);
     if (/\b(brand new|new with tags|nwt|nib|sealed)\b/.test(c) || c === "new") {
       return ["brand new", "new"];
     }
     if (/\b(like new|nwot|new without tags|mint)\b/.test(c)) {
-      return ["like new", "used - excellent", "excellent"];
+      return ["like new", "used excellent", "used - excellent", "excellent"];
     }
     if (/\b(excellent)\b/.test(c)) {
-      return ["used - excellent", "like new", "used - good"];
+      return ["used excellent", "used - excellent", "like new", "used good", "used - good"];
     }
     if (/\b(fair|acceptable|worn|poor)\b/.test(c)) {
-      return ["used - fair", "fair"];
+      return ["used fair", "used - fair", "fair"];
     }
-    return ["used - good", "good", "used - excellent"];
+    return ["used good", "used - good", "used excellent", "used - excellent", "good"];
+  }
+
+  function expandSizeCandidates(rawSize) {
+    const s = String(rawSize || "").trim();
+    if (!s) return [];
+    const n = norm(s);
+    const out = [s];
+    const map = {
+      xxs: ["XXS", "Extra Extra Small"],
+      xs: ["XS", "Extra Small"],
+      s: ["S", "Small"],
+      small: ["S", "Small"],
+      m: ["M", "Medium"],
+      medium: ["M", "Medium"],
+      l: ["L", "Large"],
+      large: ["L", "Large"],
+      xl: ["XL", "Extra Large"],
+      "extra large": ["XL", "Extra Large"],
+      xxl: ["XXL", "2XL", "XX-Large"],
+      "2xl": ["XXL", "2XL"],
+      "3xl": ["XXXL", "3XL"],
+      xxxl: ["XXXL", "3XL"],
+      os: ["One size", "One Size", "OS"],
+      "one size": ["One size", "One Size", "OS"],
+    };
+    if (map[n]) out.push(...map[n]);
+    // Shoe / numeric size like "US 10.5" or "10.5 D" -> also try "10.5" and "US 10.5"
+    const numMatch = s.match(/\b(\d{1,2}(?:\.5)?)\b/);
+    if (numMatch) {
+      out.push(`US ${numMatch[1]}`, numMatch[1]);
+    }
+    return Array.from(new Set(out));
   }
 
   function inferDepopParcelTier(weightOz, titleAndCat) {
     const oz = Number(weightOz || 0);
     if (Number.isFinite(oz) && oz > 0) {
-      if (oz <= 4) return ["xxs", "under 4 oz", "4 oz"];
-      if (oz <= 8) return ["xs", "under 8 oz", "8 oz"];
-      if (oz <= 12) return ["s", "small", "under 12 oz", "12 oz"];
-      if (oz <= 16) return ["m", "medium", "under 1 lb", "1 lb"];
-      if (oz <= 32) return ["l", "large", "under 2 lb", "2 lb"];
-      return ["xl", "extra large", "under 10 lb", "10 lb"];
+      if (oz <= 4) return ["xxs", "extra extra small", "under 4 oz"];
+      if (oz <= 8) return ["xs", "extra small", "under 8 oz"];
+      if (oz <= 12) return ["small", "s", "under 12 oz"];
+      if (oz <= 16) return ["medium", "m", "under 1 lb"];
+      if (oz <= 32) return ["large", "l", "under 2 lb"];
+      return ["extra large", "xl", "under 10 lb"];
     }
     const hay = norm(titleAndCat);
     if (/\b(boot|boots|coat|parka|jacket|sneaker|shoe|shoes|jeans|denim|hoodie|sweatshirt|backpack)\b/.test(hay)) {
-      return ["l", "large", "under 2 lb", "m", "medium", "under 1 lb"];
+      return ["large", "medium", "under 2 lb", "under 1 lb"];
     }
     if (/\b(hat|cap|snapback|trucker|beanie|t shirt|tshirt|tee|shirt|tank|shorts|skirt|scarf|belt|wallet|sunglasses)\b/.test(hay)) {
-      return ["xs", "under 8 oz", "s", "small", "under 12 oz"];
+      return ["small", "extra small", "xs", "under 12 oz", "under 8 oz"];
     }
-    return ["m", "medium", "under 1 lb", "s", "small", "under 12 oz"];
+    return ["medium", "small", "under 1 lb", "under 12 oz"];
   }
 
   function buildDepopDescription(payload) {
@@ -105,24 +164,173 @@
     return body;
   }
 
-  async function selectFromDropdownOrCombobox(triggers, desiredCandidates, helpers, debugLog, fieldLabel) {
+  function isClearButton(btn) {
+    if (!btn) return false;
+    const aria = `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""} ${btn.getAttribute("data-testid") || ""}`.toLowerCase();
+    return /\b(clear|remove|reset|delete|close)\b/.test(aria);
+  }
+
+  /**
+   * Locates a Depop form control (combobox input, select, or dropdown trigger) by its visible
+   * label text (e.g. "Category", "Condition", "Brand", "Size", "Package size") with selector fallbacks.
+   */
+  function findControlByLabel(labelPatterns, fallbackSelectors = []) {
+    const labels = Array.from(document.querySelectorAll("label, span, p, div")).filter((el) => {
+      if (!isVisible(el)) return false;
+      if (el.children.length > 1) return false;
+      const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!txt || txt.length > 35) return false;
+      return labelPatterns.some((re) => re.test(txt));
+    });
+
+    for (const lbl of labels) {
+      // 1. Direct <label for="...">
+      if (lbl.tagName === "LABEL" && lbl.htmlFor) {
+        const linked = document.getElementById(lbl.htmlFor);
+        if (linked && isVisible(linked)) {
+          const container = linked.closest('[role="combobox"], div') || linked.parentElement;
+          const toggleBtn = container
+            ? Array.from(container.querySelectorAll("button")).find(
+                (b) => isVisible(b) && b !== linked && !isClearButton(b)
+              )
+            : null;
+          return { triggerEl: linked, toggleBtn, container };
+        }
+      }
+
+      // 2. Walk up 1..3 parent wrappers looking for the field's single input/select/combobox
+      let parent = lbl.parentElement;
+      for (let depth = 0; depth < 3 && parent; depth++) {
+        const controls = Array.from(
+          parent.querySelectorAll('select, input:not([type="hidden"]):not([type="file"]), [role="combobox"]')
+        ).filter(isVisible);
+        if (controls.length === 1) {
+          const triggerEl = controls[0];
+          const toggleBtn = Array.from(parent.querySelectorAll("button")).find(
+            (b) => isVisible(b) && b !== triggerEl && !isClearButton(b)
+          );
+          return { triggerEl, toggleBtn, container: parent };
+        }
+        parent = parent.parentElement;
+      }
+    }
+
+    // 3. Fallback explicit CSS selectors
+    for (const sel of fallbackSelectors) {
+      const found = Array.from(document.querySelectorAll(sel)).find(isVisible);
+      if (found) {
+        const container = found.closest('[role="combobox"], div') || found.parentElement;
+        const toggleBtn = container
+          ? Array.from(container.querySelectorAll("button")).find(
+              (b) => isVisible(b) && b !== found && !isClearButton(b)
+            )
+          : null;
+        return { triggerEl: found, toggleBtn, container };
+      }
+    }
+
+    return null;
+  }
+
+  function getControlCurrentValue(triggerEl) {
+    if (!triggerEl) return "";
+    if (triggerEl.tagName === "INPUT" || triggerEl.tagName === "TEXTAREA") {
+      return String(triggerEl.value || "").trim();
+    }
+    if (triggerEl.tagName === "SELECT") {
+      const opt = triggerEl.options?.[triggerEl.selectedIndex];
+      return String(opt?.textContent || triggerEl.value || "").trim();
+    }
+    return String(triggerEl.textContent || "").trim();
+  }
+
+  function collectOpenMenuOptions(triggerEl) {
+    const results = [];
+    const seen = new Set();
+    const pushIfValid = (el) => {
+      if (!el || seen.has(el) || !isVisible(el)) return;
+      if (el.closest("#rcc-companion-hud")) return;
+      const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!txt || txt.length > 140) return;
+      seen.add(el);
+      results.push(el);
+    };
+
+    // 1. Exact aria-controls / aria-owns listbox attached to this combobox
+    const combo = triggerEl?.closest?.('[role="combobox"]') || triggerEl;
+    const controlledIds = [
+      triggerEl?.getAttribute?.("aria-controls"),
+      triggerEl?.getAttribute?.("aria-owns"),
+      combo?.getAttribute?.("aria-controls"),
+      combo?.getAttribute?.("aria-owns"),
+    ].filter(Boolean);
+
+    for (const idList of controlledIds) {
+      for (const id of String(idList).split(/\s+/)) {
+        const menu = document.getElementById(id);
+        if (!menu || !isVisible(menu)) continue;
+        menu
+          .querySelectorAll('[role="option"], li, button, [data-testid*="option" i]')
+          .forEach(pushIfValid);
+      }
+    }
+
+    // 2. Document-wide open listbox / floating dropdown options
+    if (results.length === 0) {
+      document
+        .querySelectorAll(
+          '[role="option"], [role="menuitem"], [role="listbox"] li, [role="listbox"] button, [role="listbox"] > div, ul[id*="menu" i] li, ul[id*="listbox" i] li, [data-testid*="option" i], [data-testid*="dropdown" i] li, [data-testid*="select" i] li'
+        )
+        .forEach(pushIfValid);
+    }
+
+    return results;
+  }
+
+  function matchOptionElement(opts, candidates) {
+    for (const want of candidates) {
+      const wantNorm = norm(want);
+      if (!wantNorm) continue;
+      // Prefer exact match, then startsWith (handles Depop condition options with subtitle like "Used - Good Minor signs of wear"), then contains
+      const exact = opts.find((o) => norm(o.textContent) === wantNorm);
+      if (exact) return exact;
+      const starts = opts.find((o) => norm(o.textContent).startsWith(wantNorm));
+      if (starts) return starts;
+      const contains = opts.find((o) => norm(o.textContent).includes(wantNorm));
+      if (contains) return contains;
+    }
+    return null;
+  }
+
+  async function selectFromDropdownOrCombobox(opts, helpers, debugLog) {
+    const {
+      labelPatterns = [],
+      fallbackSelectors = [],
+      candidates: rawCandidates = [],
+      allowTypeFilter = false,
+      skipIfFilled = false,
+      fieldLabel = "Field",
+    } = opts;
     const { sleep, setNativeValue } = helpers;
-    const candidates = (Array.isArray(desiredCandidates) ? desiredCandidates : [desiredCandidates])
+    const candidates = (Array.isArray(rawCandidates) ? rawCandidates : [rawCandidates])
       .map((s) => String(s || "").trim())
       .filter(Boolean);
     if (candidates.length === 0) return false;
 
-    let triggerEl = null;
-    for (const sel of triggers) {
-      const found = Array.from(document.querySelectorAll(sel)).find(isVisible);
-      if (found) {
-        triggerEl = found;
-        break;
-      }
-    }
-    if (!triggerEl) {
-      debugLog.push(`${fieldLabel}: trigger not found`);
+    const found = findControlByLabel(labelPatterns, fallbackSelectors);
+    if (!found || !found.triggerEl) {
+      debugLog.push(`${fieldLabel}: control not found`);
       return false;
+    }
+    const { triggerEl, toggleBtn } = found;
+
+    // Skip overwriting fields that Depop's AI already populated (e.g. Brand)
+    if (skipIfFilled) {
+      const currentVal = getControlCurrentValue(triggerEl);
+      if (currentVal && !/^(select|choose|search)/i.test(currentVal)) {
+        debugLog.push(`${fieldLabel}: kept Depop auto-fill "${currentVal}"`);
+        return true;
+      }
     }
 
     // Native <select>
@@ -132,6 +340,7 @@
         const wantNorm = norm(want);
         const opt =
           options.find((o) => norm(o.textContent) === wantNorm) ||
+          options.find((o) => norm(o.textContent).startsWith(wantNorm)) ||
           options.find((o) => norm(o.textContent).includes(wantNorm));
         if (opt) {
           triggerEl.value = opt.value;
@@ -141,54 +350,153 @@
           return true;
         }
       }
+      debugLog.push(`${fieldLabel}: <select> had no match for [${candidates.join(", ")}]`);
       return false;
     }
 
     triggerEl.scrollIntoView({ block: "center" });
-    await sleep(150);
-    triggerEl.click();
+    await sleep(160);
+
+    // 1. Open dropdown WITHOUT typing raw text first (typing into non-searchable selects like Condition breaks validation!)
+    clickElementRobust(triggerEl);
     await sleep(350);
 
-    // If combobox input, type primary candidate to filter options
-    if (triggerEl.tagName === "INPUT" && !triggerEl.readOnly) {
-      setNativeValue(triggerEl, candidates[0]);
-      await sleep(500);
+    let menuOpts = collectOpenMenuOptions(triggerEl);
+    if (menuOpts.length === 0 && toggleBtn) {
+      clickElementRobust(toggleBtn);
+      await sleep(350);
+      menuOpts = collectOpenMenuOptions(triggerEl);
+    }
+    if (menuOpts.length === 0) {
+      triggerEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      await sleep(350);
+      menuOpts = collectOpenMenuOptions(triggerEl);
     }
 
-    const pickOption = () => {
-      const opts = Array.from(
-        document.querySelectorAll(
-          '[role="option"], [role="menuitem"], [role="listbox"] li, [data-testid*="option" i], [data-testid*="menu" i] button, ul[role="menu"] li, div[role="dialog"] button'
-        )
-      ).filter(isVisible);
+    // 2. Try matching from already-open menu options
+    let hit = matchOptionElement(menuOpts, candidates);
 
-      for (const want of candidates) {
-        const wantNorm = norm(want);
-        if (!wantNorm) continue;
-        const exact = opts.find((o) => norm(o.textContent) === wantNorm);
-        if (exact) return exact;
-        const starts = opts.find((o) => norm(o.textContent).startsWith(wantNorm));
-        if (starts) return starts;
-        const contains = opts.find((o) => norm(o.textContent).includes(wantNorm));
-        if (contains) return contains;
+    // 3. Only if nothing matched AND field supports search filtering (Brand / Category), type to filter
+    if (!hit && allowTypeFilter && triggerEl.tagName === "INPUT" && !triggerEl.readOnly) {
+      for (const query of candidates.slice(0, 3)) {
+        setNativeValue(triggerEl, query);
+        await sleep(550);
+        menuOpts = collectOpenMenuOptions(triggerEl);
+        hit = matchOptionElement(menuOpts, [query, ...candidates]);
+        if (hit) break;
       }
-      return null;
-    };
+    }
 
-    const hit = pickOption();
     if (hit) {
       hit.scrollIntoView({ block: "center" });
       await sleep(120);
-      hit.click();
-      await sleep(400);
-      debugLog.push(`${fieldLabel}: clicked "${(hit.textContent || "").trim().slice(0, 40)}"`);
+      clickElementRobust(hit);
+      await sleep(450);
+      debugLog.push(
+        `${fieldLabel}: selected "${(hit.textContent || "").replace(/\s+/g, " ").trim().slice(0, 48)}"`
+      );
       return true;
     }
 
-    // Close open popover cleanly if no match
+    // Close open popover cleanly & clear any unmatched filter text so we don't leave invalid input
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await sleep(150);
-    debugLog.push(`${fieldLabel}: no option matched [${candidates.join(", ")}]`);
+    debugLog.push(
+      `${fieldLabel}: no match among ${menuOpts.length} opts for [${candidates.slice(0, 4).join(", ")}]`
+    );
+    return false;
+  }
+
+  /**
+   * Depop's AI generates "Suggested" category pills (e.g. "+ Men / T-shirts", "+ Women / T-shirts")
+   * right below the Category input once photos & description are entered. Clicking the best-scoring
+   * Suggested pill sets Depop's exact internal Category ID in 1 click!
+   */
+  async function tryClickSuggestedCategoryPill(payload, helpers, debugLog) {
+    const { sleep } = helpers;
+    const sc = payload.structuredCategory || {};
+    const deptNorm = norm(sc.department || "");
+    const catNorm = norm(sc.category || "");
+    const subcatNorm = norm(sc.subcategory || "");
+    const titleNorm = norm(payload.mappedTitle || payload.title || "");
+
+    const wantMen = /\b(men|mens|menswear|male)\b/.test(`${deptNorm} ${titleNorm}`);
+    const wantWomen = /\b(women|womens|womenswear|ladies|female)\b/.test(`${deptNorm} ${titleNorm}`);
+    const wantKids = /\b(kid|kids|youth|boys|girls|toddler|baby)\b/.test(`${deptNorm} ${titleNorm}`);
+
+    const targetTokens = new Set(
+      `${catNorm} ${subcatNorm} ${titleNorm}`
+        .split(/\s+/)
+        .filter((w) => w.length >= 3)
+    );
+
+    // Poll up to ~3.2s for Depop's AI "Suggested" pills to render after Description is entered
+    let pills = [];
+    for (let attempt = 0; attempt < 8; attempt++) {
+      pills = Array.from(document.querySelectorAll('button, [role="button"]')).filter((btn) => {
+        if (!isVisible(btn) || btn.disabled) return false;
+        const txt = (btn.textContent || "").replace(/\s+/g, " ").trim();
+        return /^\+?\s*(?:men|women|kids|menswear|womenswear|home|art|beauty|other)\s*\/\s*.+/i.test(
+          txt
+        );
+      });
+      if (pills.length > 0) break;
+      await sleep(400);
+    }
+
+    if (pills.length === 0) {
+      debugLog.push("Category: no Depop AI Suggested pills appeared");
+      return false;
+    }
+
+    let bestPill = null;
+    let bestScore = -999;
+
+    pills.forEach((pill, idx) => {
+      const txt = (pill.textContent || "").replace(/\s+/g, " ").trim();
+      const pNorm = norm(txt);
+      // Slight tie-breaker favoring Depop's #1 AI suggestion
+      let score = (pills.length - idx) * 0.25;
+
+      const isPillMen = /\b(men|menswear)\b/.test(pNorm) && !/\b(women|womenswear)\b/.test(pNorm);
+      const isPillWomen = /\b(women|womenswear)\b/.test(pNorm);
+      const isPillKids = /\b(kids|youth)\b/.test(pNorm);
+
+      if (wantMen && isPillMen) score += 6;
+      if (wantMen && isPillWomen) score -= 5;
+      if (wantWomen && isPillWomen) score += 6;
+      if (wantWomen && isPillMen) score -= 5;
+      if (wantKids && isPillKids) score += 6;
+
+      for (const tok of pNorm.split(/\s+/)) {
+        if (tok.length < 3) continue;
+        if (targetTokens.has(tok) || targetTokens.has(tok.replace(/s$/, ""))) {
+          score += 3;
+        }
+        // Handle "t shirts" / "tshirts" vs "t-shirt" / "tee"
+        if (
+          (tok === "shirts" || tok === "shirt") &&
+          /\b(t shirt|tshirt|tee|shirt|polo)\b/.test(titleNorm)
+        ) {
+          score += 2;
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestPill = pill;
+      }
+    });
+
+    if (bestPill) {
+      const label = (bestPill.textContent || "").replace(/\s+/g, " ").trim();
+      bestPill.scrollIntoView({ block: "center" });
+      await sleep(150);
+      clickElementRobust(bestPill);
+      await sleep(750);
+      debugLog.push(`Category: clicked Suggested pill "${label}" (score=${bestScore.toFixed(1)})`);
+      return true;
+    }
     return false;
   }
 
@@ -433,134 +741,170 @@
           debugLog.push("Description textarea not found");
         }
 
-        // 3. Category (Department -> Category -> Subcategory)
+        // 3. Category: prefer Depop's AI "Suggested" pills first (e.g. "+ Men / T-shirts"),
+        //    then fall back to the Category combobox if no Suggested pills appeared.
         const sc = payload.structuredCategory || {};
         const dept = sc.department || "";
         const cat = sc.category || "";
         const subcat = sc.subcategory || "";
 
-        if (cat || dept) {
-          await selectFromDropdownOrCombobox(
-            [
-              '[data-testid*="category" i] input',
-              '[data-testid*="category" i] button',
-              'input[name*="category" i]',
-              'select[name*="category" i]',
-              'button[aria-label*="category" i]',
-              'input[placeholder*="category" i]',
-            ],
-            [subcat, cat, dept].filter(Boolean),
-            helpers,
-            debugLog,
-            "Category"
-          );
-          // Cascading subcategory/group dropdown if Depop splits them
-          if (subcat) {
-            await selectFromDropdownOrCombobox(
-              [
-                '[data-testid*="subcategory" i] input',
-                '[data-testid*="subcategory" i] button',
-                'select[name*="subcategory" i]',
-                'input[placeholder*="subcategory" i]',
+        const depopDept = /women/i.test(dept)
+          ? "Women"
+          : /kid/i.test(dept)
+            ? "Kids"
+            : /men/i.test(dept)
+              ? "Men"
+              : "";
+
+        let categorySelected = await tryClickSuggestedCategoryPill(payload, helpers, debugLog);
+
+        if (!categorySelected && (cat || dept || subcat)) {
+          const comboCandidates = [
+            depopDept && subcat ? `${depopDept} / ${subcat}` : "",
+            depopDept && cat ? `${depopDept} / ${cat}` : "",
+            subcat,
+            cat,
+            depopDept,
+            dept,
+          ].filter(Boolean);
+
+          categorySelected = await selectFromDropdownOrCombobox(
+            {
+              labelPatterns: [/^category$/i],
+              fallbackSelectors: [
+                '[data-testid*="category" i] input',
+                '[data-testid*="category" i] button',
+                'input[name*="category" i]',
+                'select[name*="category" i]',
+                'button[aria-label*="category" i]',
+                'input[placeholder*="category" i]',
               ],
-              [subcat, cat],
-              helpers,
-              debugLog,
-              "Subcategory"
-            );
+              candidates: comboCandidates,
+              allowTypeFilter: true,
+              fieldLabel: "Category",
+            },
+            helpers,
+            debugLog
+          );
+          if (categorySelected) {
+            await sleep(700);
           }
         }
 
-        // 4. Brand (fallback to "Other" if unrecognized)
+        // 4. Brand (keep Depop's AI auto-filled brand if already populated, otherwise select Brand or "Other")
         const brandVal = String(payload.brand || "").trim();
         const brandMatched = await selectFromDropdownOrCombobox(
-          [
-            '[data-testid*="brand" i] input',
-            '[data-testid*="brand" i] button',
-            'input[name*="brand" i]',
-            'select[name*="brand" i]',
-            'input[placeholder*="brand" i]',
-            'button[aria-label*="brand" i]',
-          ],
-          brandVal ? [brandVal, "Other"] : ["Other", "Unbranded"],
+          {
+            labelPatterns: [/^brand$/i],
+            fallbackSelectors: [
+              '[data-testid*="brand" i] input',
+              '[data-testid*="brand" i] button',
+              'input[name*="brand" i]',
+              'select[name*="brand" i]',
+              'input[placeholder*="brand" i]',
+              'button[aria-label*="brand" i]',
+            ],
+            candidates: brandVal ? [brandVal, "Other"] : ["Other", "Unbranded"],
+            allowTypeFilter: true,
+            skipIfFilled: true,
+            fieldLabel: "Brand",
+          },
           helpers,
-          debugLog,
-          "Brand"
+          debugLog
         );
         if (!brandMatched) {
           debugLog.push(`Brand fallback skipped (${brandVal || "none"})`);
         }
 
-        // 5. Condition
+        // 5. Condition (NEVER type raw text — open listbox cleanly & click real option)
         const condCandidates = mapDepopCondition(sc.conditionLabel || payload.condition);
         await selectFromDropdownOrCombobox(
-          [
-            '[data-testid*="condition" i] input',
-            '[data-testid*="condition" i] button',
-            'select[name*="condition" i]',
-            'input[name*="condition" i]',
-            'button[aria-label*="condition" i]',
-            'input[placeholder*="condition" i]',
-          ],
-          condCandidates,
+          {
+            labelPatterns: [/^condition$/i],
+            fallbackSelectors: [
+              '[data-testid*="condition" i] input',
+              '[data-testid*="condition" i] button',
+              'select[name*="condition" i]',
+              'input[name*="condition" i]',
+              'button[aria-label*="condition" i]',
+              'input[placeholder*="condition" i]',
+            ],
+            candidates: condCandidates,
+            allowTypeFilter: false,
+            fieldLabel: "Condition",
+          },
           helpers,
-          debugLog,
-          "Condition"
+          debugLog
         );
 
-        // 6. Size (if dropdown is visible for this category)
-        const sizeVal = String(sc.sizeLabel || payload.sizeLabel || "").trim();
+        // 6. Size (mounts dynamically right after Category is chosen)
+        const rawSize = String(sc.sizeLabel || payload.sizeLabel || "").trim();
+        const sizeCandidates = rawSize
+          ? [...expandSizeCandidates(rawSize), "One Size", "OS"]
+          : ["One Size", "OS", "One size"];
         await selectFromDropdownOrCombobox(
-          [
-            '[data-testid*="size" i] input',
-            '[data-testid*="size" i] button',
-            'select[name*="size" i]',
-            'input[name*="size" i]',
-            'button[aria-label*="size" i]',
-            'input[placeholder*="size" i]',
-          ],
-          sizeVal ? [sizeVal, "One Size", "OS", "Free size"] : ["One Size", "OS"],
+          {
+            labelPatterns: [/^size$/i],
+            fallbackSelectors: [
+              '[data-testid*="size" i] input',
+              '[data-testid*="size" i] button',
+              'select[name*="size" i]',
+              'input[name*="size" i]',
+              'button[aria-label*="size" i]',
+              'input[placeholder*="size" i]',
+            ],
+            candidates: sizeCandidates,
+            allowTypeFilter: false,
+            skipIfFilled: true,
+            fieldLabel: "Size",
+          },
           helpers,
-          debugLog,
-          "Size"
+          debugLog
         );
 
-        // 7. Shipping parcel size (US Depop Shipping prepaid USPS tier)
+        // 7. Shipping package size (US Depop Shipping prepaid USPS tier)
         const parcelCandidates = inferDepopParcelTier(
           payload.weightOz,
           `${payload.mappedTitle || ""} ${cat} ${subcat}`
         );
         // Ensure "Depop Shipping" radio/tab is selected if present
         await clickButtonByText([/^depop shipping$/i, /ship with depop/i], helpers);
-        await selectFromDropdownOrCombobox(
-          [
-            '[data-testid*="parcel" i] button',
-            '[data-testid*="shipping" i] select',
-            'select[name*="parcel" i]',
-            'select[name*="shipping" i]',
-            'button[aria-label*="parcel" i]',
-            'button[aria-label*="package size" i]',
-          ],
-          parcelCandidates,
+        const parcelSelected = await selectFromDropdownOrCombobox(
+          {
+            labelPatterns: [/^package size$/i, /^parcel size$/i, /^shipping size$/i],
+            fallbackSelectors: [
+              '[data-testid*="parcel" i] button',
+              '[data-testid*="parcel" i] select',
+              '[data-testid*="shipping" i] select',
+              'select[name*="parcel" i]',
+              'select[name*="shipping" i]',
+              'button[aria-label*="parcel" i]',
+              'button[aria-label*="package size" i]',
+            ],
+            candidates: parcelCandidates,
+            allowTypeFilter: false,
+            fieldLabel: "Package Size",
+          },
           helpers,
-          debugLog,
-          "Parcel Size"
+          debugLog
         );
-        // Also try clicking parcel size radio cards if Depop renders radio buttons instead of a select
-        const parcelRadios = Array.from(
-          document.querySelectorAll('label, [role="radio"], button')
-        ).filter(isVisible);
-        for (const cand of parcelCandidates) {
-          const hit = parcelRadios.find((el) => {
-            const txt = norm(el.textContent);
-            return txt.length <= 45 && (txt === cand || txt.includes(cand));
-          });
-          if (hit) {
-            hit.scrollIntoView({ block: "center" });
-            hit.click();
-            debugLog.push(`Parcel radio clicked: "${(hit.textContent || "").trim().slice(0, 32)}"`);
-            await sleep(300);
-            break;
+        if (!parcelSelected) {
+          // Fallback: click parcel size radio cards if Depop renders radio buttons instead of a select
+          const parcelRadios = Array.from(
+            document.querySelectorAll('label, [role="radio"], button')
+          ).filter(isVisible);
+          for (const cand of parcelCandidates) {
+            const hit = parcelRadios.find((el) => {
+              const txt = norm(el.textContent);
+              return txt.length <= 45 && (txt === cand || txt.includes(cand));
+            });
+            if (hit) {
+              hit.scrollIntoView({ block: "center" });
+              clickElementRobust(hit);
+              debugLog.push(`Parcel radio clicked: "${(hit.textContent || "").trim().slice(0, 32)}"`);
+              await sleep(300);
+              break;
+            }
           }
         }
 
@@ -673,7 +1017,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.26 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.28 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {
