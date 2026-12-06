@@ -61,11 +61,11 @@
   }
 
   /**
-   * Pads non-square images onto a crisp 1:1 white square canvas (up to 1600x1600)
-   * so Poshmark's mandatory 1:1 cropper never chops off the top/bottom or sides of an item.
-   * Already-square images (within 1.5%) are returned untouched.
+   * Fits photos onto a crisp 1:1 pure-white square canvas (up to 1600x1600) with a
+   * subtle breathing margin so Poshmark, Mercari, Depop, and Facebook Marketplace
+   * never zoom in or crop off the top, bottom, or sides of an item.
    */
-  async function padBlobToSquare(blob, maxSize = 1600) {
+  async function padBlobToSquare(blob, maxSize = 1600, marginRatio = 0.04) {
     let bmp = null;
     let objectUrl = null;
     try {
@@ -74,11 +74,17 @@
       let h = 0;
 
       if (typeof createImageBitmap === "function") {
-        bmp = await createImageBitmap(blob);
-        source = bmp;
-        w = bmp.width;
-        h = bmp.height;
-      } else {
+        try {
+          bmp = await createImageBitmap(blob);
+          source = bmp;
+          w = bmp.width;
+          h = bmp.height;
+        } catch {
+          bmp = null;
+        }
+      }
+
+      if (!source || !w || !h) {
         objectUrl = URL.createObjectURL(blob);
         const img = await new Promise((resolve, reject) => {
           const el = new Image();
@@ -93,12 +99,17 @@
 
       if (!w || !h) return blob;
       const maxDim = Math.max(w, h);
-      if (Math.abs(w - h) / maxDim <= 0.015) {
-        return blob; // Already square — preserve original bytes untouched
+      const aspectDiff = Math.abs(w - h) / maxDim;
+
+      // Always fit non-square photos into 1:1; for already-square photos only skip if no margin requested
+      if (aspectDiff <= 0.015 && marginRatio <= 0) {
+        return blob;
       }
 
-      const size = Math.min(maxSize, maxDim);
-      const scale = size / maxDim;
+      const size = Math.min(maxSize, Math.max(800, maxDim));
+      const padPx = Math.round(size * Math.max(0, Math.min(0.12, marginRatio)));
+      const innerMax = Math.max(100, size - padPx * 2);
+      const scale = innerMax / maxDim;
       const drawW = Math.round(w * scale);
       const drawH = Math.round(h * scale);
       const offsetX = Math.round((size - drawW) / 2);
@@ -139,14 +150,17 @@
   /**
    * Downloads master CDN images through the MV3 background service worker
    * (bypassing page CORS) and injects them into a file input via DataTransfer.
-   * Pass `{ squarePad: true }` for Poshmark so non-square photos are fitted into 1:1 squares without cropping.
+   * Defaults `squarePad: true` so Poshmark, Mercari, Depop & Facebook Marketplace
+   * never zoom in or crop rectangular photos (pass `{ squarePad: false }` to disable).
    */
   async function injectImageBlobs(fileInput, imageUrls, maxPhotos = 16, options = {}) {
     if (!fileInput || !Array.isArray(imageUrls) || imageUrls.length === 0) {
       return 0;
     }
 
-    const squarePad = Boolean(options && options.squarePad);
+    const squarePad = options?.squarePad !== false;
+    const marginRatio =
+      typeof options?.marginRatio === "number" ? options.marginRatio : 0.04;
     const dt = new DataTransfer();
     let count = 0;
 
@@ -167,7 +181,7 @@
         const origMime = res.mimeType || "image/jpeg";
         let finalBlob = new Blob([bytes], { type: origMime });
         if (squarePad) {
-          finalBlob = await padBlobToSquare(finalBlob, 1600);
+          finalBlob = await padBlobToSquare(finalBlob, 1600, marginRatio);
         }
         const mime = finalBlob.type || origMime;
         const ext = mime.includes("png")

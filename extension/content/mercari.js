@@ -1743,7 +1743,8 @@
         const uploadedCount = await injectImageBlobs(
           fileInput,
           payload.imageUrls || [],
-          12
+          12,
+          { squarePad: true }
         );
 
         // 2. Fill Title (<=80) & Description (<=1000)

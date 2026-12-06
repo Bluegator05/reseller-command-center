@@ -714,7 +714,9 @@
         );
         let photoCount = 0;
         if (fileInput && Array.isArray(payload.imageUrls) && payload.imageUrls.length > 0) {
-          photoCount = await injectImageBlobs(fileInput, payload.imageUrls, 8);
+          photoCount = await injectImageBlobs(fileInput, payload.imageUrls, 8, {
+            squarePad: true,
+          });
           debugLog.push(`Photos uploaded: ${photoCount}/${Math.min(payload.imageUrls.length, 8)}`);
           await sleep(1800);
         } else {

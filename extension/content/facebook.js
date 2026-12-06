@@ -32,7 +32,9 @@
         });
 
         const fileInput = await waitForSelector('input[type="file"][accept*="image"]', 4000);
-        const uploadedCount = await injectImageBlobs(fileInput, payload.imageUrls || [], 10);
+        const uploadedCount = await injectImageBlobs(fileInput, payload.imageUrls || [], 10, {
+          squarePad: true,
+        });
 
         const titleInput = await waitForSelector([
           'label[aria-label="Title"] input',
