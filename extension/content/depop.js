@@ -1013,20 +1013,59 @@
         const markPublishedNow = async (pub) => {
           if (syncedCompletion) return;
           syncedCompletion = true;
+
+          let finalUrl = pub.url;
+          let finalSlug = pub.slug || extractDepopSlugFromUrl(finalUrl);
+
+          // If Depop landed on "Done - Depop" without an inline /products/<slug> anchor yet,
+          // wait briefly & query the seller's shop feed so Command Center always gets the DIRECT item link!
+          if (!finalSlug) {
+            for (let tryResolve = 0; tryResolve < 2 && !finalSlug; tryResolve++) {
+              await sleep(tryResolve === 0 ? 1100 : 1600);
+              const domLink = Array.from(document.querySelectorAll('a[href*="/products/"]')).find(
+                (a) => Boolean(extractDepopSlugFromUrl(a.getAttribute("href") || ""))
+              );
+              const domSlug = domLink
+                ? extractDepopSlugFromUrl(domLink.getAttribute("href") || "")
+                : null;
+              if (domSlug) {
+                finalSlug = domSlug;
+                finalUrl = `https://www.depop.com/products/${domSlug}/`;
+                break;
+              }
+              try {
+                const resolved = await chrome.runtime.sendMessage({
+                  type: "RCC_RESOLVE_LATEST_DEPOP_PRODUCT",
+                  title: payload.mappedTitle || payload.title || "",
+                  price: priceNum,
+                });
+                if (resolved?.ok && resolved.slug && resolved.url) {
+                  finalSlug = resolved.slug;
+                  finalUrl = resolved.url;
+                  break;
+                }
+              } catch {
+                // retry once
+              }
+            }
+          }
+
           await chrome.runtime.sendMessage({
             type: "RCC_JOB_STATUS_UPDATE",
             jobId: job.id,
             status: "completed",
             extra: {
               marketplace: "depop",
-              externalUrl: pub.url,
-              externalListingId: pub.slug || undefined,
+              externalUrl: finalUrl,
+              externalListingId: finalSlug || undefined,
               listedPrice: priceNum,
             },
           });
           showRccHud({
             title: "Depop Published!",
-            message: "Live Depop listing synced back to Command Center.",
+            message: finalSlug
+              ? `Synced direct Depop link (/products/${finalSlug.slice(0, 26)}…) to Command Center.`
+              : "Live Depop listing synced back to Command Center.",
             tone: "success",
           });
         };

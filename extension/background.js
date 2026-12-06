@@ -32,6 +32,7 @@ const DEFAULT_CONFIG = {
   autoPilotSaveDraft: true, // Auto-click Save Draft on Poshmark & Mercari so drafts appear on iPhone
   autoSyncMarketplaces: true, // Auto-sync eBay (2h) + Poshmark/Mercari/Depop (4h) while Auto-Pilot is ON (FB stays manual)
   poshmarkClosetUrl: "", // Auto-detected from logged-in Poshmark session on Mac Mini
+  depopShopUrl: "", // Auto-detected from logged-in Depop session (e.g. https://www.depop.com/cb5starsales/)
 };
 
 let autoPilotBusy = false;
@@ -879,7 +880,12 @@ async function scrapeActiveListingsFromDom(marketplace) {
             !/^\$[\d,.]+$/.test(s) &&
             !/^(edit|delete|boost|mark as sold|copy|share|active)$/i.test(s)
         );
-      const slugTitle = slug.replace(/[-_]+/g, " ").trim();
+      const shopHandlePrefix = (window.location.pathname.match(/^\/([a-z0-9._-]{2,})\/?$/i)?.[1] || "").toLowerCase();
+      const strippedSlug =
+        shopHandlePrefix && slug.toLowerCase().startsWith(`${shopHandlePrefix}-`)
+          ? slug.slice(shopHandlePrefix.length + 1)
+          : slug;
+      const slugTitle = strippedSlug.replace(/[-_]+/g, " ").trim();
       const cleanTitle = (lines[0] || imgAlt || slugTitle)
         .replace(/\s+/g, " ")
         .trim()
@@ -1127,18 +1133,33 @@ async function scanActiveTabAndImport() {
       const normalizedCloset = `https://poshmark.com/closet/${closetMatch[1]}`;
       await saveConfig({ poshmarkClosetUrl: normalizedCloset });
     }
+  } else if (marketplace === "depop") {
+    const depopHandle = extractDepopHandleFromUrl(tab.url);
+    if (depopHandle) {
+      await saveConfig({ depopShopUrl: `https://www.depop.com/${depopHandle}/` });
+    }
   }
 
-  const injected = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    func: scrapeActiveListingsFromDom,
-    args: [marketplace],
-  });
+  let listings = [];
+  if (marketplace === "depop") {
+    const handle = extractDepopHandleFromUrl(tab.url) || (await resolveDepopShopHandle());
+    if (handle) {
+      listings = await fetchDepopShopProductsViaApi(handle, 100);
+    }
+  }
 
-  const listings = injected?.[0]?.result || [];
+  if (listings.length === 0) {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: scrapeActiveListingsFromDom,
+      args: [marketplace],
+    });
+    listings = injected?.[0]?.result || [];
+  }
+
   if (listings.length === 0) {
     throw new Error(
-      `No active ${marketplace} listings detected on this page. Make sure you are on your Closet / Active Listings page and scroll down to load items.`
+      `No active ${marketplace} listings detected on this page. Make sure you are on your Closet / Active Listings / Depop Shop page and scroll down to load items.`
     );
   }
 
@@ -1398,10 +1419,279 @@ async function syncEbayActiveListings() {
   };
 }
 
+const DEPOP_RESERVED_PATHS = new Set([
+  "login", "signin", "signup", "search", "category", "bag", "cart", "checkout",
+  "messages", "settings", "help", "about", "sell", "selling", "sellinghub",
+  "products", "drafts", "offers", "receipt", "api", "explore", "brands", "kids",
+  "menswear", "womenswear", "sale", "gifts", "sports", "trending", "likes",
+]);
+
+function extractDepopHandleFromUrl(urlStr) {
+  try {
+    const u = new URL(String(urlStr || ""));
+    if (!/depop\.com$/i.test(u.hostname)) return null;
+    const m = u.pathname.match(/^\/([a-z0-9._-]{2,35})\/?$/i);
+    if (!m?.[1]) return null;
+    const handle = m[1].toLowerCase();
+    if (DEPOP_RESERVED_PATHS.has(handle)) return null;
+    return handle;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveDepopShopHandle() {
+  const cfg = await getConfig();
+  const savedHandle = extractDepopHandleFromUrl(cfg.depopShopUrl);
+  if (savedHandle) return savedHandle;
+
+  // 1. Check any open Depop shop tab (e.g. https://www.depop.com/cb5starsales/)
+  try {
+    const depopTabs = await chrome.tabs.query({
+      url: ["https://www.depop.com/*", "https://depop.com/*"],
+    });
+    for (const t of depopTabs) {
+      const h = extractDepopHandleFromUrl(t.url);
+      if (h) {
+        await saveConfig({ depopShopUrl: `https://www.depop.com/${h}/` });
+        return h;
+      }
+    }
+    // Also inspect any open Depop tab DOM for the logged-in user's shop profile link
+    for (const t of depopTabs) {
+      if (!t.id) continue;
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId: t.id },
+          func: () => {
+            const reserved = new Set([
+              "login", "signin", "signup", "search", "category", "bag", "cart", "checkout",
+              "messages", "settings", "help", "about", "sell", "selling", "sellinghub",
+              "products", "drafts", "offers", "receipt", "api", "explore", "brands", "kids",
+              "menswear", "womenswear", "sale", "gifts", "sports", "trending", "likes",
+            ]);
+            // Look in header/nav for profile avatar link
+            const anchors = Array.from(
+              document.querySelectorAll('header a[href^="/"], nav a[href^="/"], a[data-testid*="profile" i], a[aria-label*="profile" i]')
+            );
+            for (const a of anchors) {
+              const href = (a.getAttribute("href") || "").split("?")[0];
+              const m = href.match(/^\/([a-z0-9._-]{2,35})\/?$/i);
+              if (m?.[1] && !reserved.has(m[1].toLowerCase())) {
+                return m[1].toLowerCase();
+              }
+            }
+            // Check Next.js __NEXT_DATA__ for authenticated user username
+            const nextEl = document.getElementById("__NEXT_DATA__");
+            if (nextEl?.textContent) {
+              const um = nextEl.textContent.match(/"username"\s*:\s*"([a-z0-9._-]{2,35})"/i);
+              if (um?.[1] && !reserved.has(um[1].toLowerCase())) {
+                return um[1].toLowerCase();
+              }
+            }
+            return null;
+          },
+        });
+        const handle = res?.[0]?.result;
+        if (handle) {
+          await saveConfig({ depopShopUrl: `https://www.depop.com/${handle}/` });
+          return handle;
+        }
+      } catch {
+        // continue
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Try Depop authenticated user API endpoints directly with session cookies
+  for (const meUrl of [
+    "https://webapi.depop.com/api/v2/users/me/",
+    "https://www.depop.com/api/v1/auth/me/",
+  ]) {
+    try {
+      const r = await fetch(meUrl, { credentials: "include" });
+      if (!r.ok) continue;
+      const j = await r.json();
+      const raw = j?.username || j?.user?.username || j?.data?.username || "";
+      const clean = String(raw || "").trim().toLowerCase();
+      if (clean && !DEPOP_RESERVED_PATHS.has(clean)) {
+        await saveConfig({ depopShopUrl: `https://www.depop.com/${clean}/` });
+        return clean;
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  return null;
+}
+
 /**
- * Quietly opens a background tab to Poshmark Closet or Mercari Active Listings,
- * runs `scrapeActiveListingsFromDom`, syncs to `/api/extension/import-listings`,
- * and closes the temporary background tab when done.
+ * Fetches active Depop products directly from Depop's Shop API (returns full description,
+ * exact slug, direct /products/<slug>/ URL, price, and primary photo with zero background tabs!).
+ */
+async function fetchDepopShopProductsViaApi(handle, limit = 100) {
+  if (!handle) return [];
+  const urls = [
+    `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(handle)}/products/?limit=${limit}&lang=en`,
+    `https://webapi.depop.com/api/v2/shop/${encodeURIComponent(handle)}/products/?limit=${limit}&lang=en`,
+  ];
+
+  for (const apiUrl of urls) {
+    try {
+      const res = await fetch(apiUrl, { credentials: "include" });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const rawList = Array.isArray(data?.products)
+        ? data.products
+        : Array.isArray(data?.items)
+          ? data.items
+          : [];
+      if (rawList.length === 0) continue;
+
+      const out = [];
+      const seen = new Set();
+      for (const p of rawList) {
+        const statusStr = String(p?.status || "").toUpperCase();
+        if (statusStr === "SOLD" || statusStr === "DELETED" || p?.isSold === true) continue;
+        const slug = String(p?.slug || "").trim().replace(/^\/+|\/+$/g, "");
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+
+        const desc = String(p?.description || "").trim();
+        const firstLine = desc
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .find((s) => s.length >= 3);
+        const strippedSlug = slug.toLowerCase().startsWith(`${handle.toLowerCase()}-`)
+          ? slug.slice(handle.length + 1)
+          : slug;
+        const cleanTitle = (firstLine || strippedSlug.replace(/[-_]+/g, " "))
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 120);
+
+        const rawPrice =
+          Number(p?.price?.priceAmount) ||
+          Number(p?.pricing?.nationalShippingCost ? p?.pricing?.originalPrice?.totalPrice : 0) ||
+          Number(p?.priceAmount) ||
+          0;
+        const pic =
+          p?.preview?.["640"] ||
+          p?.preview?.["480"] ||
+          p?.pictures?.[0]?.[0]?.url ||
+          p?.pictures?.[0]?.url ||
+          null;
+
+        out.push({
+          externalListingId: slug,
+          externalUrl: `https://www.depop.com/products/${slug}/`,
+          title: cleanTitle,
+          description: desc,
+          price: Number.isFinite(rawPrice) ? rawPrice : 0,
+          imageUrl: typeof pic === "string" && pic.startsWith("http") ? pic : null,
+        });
+      }
+      if (out.length > 0) return out;
+    } catch {
+      // try next endpoint
+    }
+  }
+  return [];
+}
+
+/**
+ * Resolves the exact direct `/products/<slug>/` URL of a just-published Depop item
+ * by querying the seller's latest 15 shop listings and matching title/description + price.
+ */
+async function resolveLatestDepopProduct({ title = "", price = 0 } = {}) {
+  const handle = await resolveDepopShopHandle();
+  if (!handle) return { ok: false, error: "Depop shop handle not detected yet" };
+
+  let products = await fetchDepopShopProductsViaApi(handle, 15);
+
+  // Fallback: fetch the shop HTML page directly and parse `/products/<slug>/` links
+  if (products.length === 0) {
+    try {
+      const res = await fetch(`https://www.depop.com/${encodeURIComponent(handle)}/`, {
+        credentials: "include",
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const matches = Array.from(
+          html.matchAll(/\/products\/([a-z0-9_-]{4,})\b/gi)
+        );
+        const seen = new Set();
+        for (const m of matches) {
+          const slug = m[1];
+          if (/^(create|new|drafts?|edit)$/i.test(slug) || seen.has(slug)) continue;
+          seen.add(slug);
+          const stripped = slug.toLowerCase().startsWith(`${handle.toLowerCase()}-`)
+            ? slug.slice(handle.length + 1)
+            : slug;
+          products.push({
+            externalListingId: slug,
+            externalUrl: `https://www.depop.com/products/${slug}/`,
+            title: stripped.replace(/[-_]+/g, " "),
+            description: "",
+            price: 0,
+          });
+          if (products.length >= 15) break;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (products.length === 0) {
+    return { ok: false, error: "No active Depop products returned" };
+  }
+
+  const tok = (s) =>
+    String(s || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 2);
+  const targetTokens = new Set(tok(title));
+  const targetPrice = Number(price) || 0;
+
+  let best = products[0];
+  let bestScore = -1;
+
+  products.forEach((p, idx) => {
+    const candTokens = new Set(tok(`${p.title} ${p.description || ""} ${p.externalListingId}`));
+    let hit = 0;
+    for (const w of targetTokens) {
+      if (candTokens.has(w)) hit += 1;
+    }
+    const overlap = targetTokens.size > 0 ? hit / targetTokens.size : 0;
+    const priceBonus =
+      targetPrice > 0 && p.price > 0 && Math.abs(p.price - targetPrice) <= 0.5 ? 0.25 : 0;
+    // Depop orders newest listings first (index 0)
+    const recencyBonus = Math.max(0, 0.2 - idx * 0.04);
+    const total = overlap + priceBonus + recencyBonus;
+    if (total > bestScore) {
+      bestScore = total;
+      best = p;
+    }
+  });
+
+  return {
+    ok: true,
+    slug: best.externalListingId,
+    url: best.externalUrl,
+    score: Number(bestScore.toFixed(2)),
+  };
+}
+
+/**
+ * Quietly opens a background tab to Poshmark Closet, Mercari Active Listings, or Depop Shop,
+ * runs `scrapeActiveListingsFromDom` (or Depop Shop API), syncs to `/api/extension/import-listings`,
+ * and closes any temporary background tab when done.
  */
 async function syncMarketplaceListingsBackground(marketplace) {
   if (
@@ -1412,32 +1702,61 @@ async function syncMarketplaceListingsBackground(marketplace) {
     throw new Error(`Background auto-sync not enabled for ${marketplace}`);
   }
 
-  let targetUrl = "https://www.mercari.com/mypage/listings/active/";
-  if (marketplace === "poshmark") {
-    const closetUrl = await resolvePoshmarkClosetUrl();
-    if (!closetUrl) {
+  let listings = [];
+
+  if (marketplace === "depop") {
+    const depopHandle = await resolveDepopShopHandle();
+    if (!depopHandle) {
       throw new Error(
-        "Could not detect Poshmark closet URL — open your Poshmark Closet tab once while signed in."
+        "Could not detect your Depop shop URL — open your Depop shop page once while signed in."
       );
     }
-    targetUrl = `${closetUrl}?availability=available`;
-  } else if (marketplace === "depop") {
-    targetUrl = "https://www.depop.com/sellinghub/selling/";
-  }
+    // Fast path: Depop Shop JSON API gives full titles/descriptions + exact /products/<slug>/ URLs!
+    listings = await fetchDepopShopProductsViaApi(depopHandle, 100);
 
-  const created = await chrome.tabs.create({ url: targetUrl, active: false });
-  let listings = [];
-  try {
-    await waitForTabLoad(created.id, 2500, 20000);
-    const injected = await chrome.scripting.executeScript({
-      target: { tabId: created.id },
-      func: scrapeActiveListingsFromDom,
-      args: [marketplace],
-    });
-    listings = injected?.[0]?.result || [];
-  } finally {
-    if (created?.id) {
-      chrome.tabs.remove(created.id).catch(() => {});
+    // Fallback: open the real Depop shop page (https://www.depop.com/<handle>/) and scrape DOM
+    if (listings.length === 0) {
+      const shopUrl = `https://www.depop.com/${depopHandle}/`;
+      const created = await chrome.tabs.create({ url: shopUrl, active: false });
+      try {
+        await waitForTabLoad(created.id, 2500, 20000);
+        const injected = await chrome.scripting.executeScript({
+          target: { tabId: created.id },
+          func: scrapeActiveListingsFromDom,
+          args: ["depop"],
+        });
+        listings = injected?.[0]?.result || [];
+      } finally {
+        if (created?.id) {
+          chrome.tabs.remove(created.id).catch(() => {});
+        }
+      }
+    }
+  } else {
+    let targetUrl = "https://www.mercari.com/mypage/listings/active/";
+    if (marketplace === "poshmark") {
+      const closetUrl = await resolvePoshmarkClosetUrl();
+      if (!closetUrl) {
+        throw new Error(
+          "Could not detect Poshmark closet URL — open your Poshmark Closet tab once while signed in."
+        );
+      }
+      targetUrl = `${closetUrl}?availability=available`;
+    }
+
+    const created = await chrome.tabs.create({ url: targetUrl, active: false });
+    try {
+      await waitForTabLoad(created.id, 2500, 20000);
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: created.id },
+        func: scrapeActiveListingsFromDom,
+        args: [marketplace],
+      });
+      listings = injected?.[0]?.result || [];
+    } finally {
+      if (created?.id) {
+        chrome.tabs.remove(created.id).catch(() => {});
+      }
     }
   }
 
@@ -3536,7 +3855,21 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
         finalExternalId = injected[0].result.id || null;
       }
     } catch {
-      // keep fallback URL
+      // fall through to API resolver
+    }
+    if (!finalExternalId) {
+      try {
+        const resolved = await resolveLatestDepopProduct({
+          title: watch.title || "",
+          price: watch.listedPrice || 0,
+        });
+        if (resolved?.ok && resolved.slug && resolved.url) {
+          finalUrl = resolved.url;
+          finalExternalId = resolved.slug;
+        }
+      } catch {
+        // keep fallback URL
+      }
     }
   }
 
@@ -3872,6 +4205,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case "RCC_CHECK_NEW_SALES": {
           const watchRes = await runSaleWatchCycle({ background: true });
           sendResponse(watchRes);
+          break;
+        }
+        case "RCC_RESOLVE_LATEST_DEPOP_PRODUCT": {
+          const resolved = await resolveLatestDepopProduct({
+            title: message.title || "",
+            price: message.price || 0,
+          });
+          sendResponse(resolved);
           break;
         }
         case "RCC_SYNC_ALL_MARKETPLACES": {
