@@ -34,7 +34,8 @@
       // ignore
     }
     const opts = { bubbles: true, cancelable: true, view: window };
-    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+    // Never dispatch a synthetic "click" AND call el.click() — that double-fires React submit handlers!
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
       try {
         if (type.startsWith("pointer") && typeof PointerEvent !== "undefined") {
           el.dispatchEvent(new PointerEvent(type, { ...opts, pointerId: 1, isPrimary: true }));
@@ -46,7 +47,11 @@
       }
     }
     try {
-      if (typeof el.click === "function") el.click();
+      if (typeof el.click === "function") {
+        el.click();
+      } else {
+        el.dispatchEvent(new MouseEvent("click", opts));
+      }
     } catch {
       // ignore
     }
@@ -664,10 +669,17 @@
     });
   }
 
+  const handledDepopJobIds = new Set();
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type !== "RCC_EXECUTE_JOB") return;
     const job = message.job;
     if (!job || job.marketplace !== "depop") return;
+    if (job.id && handledDepopJobIds.has(job.id)) {
+      sendResponse({ ok: true, duplicateIgnored: true });
+      return;
+    }
+    if (job.id) handledDepopJobIds.add(job.id);
 
     const helpers = window.__rccHelpers;
     if (!helpers) {
@@ -1044,8 +1056,9 @@
           const postedLabel = (postBtn.textContent || "").replace(/\s+/g, " ").trim();
           postBtn.scrollIntoView({ block: "center" });
           await sleep(180);
-          clickElementRobust(postBtn);
-          debugLog.push(`Clicked "${postedLabel}"`);
+          // Single clean native click on submit button (never synthetic double-click!)
+          postBtn.click();
+          debugLog.push(`Clicked "${postedLabel}" (single click)`);
           // Wait up to 12s to see if Depop navigates or shows live confirmation
           for (let wait = 0; wait < 24; wait++) {
             await sleep(500);
