@@ -27,10 +27,10 @@ const DEFAULT_CONFIG = {
   supabaseUrl: "",
   supabaseAnonKey: "",
   autoPoll: true,
-  pollIntervalMinutes: 0.5,
+  pollIntervalMinutes: 2,
   autoPilot: false, // Turn ON on Mac Mini only; keep OFF on iMac / MacBook Air
   autoPilotSaveDraft: true, // Auto-click Save Draft on Poshmark & Mercari so drafts appear on iPhone
-  autoSyncMarketplaces: true, // Auto-sync eBay (1h) + Poshmark & Mercari (3h) while Auto-Pilot is ON (FB stays manual)
+  autoSyncMarketplaces: true, // Auto-sync eBay (2h) + Poshmark/Mercari/Depop (4h) while Auto-Pilot is ON (FB stays manual)
   poshmarkClosetUrl: "", // Auto-detected from logged-in Poshmark session on Mac Mini
 };
 
@@ -57,24 +57,30 @@ async function configureAlarm(config) {
   await chrome.alarms.clear(SALE_WATCH_ALARM_NAME);
   await chrome.alarms.clear(EBAY_SYNC_ALARM_NAME);
   await chrome.alarms.clear(MARKETPLACE_SYNC_ALARM_NAME);
-  if (config.autoPoll || config.autoPilot) {
+  if (config.autoPilot) {
+    // Active Mac Mini Auto-Pilot polls every 2 min when idle (wakes instantly on RCC_JOBS_UPDATED / RCC_JOB_COMPLETED)
     chrome.alarms.create(POLL_ALARM_NAME, {
-      periodInMinutes: Math.max(0.5, Number(config.pollIntervalMinutes) || 0.5),
+      periodInMinutes: Math.max(2, Number(config.pollIntervalMinutes) || 2),
+    });
+  } else if (config.autoPoll) {
+    // Non-Auto-Pilot Macs only refresh badge every 10 min (popup always fetches live when opened)
+    chrome.alarms.create(POLL_ALARM_NAME, {
+      periodInMinutes: 10,
     });
   }
   // When Mac Mini Auto-Pilot is ON:
-  // - Check eBay, Poshmark & Mercari for new sales every 10 minutes
-  // - Auto-sync active eBay listings every 60 minutes (API) and Poshmark/Mercari every 3 hours (background tabs)
+  // - Check eBay, Poshmark, Mercari & Depop for new sales every 15 minutes
+  // - Auto-sync active eBay listings every 2 hours (API) and Poshmark/Mercari/Depop every 4 hours (background tabs)
   if (config.autoPilot) {
     chrome.alarms.create(SALE_WATCH_ALARM_NAME, {
-      periodInMinutes: 10,
+      periodInMinutes: 15,
     });
     if (config.autoSyncMarketplaces !== false) {
       chrome.alarms.create(EBAY_SYNC_ALARM_NAME, {
-        periodInMinutes: 60,
+        periodInMinutes: 120,
       });
       chrome.alarms.create(MARKETPLACE_SYNC_ALARM_NAME, {
-        periodInMinutes: 180,
+        periodInMinutes: 240,
       });
     }
   }
@@ -113,7 +119,7 @@ async function fetchExtensionJobs() {
   const base = (
     config.apiBaseUrl || "https://reseller-command-center-black.vercel.app"
   ).replace(/\/+$/, "");
-  const res = await fetch(`${base}/api/extension/jobs`, {
+  const res = await fetch(`${base}/api/extension/jobs?activeOnly=1`, {
     headers: buildBridgeHeaders(config),
     credentials: "include",
   });

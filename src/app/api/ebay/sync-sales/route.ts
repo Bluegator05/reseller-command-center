@@ -56,6 +56,7 @@ export async function POST(request: Request) {
     }
 
     // 1. Load existing eBay sales_orders to avoid duplicates & allow status updates
+    //    (On background Auto-Pilot checks, scope strictly to the fetched order IDs instead of scanning all historical sales)
     const existingOrders = new Map<
       string,
       {
@@ -68,62 +69,129 @@ export async function POST(request: Request) {
       }
     >();
 
-    for (let from = 0; from < 5000; from += 1000) {
-      const { data, error } = await supabase
-        .from("sales_orders")
-        .select(
-          "id, item_id, external_order_id, fulfillment_status, refund_amount, marketplace_fees, shipped_at"
-        )
-        .eq("marketplace", "ebay")
-        .range(from, from + 999);
-      if (error) throw error;
-      for (const row of data ?? []) {
-        if (row.external_order_id) {
-          existingOrders.set(row.external_order_id, {
-            id: row.id,
-            item_id: row.item_id,
-            fulfillment_status: row.fulfillment_status,
-            refund_amount: Number(row.refund_amount ?? 0),
-            marketplace_fees: Number(row.marketplace_fees ?? 0),
-            shipped_at: row.shipped_at ?? null,
-          });
+    const fetchedOrderIds = Array.from(
+      new Set(orders.map((o) => o.externalOrderId).filter(Boolean))
+    );
+
+    if (cascadeDelist && fetchedOrderIds.length > 0) {
+      for (let i = 0; i < fetchedOrderIds.length; i += 200) {
+        const chunk = fetchedOrderIds.slice(i, i + 200);
+        const { data, error } = await supabase
+          .from("sales_orders")
+          .select(
+            "id, item_id, external_order_id, fulfillment_status, refund_amount, marketplace_fees, shipped_at"
+          )
+          .eq("marketplace", "ebay")
+          .in("external_order_id", chunk);
+        if (error) throw error;
+        for (const row of data ?? []) {
+          if (row.external_order_id) {
+            existingOrders.set(row.external_order_id, {
+              id: row.id,
+              item_id: row.item_id,
+              fulfillment_status: row.fulfillment_status,
+              refund_amount: Number(row.refund_amount ?? 0),
+              marketplace_fees: Number(row.marketplace_fees ?? 0),
+              shipped_at: row.shipped_at ?? null,
+            });
+          }
         }
       }
-      if ((data ?? []).length < 1000) break;
+    } else {
+      for (let from = 0; from < 5000; from += 1000) {
+        const { data, error } = await supabase
+          .from("sales_orders")
+          .select(
+            "id, item_id, external_order_id, fulfillment_status, refund_amount, marketplace_fees, shipped_at"
+          )
+          .eq("marketplace", "ebay")
+          .range(from, from + 999);
+        if (error) throw error;
+        for (const row of data ?? []) {
+          if (row.external_order_id) {
+            existingOrders.set(row.external_order_id, {
+              id: row.id,
+              item_id: row.item_id,
+              fulfillment_status: row.fulfillment_status,
+              refund_amount: Number(row.refund_amount ?? 0),
+              marketplace_fees: Number(row.marketplace_fees ?? 0),
+              shipped_at: row.shipped_at ?? null,
+            });
+          }
+        }
+        if ((data ?? []).length < 1000) break;
+      }
     }
 
-    // 2. Load existing inventory_items (SKU -> id, plus which ones already have photos)
+    // 2. Load lightweight SKU -> item_id and legacyItemId -> item_id maps
+    //    (Never pull image_urls across the entire inventory_items table — only check image_urls for items in these orders!)
     const skuToItemId = new Map<string, string>();
     const itemsWithImages = new Set<string>();
-    for (let from = 0; from < 10000; from += 1000) {
+    const legacyIdToItemId = new Map<string, string>();
+
+    const fetchedLegacyIds = Array.from(
+      new Set(
+        orders
+          .map((o) => (o.legacyItemId ? o.legacyItemId.trim() : ""))
+          .filter(Boolean)
+      )
+    );
+
+    if (fetchedLegacyIds.length > 0) {
+      for (let i = 0; i < fetchedLegacyIds.length; i += 200) {
+        const chunk = fetchedLegacyIds.slice(i, i + 200);
+        const { data, error } = await supabase
+          .from("marketplace_listings")
+          .select("item_id, external_listing_id")
+          .eq("marketplace", "ebay")
+          .in("external_listing_id", chunk);
+        if (error) throw error;
+        for (const row of data ?? []) {
+          if (row.external_listing_id) {
+            legacyIdToItemId.set(row.external_listing_id.trim(), row.item_id);
+          }
+        }
+      }
+    }
+
+    // Only scan lightweight (id, sku) if there are new orders not yet recorded in existingOrders
+    const hasNewOrders = orders.some((o) => !existingOrders.has(o.externalOrderId));
+    if (hasNewOrders) {
+      for (let from = 0; from < 10000; from += 1000) {
+        const { data, error } = await supabase
+          .from("inventory_items")
+          .select("id, sku")
+          .range(from, from + 999);
+        if (error) throw error;
+        for (const row of data ?? []) {
+          if (row.sku) skuToItemId.set(row.sku.trim().toLowerCase(), row.id);
+        }
+        if ((data ?? []).length < 1000) break;
+      }
+    }
+
+    // Check image_urls ONLY for items actually matched to fetched orders (a handful of rows instead of the whole warehouse)
+    const relevantItemIds = Array.from(
+      new Set<string>([
+        ...[...existingOrders.values()].map((o) => o.item_id).filter(Boolean),
+        ...legacyIdToItemId.values(),
+        ...orders
+          .map((o) => skuToItemId.get((o.sku || "").trim().toLowerCase()) || "")
+          .filter(Boolean),
+      ])
+    );
+    for (let i = 0; i < relevantItemIds.length; i += 200) {
+      const chunk = relevantItemIds.slice(i, i + 200);
       const { data, error } = await supabase
         .from("inventory_items")
-        .select("id, sku, image_urls")
-        .range(from, from + 999);
+        .select("id, image_urls")
+        .in("id", chunk);
       if (error) throw error;
       for (const row of data ?? []) {
-        if (row.sku) skuToItemId.set(row.sku.trim().toLowerCase(), row.id);
         if (Array.isArray(row.image_urls) && row.image_urls.length > 0) {
           itemsWithImages.add(row.id);
         }
       }
-      if ((data ?? []).length < 1000) break;
-    }
-
-    const legacyIdToItemId = new Map<string, string>();
-    for (let from = 0; from < 10000; from += 1000) {
-      const { data, error } = await supabase
-        .from("marketplace_listings")
-        .select("item_id, external_listing_id")
-        .eq("marketplace", "ebay")
-        .range(from, from + 999);
-      if (error) throw error;
-      for (const row of data ?? []) {
-        if (row.external_listing_id) {
-          legacyIdToItemId.set(row.external_listing_id.trim(), row.item_id);
-        }
-      }
-      if ((data ?? []).length < 1000) break;
     }
 
     let importedCount = 0;

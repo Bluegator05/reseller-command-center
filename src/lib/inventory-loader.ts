@@ -54,25 +54,59 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
         throw lastErr;
       };
 
+      const INVENTORY_ITEM_DASHBOARD_COLS =
+        "id, sku, title, description_plain, condition, brand, category_hint, cogs, prep_cost, target_price, floor_price, bin_location, source_location, source_type, payment_method, receipt_ref, tax_category, notes, weight_oz, length_in, width_in, height_in, item_specifics, image_urls, status, acquired_at, created_at, updated_at";
+
       const fetchAllActiveListings = async (): Promise<JoinedListingRecord[]> => {
-        const all: JoinedListingRecord[] = [];
-        const pageSize = 350;
+        // 1. Fetch lightweight marketplace_listings rows WITHOUT duplicating inventory_items(*) per channel
+        const listings: Array<Record<string, unknown>> = [];
+        const pageSize = 500;
         for (let from = 0; from < 5000; from += pageSize) {
           const rows = await runWithRetry(async () => {
             const { data: page, error } = await supabase
               .from("marketplace_listings")
-              .select("*, inventory_items(*)")
+              .select("*")
               .in("status", ["active", "draft"])
               .order("listed_at", { ascending: false, nullsFirst: false })
               .order("id", { ascending: false })
               .range(from, from + pageSize - 1);
             if (error) throw error;
-            return (page ?? []) as JoinedListingRecord[];
+            return (page ?? []) as Array<Record<string, unknown>>;
           });
-          all.push(...rows);
+          listings.push(...rows);
           if (rows.length < pageSize) break;
         }
-        return all;
+
+        // 2. Fetch each unique inventory_item ONCE (omitting bulky description_html never used in dashboard UI)
+        const uniqueItemIds = Array.from(
+          new Set(
+            listings
+              .map((l) => String(l.item_id || ""))
+              .filter(Boolean)
+          )
+        );
+        const itemById = new Map<string, InventoryItem>();
+        const chunkSize = 200;
+        for (let i = 0; i < uniqueItemIds.length; i += chunkSize) {
+          const chunk = uniqueItemIds.slice(i, i + chunkSize);
+          const items = await runWithRetry(async () => {
+            const { data, error } = await supabase
+              .from("inventory_items")
+              .select(INVENTORY_ITEM_DASHBOARD_COLS)
+              .in("id", chunk);
+            if (error) throw error;
+            return (data ?? []) as Array<Omit<InventoryItem, "description_html">>;
+          });
+          for (const it of items) {
+            itemById.set(it.id, { ...it, description_html: null });
+          }
+        }
+
+        // 3. Join in memory to preserve JoinedListingRecord shape
+        return listings.map((l) => ({
+          ...(l as unknown as JoinedListingRecord),
+          inventory_items: itemById.get(String(l.item_id || "")) ?? null,
+        }));
       };
 
       const fetchAllSalesOrders = async () => {
@@ -115,7 +149,7 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
           .from("channel_jobs")
           .select("*, inventory_items(sku, title)")
           .order("created_at", { ascending: false })
-          .limit(50),
+          .limit(20),
         supabase
           .from("channel_jobs")
           .select("*, inventory_items(sku, title)")
@@ -132,7 +166,7 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
         fetchAllSalesOrders(),
         supabase
           .from("inventory_items")
-          .select("*")
+          .select(INVENTORY_ITEM_DASHBOARD_COLS)
           .eq("status", "draft")
           .order("acquired_at", { ascending: true }),
         supabase

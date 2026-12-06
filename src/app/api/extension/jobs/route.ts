@@ -59,13 +59,17 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const filterAction = searchParams.get("action")?.trim() || "";
   const isSummaryOnly = searchParams.get("summary") === "1";
+  const reqOrigin = request.headers.get("origin") || "";
+  const isActiveOnly =
+    searchParams.get("activeOnly") === "1" ||
+    (reqOrigin.startsWith("chrome-extension://") && filterAction !== "delist");
   const rawLimit = Number(searchParams.get("limit") || 0);
   const queryLimit =
     Number.isFinite(rawLimit) && rawLimit > 0
       ? Math.min(200, Math.max(1, Math.floor(rawLimit)))
       : filterAction === "delist"
         ? 200
-        : 40;
+        : 20;
 
   const supabase = getSupabaseServerClient();
 
@@ -94,21 +98,6 @@ export async function GET(request: Request) {
           { mode: "live", sig, activeCount },
           { headers: CORS_HEADERS }
         );
-      }
-
-      if (filterAction !== "delist") {
-        // Auto-recover any extension job stranded in `processing` for > 6 minutes (e.g. tab closed or Chrome restarted mid-job)
-        const staleCutoffIso = new Date(Date.now() - 6 * 60 * 1000).toISOString();
-        await supabase
-          .from("channel_jobs")
-          .update({
-            status: "pending",
-            started_at: null,
-          })
-          .eq("execution_mode", "extension")
-          .eq("status", "processing")
-          .lt("started_at", staleCutoffIso)
-          .lt("attempts", 3);
       }
 
       const slimFinishedPayload = (
@@ -184,30 +173,75 @@ export async function GET(request: Request) {
         );
       }
 
-      // Always return ALL actionable (pending/processing/needs_user_confirm) jobs first
-      // so recent completed/delist rows can never crowd pending cross-lists out of the queue!
-      const [activeRes, recentRes] = await Promise.all([
-        supabase
-          .from("channel_jobs")
-          .select("*, inventory_items(sku, title)")
-          .eq("execution_mode", "extension")
-          .in("status", ["pending", "processing", "needs_user_confirm"])
-          .order("created_at", { ascending: false })
-          .limit(100),
-        supabase
-          .from("channel_jobs")
-          .select("*, inventory_items(sku, title)")
-          .eq("execution_mode", "extension")
-          .order("created_at", { ascending: false })
-          .limit(queryLimit),
-      ]);
+      // Fetch actionable extension jobs first (tiny result set — 0 rows when idle = ~100 bytes egress!)
+      const activeStatuses: JobStatusType[] = isActiveOnly
+        ? ["pending", "processing", "needs_user_confirm"]
+        : ["pending", "processing", "needs_user_confirm", "failed"];
+
+      const activeRes = await supabase
+        .from("channel_jobs")
+        .select("*, inventory_items(sku, title)")
+        .eq("execution_mode", "extension")
+        .in("status", activeStatuses)
+        .order("created_at", { ascending: false })
+        .limit(100);
 
       if (activeRes.error) throw activeRes.error;
+
+      let activeRows = (activeRes.data ?? []) as Array<Record<string, unknown>>;
+
+      // Only issue a stale-recovery UPDATE when a processing job is actually stranded > 6 min
+      // (avoids 2,880+ unnecessary DB writes & PostgREST log entries per day when idle)
+      const staleCutoffMs = Date.now() - 6 * 60 * 1000;
+      const staleIds = activeRows
+        .filter((r) => {
+          if (r.status !== "processing") return false;
+          const attempts = Number(r.attempts ?? 0);
+          if (attempts >= 3) return false;
+          const startedAt = typeof r.started_at === "string" ? Date.parse(r.started_at) : NaN;
+          return Number.isFinite(startedAt) && startedAt < staleCutoffMs;
+        })
+        .map((r) => String(r.id));
+
+      if (staleIds.length > 0) {
+        await supabase
+          .from("channel_jobs")
+          .update({
+            status: "pending",
+            started_at: null,
+          })
+          .in("id", staleIds);
+        activeRows = activeRows.map((r) =>
+          staleIds.includes(String(r.id))
+            ? { ...r, status: "pending", started_at: null }
+            : r
+        );
+      }
+
+      // Extension background & popup polls ONLY use actionable jobs — skip completed history completely!
+      if (isActiveOnly) {
+        return NextResponse.json(
+          { mode: "live", jobs: activeRows.map(mapRow) },
+          { headers: CORS_HEADERS }
+        );
+      }
+
+      // For the Command Center UI Queue tab, fetch recent completed rows WITHOUT the bulky payload JSONB
+      const recentRes = await supabase
+        .from("channel_jobs")
+        .select(
+          "id, item_id, listing_id, marketplace, action, execution_mode, status, attempts, error_message, created_at, started_at, completed_at, inventory_items(sku, title)"
+        )
+        .eq("execution_mode", "extension")
+        .eq("status", "completed")
+        .order("created_at", { ascending: false })
+        .limit(queryLimit);
+
       if (recentRes.error) throw recentRes.error;
 
       const seenIds = new Set<string>();
       const merged: ChannelJob[] = [];
-      for (const row of [...(activeRes.data ?? []), ...(recentRes.data ?? [])]) {
+      for (const row of [...activeRows, ...(recentRes.data ?? [])]) {
         const mapped = mapRow(row);
         if (!mapped.id || seenIds.has(mapped.id)) continue;
         seenIds.add(mapped.id);

@@ -158,39 +158,50 @@ export async function POST(request: Request) {
       }
     >();
 
-    for (let from = 0; from < 5000; from += 1000) {
-      const { data, error } = await supabase
-        .from("sales_orders")
-        .select(
-          "id, item_id, external_order_id, fulfillment_status, marketplace_fees, refund_amount"
-        )
-        .eq("marketplace", marketplace)
-        .range(from, from + 999);
-      if (error) throw error;
-      for (const row of data ?? []) {
-        if (row.external_order_id) {
-          existingSales.set(row.external_order_id, {
-            id: row.id,
-            item_id: row.item_id,
-            fulfillment_status: row.fulfillment_status,
-            marketplace_fees: Number(row.marketplace_fees ?? 0),
-            refund_amount: Number(row.refund_amount ?? 0),
-          });
+    const scrapedOrderIds = Array.from(
+      new Set(
+        rawSales
+          .map((r) => String(r.externalOrderId || "").trim())
+          .filter(Boolean)
+      )
+    );
+
+    if (scrapedOrderIds.length > 0) {
+      for (let i = 0; i < scrapedOrderIds.length; i += 200) {
+        const chunk = scrapedOrderIds.slice(i, i + 200);
+        const { data, error } = await supabase
+          .from("sales_orders")
+          .select(
+            "id, item_id, external_order_id, fulfillment_status, marketplace_fees, refund_amount"
+          )
+          .eq("marketplace", marketplace)
+          .in("external_order_id", chunk);
+        if (error) throw error;
+        for (const row of data ?? []) {
+          if (row.external_order_id) {
+            existingSales.set(row.external_order_id, {
+              id: row.id,
+              item_id: row.item_id,
+              fulfillment_status: row.fulfillment_status,
+              marketplace_fees: Number(row.marketplace_fees ?? 0),
+              refund_amount: Number(row.refund_amount ?? 0),
+            });
+          }
         }
       }
-      if ((data ?? []).length < 1000) break;
     }
 
-    // SAFETY CIRCUIT BREAKER for background 10-min Sale Watch (`cascadeDelist: true`):
+    const candidateNewSales = rawSales.filter((raw) => {
+      const extOrderId = String(raw.externalOrderId || "").trim();
+      const title = String(raw.title || "").trim();
+      return Boolean(extOrderId && title && !existingSales.has(extOrderId));
+    });
+
+    // SAFETY CIRCUIT BREAKER for background Sale Watch (`cascadeDelist: true`):
     // If a marketplace DOM scraper accidentally stays on an Active Listings page (e.g. Mercari /active)
     // instead of Sold Orders, it will send dozens of "new" items with missing soldAt dates.
     // Abort BEFORE inserting bogus sales_orders or triggering any cascade delists!
     if (body.cascadeDelist) {
-      const candidateNewSales = rawSales.filter((raw) => {
-        const extOrderId = String(raw.externalOrderId || "").trim();
-        const title = String(raw.title || "").trim();
-        return Boolean(extOrderId && title && !existingSales.has(extOrderId));
-      });
       const undatedNewCount = candidateNewSales.filter(
         (raw) => !raw.soldAt || Number.isNaN(Date.parse(String(raw.soldAt)))
       ).length;
@@ -215,7 +226,8 @@ export async function POST(request: Request) {
       }
     }
 
-    // 2. Load existing inventory_items & marketplace_listings so sold items link to real SKUs/COGS
+    // 2. Load existing inventory_items & marketplace_listings ONLY when new sales need matching
+    //    (Never pull image_urls across the whole warehouse on idle background sale-watch scans!)
     const existingItems: Array<{
       id: string;
       sku: string;
@@ -223,41 +235,67 @@ export async function POST(request: Request) {
     }> = [];
     const skuSet = new Set<string>();
     const itemsWithImages = new Set<string>();
+    const listingIdToItemId = new Map<string, string>();
 
-    for (let from = 0; from < 10000; from += 1000) {
+    if (candidateNewSales.length > 0) {
+      for (let from = 0; from < 10000; from += 1000) {
+        const { data, error } = await supabase
+          .from("inventory_items")
+          .select("id, sku, title")
+          .range(from, from + 999);
+        if (error) throw error;
+        for (const row of data ?? []) {
+          if (row.sku) skuSet.add(row.sku.trim().toLowerCase());
+          existingItems.push({
+            id: row.id,
+            sku: row.sku,
+            titleTokens: tokenize(row.title || ""),
+          });
+        }
+        if ((data ?? []).length < 1000) break;
+      }
+
+      for (let from = 0; from < 10000; from += 1000) {
+        const { data, error } = await supabase
+          .from("marketplace_listings")
+          .select("item_id, external_listing_id")
+          .eq("marketplace", marketplace)
+          .range(from, from + 999);
+        if (error) throw error;
+        for (const row of data ?? []) {
+          if (row.external_listing_id) {
+            listingIdToItemId.set(row.external_listing_id.trim(), row.item_id);
+          }
+        }
+        if ((data ?? []).length < 1000) break;
+      }
+    }
+
+    // Check image_urls ONLY for matched existing orders & matched listings (handful of rows)
+    const imageCheckIds = Array.from(
+      new Set<string>([
+        ...[...existingSales.values()].map((s) => s.item_id).filter(Boolean),
+        ...candidateNewSales
+          .map((r) =>
+            r.externalListingId
+              ? listingIdToItemId.get(String(r.externalListingId).trim()) || ""
+              : ""
+          )
+          .filter(Boolean),
+      ])
+    );
+    for (let i = 0; i < imageCheckIds.length; i += 200) {
+      const chunk = imageCheckIds.slice(i, i + 200);
       const { data, error } = await supabase
         .from("inventory_items")
-        .select("id, sku, title, image_urls")
-        .range(from, from + 999);
+        .select("id, image_urls")
+        .in("id", chunk);
       if (error) throw error;
       for (const row of data ?? []) {
-        if (row.sku) skuSet.add(row.sku.trim().toLowerCase());
         if (Array.isArray(row.image_urls) && row.image_urls.length > 0) {
           itemsWithImages.add(row.id);
         }
-        existingItems.push({
-          id: row.id,
-          sku: row.sku,
-          titleTokens: tokenize(row.title || ""),
-        });
       }
-      if ((data ?? []).length < 1000) break;
-    }
-
-    const listingIdToItemId = new Map<string, string>();
-    for (let from = 0; from < 10000; from += 1000) {
-      const { data, error } = await supabase
-        .from("marketplace_listings")
-        .select("item_id, external_listing_id")
-        .eq("marketplace", marketplace)
-        .range(from, from + 999);
-      if (error) throw error;
-      for (const row of data ?? []) {
-        if (row.external_listing_id) {
-          listingIdToItemId.set(row.external_listing_id.trim(), row.item_id);
-        }
-      }
-      if ((data ?? []).length < 1000) break;
     }
 
     const prefix =
@@ -475,11 +513,20 @@ export async function POST(request: Request) {
           listingIdToItemId.set(raw.externalListingId.trim(), itemId);
         }
       } else if (cleanImageUrl && !itemsWithImages.has(itemId)) {
-        const { error: picErr } = await supabase
+        const { data: imgCheck } = await supabase
           .from("inventory_items")
-          .update({ image_urls: [cleanImageUrl] })
-          .eq("id", itemId);
-        if (!picErr) itemsWithImages.add(itemId);
+          .select("image_urls")
+          .eq("id", itemId)
+          .maybeSingle();
+        if (Array.isArray(imgCheck?.image_urls) && imgCheck.image_urls.length > 0) {
+          itemsWithImages.add(itemId);
+        } else {
+          const { error: picErr } = await supabase
+            .from("inventory_items")
+            .update({ image_urls: [cleanImageUrl] })
+            .eq("id", itemId);
+          if (!picErr) itemsWithImages.add(itemId);
+        }
       }
 
       recordImportedQty(itemId, extOrderId, raw.quantity);
