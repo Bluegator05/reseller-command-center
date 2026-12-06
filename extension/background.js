@@ -374,8 +374,112 @@ function resolveDelistTargetUrl(job) {
   return !isSynthetic && extUrl ? extUrl : null;
 }
 
+const activeWorkerTabIds = new Set();
+const reusableWorkerTabIds = new Set();
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  activeWorkerTabIds.delete(tabId);
+  reusableWorkerTabIds.delete(tabId);
+});
+
 /**
- * Opens the target marketplace listing page and dispatches the job payload
+ * When a worker tab finishes a job (`completed`), either keep it ready to be reused
+ * by the very next pending job (1 single tab instead of dozens!), or auto-close it
+ * once the queue is empty so no `Done - Depop` tabs ever pile up.
+ */
+async function releaseOrCloseWorkerTab(tabId, marketplace = "", forceAutoClose = false) {
+  if (!tabId) return;
+  const isWorker = activeWorkerTabIds.has(tabId) || forceAutoClose;
+  if (!isWorker) return;
+
+  try {
+    const cfg = await getConfig();
+    const stored = await chrome.storage.local.get(["rccJobs"]);
+    const jobs = Array.isArray(stored.rccJobs) ? stored.rccJobs : [];
+    const hasMorePending = jobs.some(
+      (j) =>
+        j.status === "pending" &&
+        (j.marketplace === "poshmark" ||
+          j.marketplace === "mercari" ||
+          j.marketplace === "depop")
+    );
+
+    if (cfg.autoPilot && hasMorePending) {
+      // Keep this single tab alive so the next queued job reuses it in place!
+      reusableWorkerTabIds.add(tabId);
+      return;
+    }
+
+    // Queue is empty (or non-Auto-Pilot completed) -> auto-close this finished worker tab cleanly
+    reusableWorkerTabIds.delete(tabId);
+    activeWorkerTabIds.delete(tabId);
+    setTimeout(() => {
+      chrome.tabs.remove(tabId).catch(() => {});
+    }, marketplace === "depop" ? 2000 : 2500);
+  } catch {
+    reusableWorkerTabIds.delete(tabId);
+    activeWorkerTabIds.delete(tabId);
+  }
+}
+
+/**
+ * Picks an existing finished worker tab (or stray "Done - Depop" tab) to reuse in place,
+ * closing any extra finished worker tabs so Chrome stays at 1 worker tab max.
+ */
+async function acquireReusableWorkerTab(targetUrl, marketplace) {
+  const candidates = [];
+
+  for (const tid of Array.from(reusableWorkerTabIds)) {
+    try {
+      const existing = await chrome.tabs.get(tid);
+      if (existing && existing.id && !watchedPublishTabs.has(existing.id)) {
+        candidates.push(existing);
+      } else {
+        reusableWorkerTabIds.delete(tid);
+      }
+    } catch {
+      reusableWorkerTabIds.delete(tid);
+    }
+  }
+
+  // Also reclaim/sweep any stray "Done - Depop" tabs left from earlier runs
+  if (marketplace === "depop") {
+    try {
+      const depopTabs = await chrome.tabs.query({ url: ["https://www.depop.com/*", "https://depop.com/*"] });
+      for (const t of depopTabs) {
+        if (!t.id || watchedPublishTabs.has(t.id)) continue;
+        if (candidates.some((c) => c.id === t.id)) continue;
+        const isDoneTab =
+          /^done\s*[-–—]\s*depop/i.test(t.title || "") ||
+          /\/products\/create\/done\b/i.test(t.url || "");
+        if (isDoneTab) {
+          candidates.push(t);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Keep the first candidate to reuse and close any duplicate leftover finished tabs
+  const primary = candidates[0];
+  for (let i = 1; i < candidates.length; i++) {
+    const extraId = candidates[i].id;
+    reusableWorkerTabIds.delete(extraId);
+    activeWorkerTabIds.delete(extraId);
+    chrome.tabs.remove(extraId).catch(() => {});
+  }
+
+  reusableWorkerTabIds.delete(primary.id);
+  activeWorkerTabIds.add(primary.id);
+  const updated = await chrome.tabs.update(primary.id, { url: targetUrl, active: true });
+  return updated || primary;
+}
+
+/**
+ * Opens (or reuses) a single marketplace worker tab and dispatches the job payload
  * once the content script finishes loading (with hard timeouts + sendMessage retries).
  */
 async function dispatchJobToTab(job, options = {}) {
@@ -407,21 +511,35 @@ async function dispatchJobToTab(job, options = {}) {
     return { ok: true, alreadyClaimed: true };
   }
 
-  const tab = await chrome.tabs.create({ url: targetUrl, active: true });
+  // Reuse an existing completed worker tab in place instead of spawning a new tab every listing!
+  let reusedTab = null;
+  try {
+    reusedTab = await acquireReusableWorkerTab(targetUrl, job.marketplace);
+  } catch {
+    reusedTab = null;
+  }
+  const isReused = Boolean(reusedTab?.id);
+  const tab = reusedTab || (await chrome.tabs.create({ url: targetUrl, active: true }));
+  if (tab?.id) activeWorkerTabIds.add(tab.id);
 
-  // Wait for tab load with an 18s hard timeout & immediate already-complete check so Auto-Pilot can never hang!
+  // Wait for tab load with an 18s hard timeout so Auto-Pilot can never hang!
+  // When reusing a tab, wait for a fresh `loading -> complete` cycle (or min 1.2s) so we don't message the old page!
   await new Promise((resolve) => {
     let settled = false;
+    let sawLoading = !isReused;
     const done = () => {
       if (settled) return;
       settled = true;
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       clearTimeout(timer);
-      setTimeout(resolve, 1400);
+      setTimeout(resolve, 1500);
     };
     const onUpdated = (tabId, changeInfo) => {
-      if (tabId === tab.id && changeInfo.status === "complete") {
+      if (tabId !== tab.id) return;
+      if (changeInfo.status === "loading") {
+        sawLoading = true;
+      } else if (changeInfo.status === "complete" && sawLoading) {
         done();
       }
     };
@@ -431,10 +549,32 @@ async function dispatchJobToTab(job, options = {}) {
     const timer = setTimeout(done, 18_000);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
-    chrome.tabs.get(tab.id).then((cur) => {
-      if (cur?.status === "complete") done();
-    }).catch(() => done());
+    if (!isReused) {
+      chrome.tabs.get(tab.id).then((cur) => {
+        if (cur?.status === "complete") done();
+      }).catch(() => done());
+    }
   });
+
+  // Guard against Chrome error pages (e.g. ERR_TOO_MANY_REDIRECTS) so we pause cleanly instead of looping
+  try {
+    const curTab = await chrome.tabs.get(tab.id);
+    if (
+      !curTab ||
+      /^chrome-error:\/\//i.test(curTab.url || "") ||
+      /this page isn.?t working|too many redirects/i.test(curTab.title || "")
+    ) {
+      if (job?.id) dispatchedJobIds.delete(job.id);
+      await updateJobStatus(job.id, "pending").catch(() => {});
+      throw new Error(
+        `Marketplace tab hit a browser error (${curTab?.title || curTab?.url || "redirect loop"}) — pausing briefly before retry.`
+      );
+    }
+  } catch (tabCheckErr) {
+    if (/browser error|redirect loop/i.test(String(tabCheckErr?.message || ""))) {
+      throw tabCheckErr;
+    }
+  }
 
   // Retry sendMessage up to 4x (1.2s apart) to avoid React SPA / MV3 content-script init race conditions
   let sent = false;
@@ -3049,16 +3189,19 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     !/^\/(login|signin|signup|search|category|bag|cart|checkout|messages|settings|help|about|sell|products|drafts)\/?$/.test(
       depopPath
     );
+  const isDepopDonePage =
+    depopPath.includes("/done") || /^done\s*[-–—]\s*depop/i.test(tab?.title || "");
   const isDepopPublished =
     watch.marketplace === "depop" &&
     url.includes("depop.com") &&
-    !depopPath.includes("/products/create") &&
-    !depopPath.includes("/products/edit") &&
     !depopPath.includes("/login") &&
-    (depopPath.startsWith("/products/") ||
-      depopPath.includes("/sellinghub") ||
-      depopPath.startsWith("/selling") ||
-      isDepopShopProfile);
+    (isDepopDonePage ||
+      (!depopPath.includes("/products/create") &&
+        !depopPath.includes("/products/edit") &&
+        (depopPath.startsWith("/products/") ||
+          depopPath.includes("/sellinghub") ||
+          depopPath.startsWith("/selling") ||
+          isDepopShopProfile)));
 
   if (!isPoshmarkPublished && !isMercariPublished && !isDepopPublished) return;
 
@@ -3412,14 +3555,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       externalUrl: finalUrl,
       listedPrice: watch.listedPrice,
     });
+    await releaseOrCloseWorkerTab(tabId, watch.marketplace, Boolean(watch.autoPilot));
     if (watch.autoPilot) {
-      setTimeout(() => {
-        chrome.tabs.remove(tabId).catch(() => {});
-      }, 2000);
-      // Immediately advance to the next queued Auto-Pilot job without waiting for the 30s alarm!
+      // Polite pacing: 9s between Depop listings avoids Depop WAF/redirect-loop throttling; 4.5s for Poshmark/Mercari
+      const nextDelayMs = watch.marketplace === "depop" ? 9000 : 4500;
       setTimeout(() => {
         refreshJobsCache(true);
-      }, 4500);
+      }, nextDelayMs);
     }
   } catch (err) {
     console.warn("[RCC] Auto-complete publish sync error:", err);
@@ -3640,14 +3782,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               externalUrl: message.extra?.externalUrl || "",
               listedPrice: message.extra?.listedPrice,
             });
+            if (sender?.tab?.id) {
+              await releaseOrCloseWorkerTab(
+                sender.tab.id,
+                message.extra?.marketplace || "",
+                true
+              );
+            }
           }
           // Keep Auto-Pilot moving smoothly through the queue when a job finishes, saves draft, or pauses for review!
           if (message.status !== "processing") {
             const cfg = await getConfig();
             if (cfg.autoPilot) {
+              const isDepopTab =
+                message.extra?.marketplace === "depop" ||
+                (sender?.tab?.url || "").includes("depop.com");
+              const nextDelayMs = isDepopTab ? 9000 : 4500;
               setTimeout(() => {
                 refreshJobsCache(true);
-              }, 4500);
+              }, nextDelayMs);
             }
           }
           sendResponse({ ok: true });

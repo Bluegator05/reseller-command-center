@@ -945,14 +945,29 @@
           }
         }
 
-        // Helper: detect if Depop published (either navigated off /create OR rendered a live-listing confirmation modal)
+        // Helper: detect if Depop published (either navigated off /create OR rendered "Done - Depop" / confirmation)
         const detectDepopPublished = () => {
           const href = window.location.href;
           const path = window.location.pathname.toLowerCase();
-          if (!path.includes("/products/create") && !path.includes("/login")) {
-            const slug = extractDepopSlugFromUrl(href);
+          const isDoneTitle = /^done\s*[-–—]\s*depop/i.test(document.title || "");
+          const isDonePath = path.includes("/done");
+
+          if (isDoneTitle || isDonePath || (!path.includes("/products/create") && !path.includes("/login"))) {
+            const directSlug = extractDepopSlugFromUrl(href);
+            const liveLink = !directSlug
+              ? Array.from(document.querySelectorAll('a[href*="/products/"]')).find((a) =>
+                  Boolean(extractDepopSlugFromUrl(a.getAttribute("href") || ""))
+                )
+              : null;
+            const slug =
+              directSlug ||
+              (liveLink ? extractDepopSlugFromUrl(liveLink.getAttribute("href") || "") : null);
             return {
-              url: slug ? `https://www.depop.com/products/${slug}/` : href.split("?")[0],
+              url: slug
+                ? `https://www.depop.com/products/${slug}/`
+                : isDoneTitle || isDonePath
+                  ? "https://www.depop.com/sellinghub/"
+                  : href.split("?")[0],
               slug,
             };
           }
@@ -991,6 +1006,7 @@
             jobId: job.id,
             status: "completed",
             extra: {
+              marketplace: "depop",
               externalUrl: pub.url,
               externalListingId: pub.slug || undefined,
               listedPrice: priceNum,
@@ -1001,11 +1017,6 @@
             message: "Live Depop listing synced back to Command Center.",
             tone: "success",
           });
-          if (message.autoPilot) {
-            setTimeout(() => {
-              chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" }).catch(() => {});
-            }, 2200);
-          }
         };
 
         // 9. Register URL publish watcher & attempt Post Listing
