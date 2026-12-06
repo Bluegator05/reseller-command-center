@@ -6338,12 +6338,11 @@ export interface PublishEbayListingParams {
 
 /**
  * Publishes a brand-new Fixed Price (Buy It Now, Good 'Til Cancelled) listing
- * directly to eBay Production via eBay's Modernized Sell Inventory REST API
- * (`PUT /inventory_item` + `POST /offer` + `POST /offer/{id}/publish`, OAuth 2.0,
- * zero Trading API calls) when Business Policies are enabled, falling back to
- * legacy Trading API `AddFixedPriceItem` only if Business Policies are not configured.
- * Default shipping is Buyer Pays Calculated (USPS Ground Advantage + UPS Ground —
- * strictly NO USPS Priority Mail).
+ * directly to eBay Production via Trading API `AddFixedPriceItem` (OAuth IAF token)
+ * so every Listing Studio listing behaves identically to Seller Hub listings and
+ * allows live Custom SKU (Custom Label) updates without locking the SKU.
+ * Uses the seller's Business Policies (`<SellerProfiles>`) when configured, or
+ * Buyer Pays Calculated USPS Ground Advantage + UPS Ground otherwise.
  */
 export async function publishEbayFixedPriceListing(
   params: PublishEbayListingParams
@@ -6463,6 +6462,10 @@ export async function publishEbayFixedPriceListing(
   const chosenShippingProfileId = params.freeShipping
     ? sellerDefaults.freeShippingProfileId
     : sellerDefaults.calculatedShippingProfileId;
+  const resolvedShippingProfileId =
+    chosenShippingProfileId ||
+    sellerDefaults.calculatedShippingProfileId ||
+    sellerDefaults.freeShippingProfileId;
 
   const cleanOriginZip =
     sellerDefaults.postalCode.match(/\b(\d{5})\b/)?.[1] || "75001";
@@ -6472,7 +6475,7 @@ export async function publishEbayFixedPriceListing(
     sellerDefaults.useSellerProfiles &&
     sellerDefaults.paymentProfileId &&
     sellerDefaults.returnProfileId &&
-    chosenShippingProfileId
+    resolvedShippingProfileId
   ) {
     policyOrShippingXml = `
     <SellerProfiles>
@@ -6483,7 +6486,7 @@ export async function publishEbayFixedPriceListing(
         <ReturnProfileID>${escapeXml(sellerDefaults.returnProfileId)}</ReturnProfileID>
       </SellerReturnProfile>
       <SellerShippingProfile>
-        <ShippingProfileID>${escapeXml(chosenShippingProfileId)}</ShippingProfileID>
+        <ShippingProfileID>${escapeXml(resolvedShippingProfileId)}</ShippingProfileID>
       </SellerShippingProfile>
     </SellerProfiles>`;
   } else if (params.freeShipping) {
@@ -6584,20 +6587,20 @@ export async function publishEbayFixedPriceListing(
     condId: number | null,
     includeBestOffer: boolean,
     prodIds: { isbn: string; upc: string; ean: string },
-    specs: Array<{ name: string; value: string }>
+    specs: Array<{ name: string; value: string }>,
+    titleStr: string,
+    condDescStr: string
   ) => {
     const condXml =
       condId !== null ? `<ConditionID>${condId}</ConditionID>` : "";
     const condDescXml =
-      params.conditionDescription?.trim() &&
-      condId !== null &&
-      condId !== 1000
-        ? `<ConditionDescription>${escapeXml(params.conditionDescription.trim().slice(0, 1000))}</ConditionDescription>`
+      condDescStr.trim() && condId !== null && condId !== 1000
+        ? `<ConditionDescription>${escapeXml(condDescStr.trim().slice(0, 1000))}</ConditionDescription>`
         : "";
     const prodDetailsXml = buildProductDetailsXml(prodIds);
     const dynamicSpecXml = buildSpecsXml(specs);
     return `<Item>
-    <Title>${escapeXml(cleanTitle)}</Title>
+    <Title>${escapeXml(titleStr)}</Title>
     <SKU>${escapeXml(cleanSku)}</SKU>
     <Description><![CDATA[${safeDescHtml}]]></Description>
     <PrimaryCategory>
@@ -6678,7 +6681,7 @@ ${picXml}
   let activeCond = candidateQueue[0];
   let condIndex = 0;
   const activeProdIds = { isbn: prodIsbn, upc: prodUpc, ean: prodEan };
-  let activeSpecs = [...filteredSpecs];
+  const activeSpecs = [...filteredSpecs];
   const activeSpecKeys = new Set(activeSpecs.map((s) => s.name.toLowerCase()));
   let cachedAspects: EbayTaxonomyAspect[] | null =
     preValidated.aspectsMeta.length > 0 ? preValidated.aspectsMeta : null;
@@ -6783,867 +6786,68 @@ ${picXml}
     return null;
   };
 
-  const publishViaSellInventoryRest = async (): Promise<{
-    itemId: string;
-    listingUrl: string;
-    conditionId: number | null;
-    conditionName: string;
-    sku: string;
-  }> => {
-    const fulfillmentPolicyId =
-      chosenShippingProfileId ||
-      sellerDefaults.calculatedShippingProfileId ||
-      sellerDefaults.freeShippingProfileId;
-    const paymentPolicyId = sellerDefaults.paymentProfileId;
-    const returnPolicyId = sellerDefaults.returnProfileId;
 
-    if (!fulfillmentPolicyId || !paymentPolicyId || !returnPolicyId) {
-      throw new Error(
-        "eBay Sell Account Business Policies (fulfillment, payment, return) are required for Sell Inventory REST publishing."
-      );
-    }
+  // TRADING API ONLY: Publishes via `AddFixedPriceItem` so every Listing Studio
+  // listing behaves identically to Seller Hub listings and keeps Custom SKU editable live.
+  let activeTitle = cleanTitle;
+  let activeCondDesc = cleanConditionDesc;
+  let addedBundleToTitle = false;
+  let strippedCondDesc = false;
+  let transientRetries = 0;
 
-    const ensureDefaultLocation = async (): Promise<string> => {
-      const defaultKey = "rcc-us-default";
-      try {
-        await ebayRequest(
-          `/sell/inventory/v1/location/${encodeURIComponent(defaultKey)}`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              location: {
-                address: {
-                  postalCode: cleanOriginZip,
-                  country: "US",
-                },
-              },
-              locationTypes: ["WAREHOUSE"],
-              merchantLocationStatus: "ENABLED",
-              name: "Default Shipping Location",
-            }),
-          }
-        );
-      } catch (locErr) {
-        const msg = locErr instanceof Error ? locErr.message : String(locErr);
-        // 25803 / already exists is safe to ignore
-        if (!/already exists|25803/i.test(msg)) {
-          console.warn("[ebay REST] location creation note:", msg);
-        }
-      }
-      return defaultKey;
-    };
-
-    // 1. Ensure a valid eBay merchant inventory location exists (reuse cached REST key when available)
-    let merchantLocationKey = sellerDefaults.merchantLocationKey || "";
-    if (!merchantLocationKey) {
-      try {
-        const locRes = await ebayRequest<{
-          locations?: Array<{
-            merchantLocationKey?: string;
-            merchantLocationStatus?: string;
-          }>;
-        }>("/sell/inventory/v1/location?limit=10");
-        const enabledLoc = (locRes.locations || []).find(
-          (l) =>
-            l.merchantLocationKey &&
-            l.merchantLocationStatus !== "DISABLED"
-        );
-        merchantLocationKey = enabledLoc?.merchantLocationKey || "";
-      } catch {
-        // create default location below
-      }
-    }
-    let triedDefaultLocation = merchantLocationKey === "rcc-us-default";
-    if (!merchantLocationKey) {
-      merchantLocationKey = await ensureDefaultLocation();
-      triedDefaultLocation = true;
-    }
-
-    const condIdToRestEnum = (id: number | null): string | null => {
-      switch (id) {
-        case null:
-          return null;
-        case 1000:
-          return "NEW";
-        case 1500:
-          return "NEW_OTHER";
-        case 1750:
-          return "NEW_WITH_DEFECTS";
-        case 2000:
-          return "CERTIFIED_REFURBISHED";
-        case 2010:
-          return "EXCELLENT_REFURBISHED";
-        case 2020:
-          return "VERY_GOOD_REFURBISHED";
-        case 2030:
-          return "GOOD_REFURBISHED";
-        case 2500:
-          return "SELLER_REFURBISHED";
-        case 2750:
-          return "LIKE_NEW";
-        case 2990:
-          return "PRE_OWNED_EXCELLENT";
-        case 3000:
-          return "USED_EXCELLENT";
-        case 3010:
-          return "PRE_OWNED_FAIR";
-        case 4000:
-          return "USED_VERY_GOOD";
-        case 5000:
-          return "USED_GOOD";
-        case 6000:
-          return "USED_ACCEPTABLE";
-        case 7000:
-          return "FOR_PARTS_OR_NOT_WORKING";
-        default:
-          switch (params.conditionChoice) {
-            case "new_sealed":
-            case "new_with_tags":
-              return "NEW";
-            case "new_opened":
-            case "new_without_tags":
-              return "NEW_OTHER";
-            case "new_with_defects":
-              return "NEW_WITH_DEFECTS";
-            case "pre_owned_excellent":
-              return "PRE_OWNED_EXCELLENT";
-            case "pre_owned_fair":
-              return "PRE_OWNED_FAIR";
-            case "for_parts":
-              return "FOR_PARTS_OR_NOT_WORKING";
-            default:
-              return "USED_EXCELLENT";
-          }
-      }
-    };
-
-    const validUrls = params.imageUrls
-      .filter((u) => /^https?:\/\//i.test(u))
-      .slice(0, 24);
-
-    // Sell Inventory REST API rejects forward slashes in the {sku} path segment
-    const restSku = cleanSku.replace(/[^a-zA-Z0-9._ -]/g, "-").slice(0, 50);
-
-    // Safety guard: NEVER overwrite an already-PUBLISHED active eBay listing sharing this SKU!
-    try {
-      const existingCheck = await ebayRequest<{ offers?: EbayOfferRecord[] }>(
-        `/sell/inventory/v1/offer?sku=${encodeURIComponent(restSku)}`
-      );
-      const liveCollision = (existingCheck.offers ?? []).find(
-        (o) =>
-          o.status === "PUBLISHED" || o.listing?.listingStatus === "ACTIVE"
-      );
-      if (liveCollision) {
-        const liveId = liveCollision.listing?.listingId || liveCollision.offerId;
-        throw new Error(
-          `SKU "${restSku}" is already used by an active eBay listing (#${liveId}). Please bump or change the SKU before publishing so you don't overwrite that listing.`
-        );
-      }
-    } catch (checkErr) {
-      if (
-        checkErr instanceof Error &&
-        checkErr.message.includes("already used by an active eBay listing")
-      ) {
-        throw checkErr;
-      }
-      // 404 / no existing offers for this SKU is expected for brand-new SKUs
-    }
-
-    const triedRestConds = new Set<string>();
-    const isPlaceholderBrandOrMpn = (v: string) =>
-      !v ||
-      /^(does\s*not\s*apply|n\/?a|none|unbranded|unknown|not\s*applicable|generic|no\s*brand)$/i.test(
-        v.trim()
-      );
-    // eBay's Sell Inventory REST /publish maps top-level product.brand + product.mpn
-    // to <BrandMPN> and rejects error 25002 if only one is provided or either is a placeholder.
-    // Brand & MPN are always still sent inside product.aspects.
-    let includeBrandMpn =
-      !isPlaceholderBrandOrMpn(prodBrand) && !isPlaceholderBrandOrMpn(prodMpn);
-    let includeConditionDesc = Boolean(cleanConditionDesc);
-    let includeAutoDecline = floorVal > 0 && floorVal < Number(priceStr);
-    let activeTitle = cleanTitle;
-    let addedBundleToTitle = false;
-    let activeCategoryId = params.categoryId;
-    let activeDescHtml = safeDescHtml;
-    let strippedHtml = false;
-    let transientRetries = 0;
-    const triedCategories = new Set<string>([activeCategoryId]);
-    const attemptedAspectFixes = new Set<string>();
-    let offerId = "";
-
-    const upsertActiveSpec = (name: string, value: string) => {
-      const cleanName = name.trim().slice(0, 40);
-      const cleanVal = value.trim().slice(0, 65);
-      if (!cleanName || !cleanVal) return;
-      const lower = cleanName.toLowerCase();
-      const idx = activeSpecs.findIndex((s) => s.name.toLowerCase() === lower);
-      if (idx >= 0) {
-        activeSpecs[idx] = { name: cleanName, value: cleanVal };
-      } else {
-        activeSpecs.push({ name: cleanName, value: cleanVal });
-      }
-      activeSpecKeys.add(lower);
-    };
-
-    const removeActiveSpec = (name: string) => {
-      const lower = name.trim().toLowerCase();
-      activeSpecs = activeSpecs.filter((s) => s.name.toLowerCase() !== lower);
-      activeSpecKeys.delete(lower);
-    };
-
-    const parseEbayRestError = (raw: string): {
-      errorId: number | null;
-      message: string;
-      paramValues: string[];
-      paramsByName: Map<string, string>;
-      combinedText: string;
-    } => {
-      const jsonStart = raw.indexOf("{");
-      if (jsonStart !== -1) {
-        try {
-          const parsed = JSON.parse(raw.slice(jsonStart)) as {
-            errors?: Array<{
-              errorId?: number;
-              message?: string;
-              longMessage?: string;
-              parameters?: Array<{ name?: string; value?: string }>;
-            }>;
-          };
-          const first = parsed.errors?.[0];
-          if (first) {
-            const paramsByName = new Map<string, string>();
-            const paramValues: string[] = [];
-            for (const p of first.parameters || []) {
-              const pn = String(p.name ?? "").trim();
-              const pv = String(p.value ?? "").trim();
-              if (pn && pv) paramsByName.set(pn, pv);
-              if (pv) paramValues.push(pv);
-            }
-            const msg = String(first.longMessage || first.message || raw);
-            return {
-              errorId: typeof first.errorId === "number" ? first.errorId : null,
-              message: msg,
-              paramValues,
-              paramsByName,
-              combinedText: [msg, ...paramValues].join(" | "),
-            };
-          }
-        } catch {
-          // fallback to raw text
-        }
-      }
-      return {
-        errorId: null,
-        message: raw,
-        paramValues: [],
-        paramsByName: new Map(),
-        combinedText: raw,
-      };
-    };
-
-    for (let attempt = 0; attempt < 14; attempt++) {
-      const restCondition = condIdToRestEnum(activeCond.id);
-      triedRestConds.add(String(restCondition));
-
-      const aspectsMap: Record<string, string[]> = {};
-      for (const s of activeSpecs) {
-        const k = s.name.trim().slice(0, 40);
-        const v = s.value.trim().slice(0, 65);
-        if (!k || !v) continue;
-        aspectsMap[k] = [v];
-      }
-
-      const invItemPayload: Record<string, unknown> = {
-        availability: {
-          shipToLocationAvailability: {
-            quantity: qty,
-          },
-        },
-        ...(restCondition ? { condition: restCondition } : {}),
-        ...(includeConditionDesc &&
-        cleanConditionDesc &&
-        restCondition &&
-        restCondition !== "NEW"
-          ? {
-              conditionDescription: cleanConditionDesc.slice(0, 1000),
-            }
-          : {}),
-        packageWeightAndSize: {
-          dimensions: {
-            height: hgt,
-            length: len,
-            width: wid,
-            unit: "INCH",
-          },
-          weight: {
-            value: Math.max(0.1, Number((totalOz / 16).toFixed(2))),
-            unit: "POUND",
-          },
-        },
-        product: {
-          title: activeTitle,
-          description: activeDescHtml,
-          aspects: aspectsMap,
-          ...(includeBrandMpn ? { brand: prodBrand, mpn: prodMpn } : {}),
-          imageUrls: validUrls,
-          ...(activeProdIds.isbn ? { isbn: [activeProdIds.isbn] } : {}),
-          ...(activeProdIds.upc ? { upc: [activeProdIds.upc] } : {}),
-          ...(activeProdIds.ean ? { ean: [activeProdIds.ean] } : {}),
-        },
-      };
-
-      const listingPolicies: Record<string, unknown> = {
-        fulfillmentPolicyId,
-        paymentPolicyId,
-        returnPolicyId,
-        ...(includeBestOffer
-          ? {
-              bestOfferTerms: {
-                bestOfferEnabled: true,
-                ...(includeAutoDecline
-                  ? {
-                      autoDeclinePrice: {
-                        value: roundCurrency(floorVal).toFixed(2),
-                        currency: "USD",
-                      },
-                    }
-                  : {}),
-              },
-            }
-          : {}),
-      };
-
-      const offerBody: Record<string, unknown> = {
-        sku: restSku,
-        marketplaceId: "EBAY_US",
-        format: "FIXED_PRICE",
-        availableQuantity: qty,
-        categoryId: activeCategoryId,
-        listingDescription: activeDescHtml,
-        listingDuration: "GTC",
-        merchantLocationKey,
-        pricingSummary: {
-          price: {
-            value: priceStr,
-            currency: "USD",
-          },
-        },
-        listingPolicies,
-      };
-
-      try {
-        // 2. Create or update Inventory Item (Modernized Sell Inventory REST API)
-        await ebayRequest(
-          `/sell/inventory/v1/inventory_item/${encodeURIComponent(restSku)}`,
-          {
-            method: "PUT",
-            body: JSON.stringify(invItemPayload),
-          }
-        );
-
-        // 3. Create or update Offer
-        if (offerId) {
-          await ebayRequest(
-            `/sell/inventory/v1/offer/${encodeURIComponent(offerId)}`,
-            {
-              method: "PUT",
-              body: JSON.stringify(offerBody),
-            }
-          );
-        } else {
-          try {
-            const offerRes = await ebayRequest<{ offerId?: string }>(
-              "/sell/inventory/v1/offer",
-              {
-                method: "POST",
-                body: JSON.stringify(offerBody),
-              }
-            );
-            offerId = offerRes.offerId || "";
-          } catch (offerErr) {
-            const msg =
-              offerErr instanceof Error ? offerErr.message : String(offerErr);
-            if (/already exists/i.test(msg)) {
-              const existingRes = await ebayRequest<{
-                offers?: Array<{
-                  offerId?: string;
-                  status?: string;
-                  listing?: { listingId?: string; listingStatus?: string };
-                }>;
-              }>(
-                `/sell/inventory/v1/offer?sku=${encodeURIComponent(restSku)}`
-              );
-              const existingUnpublished = existingRes.offers?.find(
-                (o) =>
-                  o.status !== "PUBLISHED" &&
-                  o.listing?.listingStatus !== "ACTIVE"
-              );
-              if (!existingUnpublished?.offerId) {
-                throw new Error(
-                  `SKU "${restSku}" already has a live eBay offer. Please change the SKU so you don't overwrite that listing.`
-                );
-              }
-              offerId = existingUnpublished.offerId;
-              await ebayRequest(
-                `/sell/inventory/v1/offer/${encodeURIComponent(offerId)}`,
-                {
-                  method: "PUT",
-                  body: JSON.stringify(offerBody),
-                }
-              );
-            } else {
-              throw offerErr;
-            }
-          }
-        }
-
-        if (!offerId) {
-          throw new Error("eBay Sell Inventory REST API could not create offer.");
-        }
-
-        // 4. Publish Offer -> live eBay Listing ID!
-        const pubRes = await ebayRequest<{ listingId?: string }>(
-          `/sell/inventory/v1/offer/${encodeURIComponent(offerId)}/publish`,
-          { method: "POST" }
-        );
-        const listingId = pubRes.listingId?.trim();
-        if (!listingId) {
-          throw new Error(
-            "eBay REST offer published but did not return a listingId."
-          );
-        }
-
-        return {
-          itemId: listingId,
-          listingUrl: `${webBase}/${listingId}`,
-          conditionId: activeCond.id,
-          conditionName: activeCond.name,
-          sku: restSku,
-        };
-      } catch (restErr) {
-        const errMsg =
-          restErr instanceof Error ? restErr.message : String(restErr);
-        const parsedErr = parseEbayRestError(errMsg);
-        const fullText = parsedErr.combinedText;
-
-        // Self-heal 1: Best Offer unavailable for category
-        if (
-          includeBestOffer &&
-          (isBestOfferUnavailableError(restErr) ||
-            /best\s*offer[^.\n]*(?:not\s*(?:eligible|supported|available|allowed)|unavailable|disabled|cannot|invalid)/i.test(
-              fullText
-            ))
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) Best Offer unavailable for category ${activeCategoryId} — retrying without Best Offer`
-          );
-          includeBestOffer = false;
-          continue;
-        }
-
-        // Self-heal 2: Best Offer auto-decline threshold rejected
-        if (
-          includeBestOffer &&
-          includeAutoDecline &&
-          isBestOfferThresholdError(restErr)
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) auto-decline threshold rejected — retrying with Best Offer enabled (no auto-decline)`
-          );
-          includeAutoDecline = false;
-          continue;
-        }
-
-        // Self-heal 3: Missing or invalid ISBN / UPC / EAN / GTIN / BrandMPN / MPN / Manufacturer
-        if (
-          /\bisbn\b.*(?:missing|invalid|not valid|required|format)/i.test(
-            fullText
-          ) &&
-          activeProdIds.isbn !== "Does not apply"
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) ISBN missing/rejected — retrying with isbn=["Does not apply"]`
-          );
-          activeProdIds.isbn = "Does not apply";
-          continue;
-        }
-        if (
-          /\bupc\b.*(?:missing|invalid|not valid|required|format)/i.test(
-            fullText
-          ) &&
-          activeProdIds.upc !== "Does not apply"
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) UPC missing/rejected — retrying with upc=["Does not apply"]`
-          );
-          activeProdIds.upc = "Does not apply";
-          continue;
-        }
-        if (
-          /\b(?:ean|gtin)\b.*(?:missing|invalid|not valid|required|format)/i.test(
-            fullText
-          ) &&
-          activeProdIds.ean !== "Does not apply"
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) EAN/GTIN missing/rejected — retrying with ean=["Does not apply"]`
-          );
-          activeProdIds.ean = "Does not apply";
-          continue;
-        }
-        if (/brandmpn/i.test(fullText) && includeBrandMpn) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) BrandMPN rejected — retrying with Brand/MPN in aspects only`
-          );
-          includeBrandMpn = false;
-          continue;
-        }
-        if (
-          /\bmpn\b.*(?:missing|required|invalid)/i.test(fullText) &&
-          !activeSpecKeys.has("mpn")
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) MPN missing — setting MPN="Does not apply"`
-          );
-          upsertActiveSpec("MPN", "Does not apply");
-          continue;
-        }
-
-        // Self-heal 4a: Error 25129 / Incompatible Dependent Aspect (e.g. "Regular is not a valid Size Type for the Size 3")
-        // or Unsupported Custom Aspect Value (e.g. "no longer support custom values for Size")
-        const depMatch = fullText.match(
-          /([A-Za-z0-9 &/'".+-]+?)\s+is\s+not\s+a\s+valid\s+([A-Za-z0-9 &/'-]+?)\s+for\s+the\s+([A-Za-z0-9 &/'-]+?)\s+([A-Za-z0-9 ./'-]+?)(?:\.|,|\||$)/i
-        );
-        if (depMatch) {
-          const badVal = depMatch[1].trim();
-          const targetAspect = depMatch[2].trim();
-          const driverAspect = depMatch[3].trim();
-          const driverVal = depMatch[4].trim();
-          const fixKey = `dep:${targetAspect.toLowerCase()}:${badVal.toLowerCase()}:${driverAspect.toLowerCase()}:${driverVal.toLowerCase()}`;
-          if (!attemptedAspectFixes.has(fixKey)) {
-            attemptedAspectFixes.add(fixKey);
-            const resolved = await resolveCompatibleEbayDependentAspect({
-              categoryId: activeCategoryId,
-              targetAspect,
-              badValue: badVal,
-              driverAspect,
-              driverValue: driverVal,
-            });
-            if (resolved.action === "replace") {
-              console.warn(
-                `[ebay REST] publish(${restSku}) self-healed dependent aspect ${targetAspect}: "${badVal}" -> "${resolved.value}" (for ${driverAspect}="${driverVal}")`
-              );
-              upsertActiveSpec(targetAspect, resolved.value);
-              continue;
-            } else if (resolved.action === "remove") {
-              console.warn(
-                `[ebay REST] publish(${restSku}) removed incompatible optional aspect ${targetAspect}="${badVal}"`
-              );
-              removeActiveSpec(targetAspect);
-              continue;
-            }
-          }
-        }
-
-        // Self-heal 4a-ii: Error 25129 / 25002 custom or invalid value for an aspect
-        const customAspectFromMsg =
-          fullText.match(/no longer support custom values for\s+([^.\n,|]+?)(?:\.|,|\||$)/i)?.[1]?.trim() ||
-          fullText.match(/(?:invalid|not a valid)\s+(?:trait\s+)?value(?:\(s\))?\s+for\s+(?:eBay recommended trait name\s+)?['"]?([^."'\n,|]+?)['"]?(?:\.|,|\||$)/i)?.[1]?.trim() ||
-          (parsedErr.errorId === 25129 ? parsedErr.paramsByName.get("3")?.trim() : undefined);
-        if (customAspectFromMsg) {
-          const currentSpec = activeSpecs.find(
-            (s) => s.name.toLowerCase() === customAspectFromMsg.toLowerCase()
-          );
-          const badVal =
-            parsedErr.paramsByName.get("4")?.trim() || currentSpec?.value || "";
-          const fixKey = `custom:${customAspectFromMsg.toLowerCase()}:${badVal.toLowerCase()}`;
-          if (badVal && !attemptedAspectFixes.has(fixKey)) {
-            attemptedAspectFixes.add(fixKey);
-            // If it's Size and we haven't checked Size Type compatibility yet, check dependent Size Type first!
-            if (customAspectFromMsg.toLowerCase() === "size") {
-              const curSt =
-                activeSpecs.find((s) => s.name.toLowerCase() === "size type")
-                  ?.value || "Regular";
-              const depFix = await resolveCompatibleEbayDependentAspect({
-                categoryId: activeCategoryId,
-                targetAspect: "Size Type",
-                badValue: curSt,
-                driverAspect: "Size",
-                driverValue: badVal,
-              });
-              if (depFix.action === "replace") {
-                console.warn(
-                  `[ebay REST] publish(${restSku}) self-healed Size Type -> "${depFix.value}" for Size="${badVal}"`
-                );
-                upsertActiveSpec("Size Type", depFix.value);
-                continue;
-              }
-            }
-            const rep = await resolveValidEbayAspectReplacement({
-              categoryId: activeCategoryId,
-              aspectName: customAspectFromMsg,
-              badValue: badVal,
-            });
-            if (rep.action === "replace") {
-              console.warn(
-                `[ebay REST] publish(${restSku}) self-healed ${customAspectFromMsg}: "${badVal}" -> "${rep.value}"`
-              );
-              upsertActiveSpec(customAspectFromMsg, rep.value);
-              continue;
-            } else if (rep.action === "remove") {
-              console.warn(
-                `[ebay REST] publish(${restSku}) removed unsupported optional ${customAspectFromMsg}="${badVal}"`
-              );
-              removeActiveSpec(customAspectFromMsg);
-              continue;
-            }
-          }
-        }
-
-        // Self-heal 4b: Missing required item specifics / aspects (validated against Taxonomy REST API)
-        const missingAspectNames = new Set<string>();
-        for (const m of fullText.matchAll(
-          /The item specific\s+['"]?([^."'\n|]+?)['"]?\s+is missing/gi
-        )) {
-          if (m[1]?.trim()) missingAspectNames.add(m[1].trim());
-        }
-        for (const m of fullText.matchAll(
-          /(?:missing|required)\s+(?:item\s+specific|aspect)s?[:\s]+['"]?([^."'\n,|]+?)['"]?(?:\.|,|\||$)/gi
-        )) {
-          if (m[1]?.trim()) missingAspectNames.add(m[1].trim());
-        }
-        for (const m of fullText.matchAll(
-          /aspect\s+['"]?([^."'\n|]+?)['"]?\s+is\s+(?:missing|required)/gi
-        )) {
-          if (m[1]?.trim()) missingAspectNames.add(m[1].trim());
-        }
-        const missingAspects = [...missingAspectNames].filter(
-          (name) => name && !activeSpecKeys.has(name.toLowerCase())
-        );
-        if (missingAspects.length > 0) {
-          if (cachedAspects === null) {
-            cachedAspects = await fetchEbayCategoryAspects(activeCategoryId);
-          }
-          let addedAny = false;
-          for (const aspName of missingAspects) {
-            const meta = cachedAspects.find(
-              (a) =>
-                a.localizedAspectName?.trim().toLowerCase() ===
-                aspName.toLowerCase()
-            );
-            const safeVal = pickSafeFallbackAspectValue(aspName, meta);
-            if (safeVal) {
-              const canonicalName =
-                meta?.localizedAspectName?.trim() || aspName;
-              upsertActiveSpec(canonicalName, safeVal);
-              activeSpecKeys.add(aspName.toLowerCase());
-              addedAny = true;
-              console.warn(
-                `[ebay REST] publish(${restSku}) auto-filled missing required specific ${canonicalName}="${safeVal}" for category ${activeCategoryId}`
-              );
-            }
-          }
-          if (addedAny) continue;
-        }
-
-        // Self-heal 4c: eBay SPx_ItemConditionField_IrrelventTerms (error 25019) rejects conditionDescription
-        if (
-          includeConditionDesc &&
-          /SPx_ItemConditionField|item\s+condition\s+description\s+field|condition\s+unrelated\s+information/i.test(
-            fullText
-          )
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) conditionDescription rejected by eBay SPx filter — retrying without conditionDescription`
-          );
-          includeConditionDesc = false;
-          continue;
-        }
-
-        // Self-heal 4c-bundle: eBay LP_Miscat_* (error 25019) requires the word "Bundle" in the title
-        // when selling an electronic device (GPS, camera, console, etc.) with accessories
-        if (
-          !addedBundleToTitle &&
-          !/\bbundle\b/i.test(activeTitle) &&
-          /LP_Miscat_|include the word\s+(?:["“']|&ldquo;|&quot;)?bundle/i.test(
-            fullText
-          )
-        ) {
-          const inserted = /\bw\/|\bwith\b/i.test(activeTitle)
-            ? activeTitle.replace(/\s+(w\/|with)\b/i, " Bundle $1")
-            : `${activeTitle} Bundle`;
-          if (inserted.length <= 80) {
-            activeTitle = inserted;
-          } else {
-            const trimmed = inserted
-              .replace(
-                /\b(Automotive|Portable|Original|Genuine|Complete|Vehicle)\s+/gi,
-                ""
-              )
-              .replace(/\s+/g, " ")
-              .trim();
-            activeTitle =
-              trimmed.length <= 80
-                ? trimmed
-                : trimmed.slice(0, 80).replace(/\s+\S*$/, "").trim();
-          }
-          addedBundleToTitle = true;
-          console.warn(
-            `[ebay REST] publish(${restSku}) eBay LP_Miscat bundle filter triggered — auto-updated title to "${activeTitle}" and retrying`
-          );
-          continue;
-        }
-
-        // Self-heal 4d: Prohibited HTML / Active Content in listingDescription -> strip to clean paragraphs
-        if (
-          !strippedHtml &&
-          /active\s*content|html\s*(?:tag|code|not\s*allowed)|javascript|listingDescription/i.test(
-            fullText
-          )
-        ) {
-          const plainOnly = activeDescHtml
-            .replace(/<br\s*\/?>/gi, "\n")
-            .replace(/<\/(?:p|div|li|h[1-6])>/gi, "\n")
-            .replace(/<[^>]+>/g, " ")
-            .replace(/\s+\n/g, "\n")
-            .replace(/\n{3,}/g, "\n\n")
-            .trim();
-          activeDescHtml = plainOnly
-            .split(/\n{2,}/)
-            .map((p) => `<p>${escapeXml(p.trim())}</p>`)
-            .join("");
-          strippedHtml = true;
-          console.warn(
-            `[ebay REST] publish(${restSku}) stripped HTML formatting from description and retrying`
-          );
-          continue;
-        }
-
-        // Self-heal 4e: Invalid or non-leaf category ID (error 25005) -> auto-switch to live leaf category
-        if (
-          parsedErr.errorId === 25005 ||
-          /(?:not\s+a\s+leaf\s+category|invalid\s+category|category\s+id\s+is\s+not\s+valid)/i.test(
-            fullText
-          )
-        ) {
-          const suggestions = await suggestEbayCategories(cleanTitle);
-          const nextCat = suggestions.find(
-            (c) => c.categoryId && !triedCategories.has(c.categoryId)
-          );
-          if (nextCat) {
-            triedCategories.add(nextCat.categoryId);
-            activeCategoryId = nextCat.categoryId;
-            const reval = await normalizeAndValidateEbayAspects({
-              categoryId: activeCategoryId,
-              specs: activeSpecs,
-              title: cleanTitle,
-              brand: prodBrand,
-              conditionChoice: params.conditionChoice,
-            });
-            activeSpecs = reval.specs;
-            activeSpecKeys.clear();
-            for (const s of activeSpecs) activeSpecKeys.add(s.name.toLowerCase());
-            cachedAspects = reval.aspectsMeta;
-            console.warn(
-              `[ebay REST] publish(${restSku}) switched non-leaf/invalid category -> #${activeCategoryId} (${nextCat.categoryPath})`
-            );
-            continue;
-          }
-        }
-
-        // Self-heal 5: Invalid condition enum for category — advance through Metadata-resolved candidateQueue
-        if (
-          isInvalidConditionError(restErr) ||
-          /condition[^.\n]*(?:invalid|not\s*(?:valid|supported|applicable|allowed)|required|missing)/i.test(
-            fullText
-          )
-        ) {
-          let nextIdx = condIndex + 1;
-          while (
-            nextIdx < candidateQueue.length &&
-            triedRestConds.has(String(condIdToRestEnum(candidateQueue[nextIdx].id)))
-          ) {
-            nextIdx += 1;
-          }
-          if (nextIdx < candidateQueue.length) {
-            const nextCond = candidateQueue[nextIdx];
-            console.warn(
-              `[ebay REST] publish(${restSku}) rejected condition=${restCondition} for category ${activeCategoryId} — retrying with ConditionID=${nextCond.id} (${nextCond.name})`
-            );
-            condIndex = nextIdx;
-            activeCond = nextCond;
-            continue;
-          }
-        }
-
-        // Self-heal 6: Invalid/disabled merchantLocationKey or missing Country/PostalCode -> switch to default location
-        if (
-          !triedDefaultLocation &&
-          /merchant\s*location|inventory\s*location|item\.country|postal\s*code|country\s+is\s+required/i.test(
-            fullText
-          )
-        ) {
-          console.warn(
-            `[ebay REST] publish(${restSku}) location "${merchantLocationKey}" rejected — switching to default location`
-          );
-          merchantLocationKey = await ensureDefaultLocation();
-          triedDefaultLocation = true;
-          continue;
-        }
-
-        // Self-heal 7: Transient eBay 5xx / 25001 system error -> brief backoff retry
-        if (
-          transientRetries < 2 &&
-          (parsedErr.errorId === 25001 ||
-            /system error has occurred|\(50[0234]\)/i.test(errMsg))
-        ) {
-          transientRetries += 1;
-          console.warn(
-            `[ebay REST] publish(${restSku}) transient eBay error (retry ${transientRetries}/2) — retrying in 1.2s`
-          );
-          await new Promise((r) => setTimeout(r, 1200));
-          continue;
-        }
-
-        throw new Error(formatFriendlyEbayError(restErr));
-      }
-    }
-
-    throw new Error(
-      `eBay Sell Inventory REST publish(${restSku}) exhausted retry attempts.`
-    );
-  };
-
-  // PRIMARY PATH: Modernized eBay Sell Inventory REST API (OAuth 2.0, 2M/day quota, zero Trading API calls)
-  const hasRestBusinessPolicies = Boolean(
-    sellerDefaults.useSellerProfiles &&
-      sellerDefaults.paymentProfileId &&
-      sellerDefaults.returnProfileId &&
-      (chosenShippingProfileId ||
-        sellerDefaults.calculatedShippingProfileId ||
-        sellerDefaults.freeShippingProfileId)
-  );
-  if (hasRestBusinessPolicies) {
-    return await publishViaSellInventoryRest();
-  }
-
-  // LEGACY FALLBACK ONLY: Used only when eBay Business Policies are not enabled on the seller's account.
   for (let attempt = 0; attempt < 12; attempt++) {
     try {
       resXml = await ebayTradingRequest(
         "AddFixedPriceItem",
-        buildItemXml(activeCond.id, includeBestOffer, activeProdIds, activeSpecs)
+        buildItemXml(
+          activeCond.id,
+          includeBestOffer,
+          activeProdIds,
+          activeSpecs,
+          activeTitle,
+          activeCondDesc
+        )
       );
       break;
     } catch (addErr) {
       const errMsg = addErr instanceof Error ? addErr.message : String(addErr);
-      if (/#518|exceeded usage limit/i.test(errMsg)) {
+
+      // Self-heal: eBay LP_Miscat_* (error 25019) requires the word "Bundle" in title when accessories are listed with a device
+      if (
+        !addedBundleToTitle &&
+        !/\bbundle\b/i.test(activeTitle) &&
+        /LP_Miscat_|include the word\s+(?:["“']|&ldquo;|&quot;)?bundle/i.test(errMsg)
+      ) {
+        let withBundle = /\s+(w\/|with)\b/i.test(activeTitle)
+          ? activeTitle.replace(/\s+(w\/|with)\b/i, " Bundle $1")
+          : `${activeTitle} Bundle`;
+        if (withBundle.length > 80) {
+          withBundle = `${activeTitle.slice(0, 73).trim()} Bundle`;
+        }
+        activeTitle = withBundle.slice(0, 80).trim();
+        addedBundleToTitle = true;
         console.warn(
-          `[ebay] AddFixedPriceItem(${cleanSku}) hit Trading API #518 daily limit — attempting Sell Inventory REST API!`
+          `[ebay] AddFixedPriceItem(${cleanSku}) eBay LP_Miscat bundle filter triggered — auto-updated title to "${activeTitle}" and retrying`
         );
-        return await publishViaSellInventoryRest();
+        continue;
       }
+
+      // Self-heal: eBay SPx_ItemConditionField_IrrelventTerms (error 25019) rejects conditionDescription wording
+      if (
+        !strippedCondDesc &&
+        activeCondDesc &&
+        /SPx_ItemConditionField|ConditionDescription|condition description|irrelevant/i.test(
+          errMsg
+        )
+      ) {
+        strippedCondDesc = true;
+        activeCondDesc = "";
+        console.warn(
+          `[ebay] AddFixedPriceItem(${cleanSku}) eBay rejected ConditionDescription — stripping and retrying`
+        );
+        continue;
+      }
+
       if (isBestOfferUnavailableError(addErr) && includeBestOffer) {
         console.warn(
           `[ebay] AddFixedPriceItem(${cleanSku}) hit Best Offer unavailable for category ${params.categoryId} — retrying without Best Offer:`,
@@ -7723,7 +6927,18 @@ ${picXml}
         activeCond = nextCond;
         continue;
       }
-      throw addErr;
+      if (
+        transientRetries < 2 &&
+        (/#25001|system error has occurred|\(50[0234]\)/i.test(errMsg))
+      ) {
+        transientRetries += 1;
+        console.warn(
+          `[ebay] AddFixedPriceItem(${cleanSku}) transient eBay error (retry ${transientRetries}/2) — retrying in 1.2s`
+        );
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      throw new Error(formatFriendlyEbayError(addErr));
     }
   }
 
