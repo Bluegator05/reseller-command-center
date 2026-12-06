@@ -1560,7 +1560,9 @@ export function updateDemoExtensionJob(params: {
           ? `https://poshmark.com/listing/${extId}`
           : job.marketplace === "mercari"
             ? `https://www.mercari.com/us/item/${extId}/`
-            : `https://www.facebook.com/marketplace/item/${extId}/`;
+            : job.marketplace === "depop"
+              ? "https://www.depop.com/sellinghub/selling/"
+              : `https://www.facebook.com/marketplace/item/${extId}/`;
 
       const created: MarketplaceListing = {
         id: `lst-${job.marketplace}-${Date.now()}`,

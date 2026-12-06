@@ -242,25 +242,42 @@ function resolveMarketplaceUrl(
   externalId: string | null | undefined,
   title: string
 ): string {
-  if (externalUrl) return externalUrl;
+  const cleanUrl = (externalUrl || "").trim();
+  const domainByMarket: Record<MarketplaceType, string> = {
+    ebay: "ebay.com",
+    etsy: "etsy.com",
+    poshmark: "poshmark.com",
+    mercari: "mercari.com",
+    depop: "depop.com",
+    facebook: "facebook.com",
+  };
+  if (
+    cleanUrl &&
+    cleanUrl.toLowerCase().includes(domainByMarket[marketplace]) &&
+    !/\/(?:poshmark|mercari|depop|facebook)-\d+\/?$/i.test(cleanUrl)
+  ) {
+    return cleanUrl;
+  }
+  const cleanId = (externalId || "").trim();
+  const isSyntheticId = /^(?:poshmark|mercari|depop|facebook)-\d+$/i.test(cleanId);
   const q = encodeURIComponent(title);
   switch (marketplace) {
     case "ebay":
-      return externalId
-        ? `https://www.ebay.com/itm/${externalId}`
+      return cleanId && !isSyntheticId
+        ? `https://www.ebay.com/itm/${cleanId}`
         : `https://www.ebay.com/sch/i.html?_nkw=${q}`;
     case "etsy":
-      return externalId
-        ? `https://www.etsy.com/listing/${externalId}`
+      return cleanId && !isSyntheticId
+        ? `https://www.etsy.com/listing/${cleanId}`
         : `https://www.etsy.com/search?q=${q}`;
     case "poshmark":
       return `https://poshmark.com/search?query=${q}`;
     case "mercari":
       return `https://www.mercari.com/search/?keyword=${q}`;
     case "depop":
-      return externalId
-        ? `https://www.depop.com/products/${externalId}/`
-        : `https://www.depop.com/search/?q=${q}`;
+      return cleanId && !isSyntheticId && !/^(create|new|drafts?)$/i.test(cleanId)
+        ? `https://www.depop.com/products/${cleanId}/`
+        : "https://www.depop.com/sellinghub/selling/";
     case "facebook":
       return `https://www.facebook.com/marketplace/search/?query=${q}`;
   }

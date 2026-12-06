@@ -824,7 +824,9 @@ export async function PATCH(request: Request) {
           ? `https://poshmark.com/listing/${fallbackExtId}`
           : job.marketplace === "mercari"
             ? `https://www.mercari.com/us/item/${fallbackExtId}/`
-            : `https://www.facebook.com/marketplace/item/${fallbackExtId}/`;
+            : job.marketplace === "depop"
+              ? "https://www.depop.com/sellinghub/selling/"
+              : `https://www.facebook.com/marketplace/item/${fallbackExtId}/`;
 
       const cleanUrl = (externalUrl || "").trim();
       let resolvedExtId =
@@ -838,6 +840,9 @@ export async function PATCH(request: Request) {
         } else if (job.marketplace === "mercari") {
           const m = cleanUrl.match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i);
           if (m) resolvedExtId = m[1];
+        } else if (job.marketplace === "depop") {
+          const m = cleanUrl.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+          if (m && !/^(create|new|drafts?)$/i.test(m[1])) resolvedExtId = m[1];
         } else if (job.marketplace === "facebook") {
           const m = cleanUrl.match(/\/item\/(\d{6,})/);
           if (m) resolvedExtId = m[1];
@@ -845,6 +850,13 @@ export async function PATCH(request: Request) {
       }
 
       let safeUrl = cleanUrl || fallbackUrl;
+      if (
+        job.marketplace === "depop" &&
+        resolvedExtId &&
+        !/^depop-\d+$/i.test(resolvedExtId)
+      ) {
+        safeUrl = `https://www.depop.com/products/${resolvedExtId}/`;
+      }
       let safeExtId = resolvedExtId || fallbackExtId;
 
       // Cross-item URL/ID collision guard: never link this item to a Poshmark/Mercari listing owned by a different item
