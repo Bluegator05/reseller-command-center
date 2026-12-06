@@ -2,7 +2,7 @@
 -- Run this script in the Supabase SQL Editor.
 
 -- 1. ENUMS
-CREATE TYPE marketplace_type AS ENUM ('ebay', 'etsy', 'poshmark', 'mercari', 'facebook');
+CREATE TYPE marketplace_type AS ENUM ('ebay', 'etsy', 'poshmark', 'mercari', 'facebook', 'depop');
 CREATE TYPE master_item_status AS ENUM ('draft', 'active', 'sold', 'archived');
 CREATE TYPE listing_status AS ENUM ('draft', 'active', 'ended', 'sold', 'error');
 CREATE TYPE job_action_type AS ENUM ('create', 'update_price', 'delist', 'end_and_sell_similar', 'send_offer', 'promote_listing');

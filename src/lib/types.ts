@@ -3,7 +3,8 @@ export type MarketplaceType =
   | "etsy"
   | "poshmark"
   | "mercari"
-  | "facebook";
+  | "facebook"
+  | "depop";
 
 export type MasterItemStatus = "draft" | "active" | "sold" | "archived";
 

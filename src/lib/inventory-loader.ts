@@ -25,7 +25,7 @@ interface JoinedListingRecord extends MarketplaceListing {
 }
 
 function emptyChannelCounts(): Record<MarketplaceType, number> {
-  return { ebay: 0, etsy: 0, poshmark: 0, mercari: 0, facebook: 0 };
+  return { ebay: 0, etsy: 0, poshmark: 0, mercari: 0, facebook: 0, depop: 0 };
 }
 
 export async function loadCommandCenterData(): Promise<CommandCenterPayload> {

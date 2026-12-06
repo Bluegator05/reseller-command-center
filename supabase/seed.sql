@@ -7,7 +7,8 @@ VALUES
   ('etsy', false, 9.50, 5.00),
   ('poshmark', false, 20.00, 12.00),
   ('mercari', false, 10.00, 5.00),
-  ('facebook', false, 5.00, 0.00)
+  ('facebook', false, 5.00, 0.00),
+  ('depop', false, 3.30, 0.00)
 ON CONFLICT (marketplace) DO NOTHING;
 
 INSERT INTO stale_rules (name, marketplace, min_days_listed, max_views, max_watchers, recommended_action, price_drop_pct, auto_execute, is_active)

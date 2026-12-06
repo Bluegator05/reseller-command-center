@@ -22,6 +22,7 @@ const DEFAULT_FEES: Record<MarketplaceType, number> = {
   poshmark: 20.0,
   mercari: 10.0,
   facebook: 5.0,
+  depop: 3.3,
 };
 
 export interface ProcessSaleInput {

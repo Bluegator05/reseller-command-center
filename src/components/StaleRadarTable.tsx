@@ -162,6 +162,7 @@ const MATRIX_CHANNELS: Array<{
   { key: "ebay", label: "eBay", feePct: 13.25, markupPct: 0 },
   { key: "poshmark", label: "Poshmark", feePct: 20, markupPct: 12 },
   { key: "mercari", label: "Mercari", feePct: 10, markupPct: 5 },
+  { key: "depop", label: "Depop", feePct: 3.3, markupPct: 0 },
   { key: "etsy", label: "Etsy", feePct: 9.5, markupPct: 5 },
   { key: "facebook", label: "Facebook", feePct: 5, markupPct: 0 },
 ];
@@ -256,6 +257,10 @@ function resolveMarketplaceUrl(
       return `https://poshmark.com/search?query=${q}`;
     case "mercari":
       return `https://www.mercari.com/search/?keyword=${q}`;
+    case "depop":
+      return externalId
+        ? `https://www.depop.com/products/${externalId}/`
+        : `https://www.depop.com/search/?q=${q}`;
     case "facebook":
       return `https://www.facebook.com/marketplace/search/?query=${q}`;
   }
@@ -599,12 +604,14 @@ export function StaleRadarTable({
     const eligibleByChannel: Record<CrossListTarget, string[]> = {
       poshmark: [],
       mercari: [],
+      depop: [],
       facebook: [],
       etsy: [],
     };
     const channels: CrossListTarget[] = [
       "poshmark",
       "mercari",
+      "depop",
       "facebook",
       "etsy",
     ];
@@ -1250,6 +1257,9 @@ export function StaleRadarTable({
                       <option value="mercari">
                         Mercari ({bulkPreview.eligibleByChannel.mercari.length})
                       </option>
+                      <option value="depop">
+                        Depop ({bulkPreview.eligibleByChannel.depop.length})
+                      </option>
                       <option value="facebook">
                         FB Marketplace (
                         {bulkPreview.eligibleByChannel.facebook.length})
@@ -1598,7 +1608,7 @@ export function StaleRadarTable({
         <div className="max-h-[70vh] overflow-auto relative">
           <div className="min-w-[1180px]">
             {/* FROZEN Sticky Column Header (top-0 inside the scroll viewport!) */}
-            <div className="sticky top-0 z-30 grid grid-cols-[minmax(330px,1.55fr)_repeat(5,minmax(155px,1fr))] bg-white border-b border-[#DCE2DF] shadow-[0_2px_8px_rgba(20,21,26,0.05)]">
+            <div className="sticky top-0 z-30 grid grid-cols-[minmax(330px,1.55fr)_repeat(6,minmax(145px,1fr))] bg-white border-b border-[#DCE2DF] shadow-[0_2px_8px_rgba(20,21,26,0.05)]">
               <div className="sticky left-0 z-40 bg-white px-4 py-3.5 flex items-center gap-3 border-r border-[#EEF1EF]">
                 <input
                   type="checkbox"
@@ -1702,7 +1712,7 @@ export function StaleRadarTable({
                   return (
                     <div
                       key={row.listing_id}
-                      className={`grid grid-cols-[minmax(330px,1.55fr)_repeat(5,minmax(155px,1fr))] transition-colors ${
+                      className={`grid grid-cols-[minmax(330px,1.55fr)_repeat(6,minmax(145px,1fr))] transition-colors ${
                         isSelected
                           ? "bg-[#F0FDF9]"
                           : "bg-white hover:bg-[#FAFBF9]"
@@ -1865,7 +1875,7 @@ export function StaleRadarTable({
                                 );
                               })()}
                               <span className="text-[10px] font-mono text-[#7C858D]">
-                                {activeChannelCount}/5 live
+                                {activeChannelCount}/6 live
                               </span>
                             </div>
 

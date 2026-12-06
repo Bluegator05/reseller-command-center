@@ -1674,7 +1674,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             onBulkCrossListMarketplace={handleBulkCrossListMarketplace}
             onListEverywhere={async (row) => {
               const missing = (
-                ["etsy", "poshmark", "mercari", "facebook"] as Array<
+                ["etsy", "poshmark", "mercari", "depop", "facebook"] as Array<
                   Exclude<MarketplaceType, "ebay">
                 >
               ).filter(

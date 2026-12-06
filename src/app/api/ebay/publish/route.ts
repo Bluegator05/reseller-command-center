@@ -372,6 +372,9 @@ export async function POST(request: Request) {
               targetMarketplace: target,
               targetAccount: targetAcct,
             });
+            if (draft.compliance?.status === "blocked") {
+              continue;
+            }
             const limits = MARKETPLACE_LIMITS[target];
             const rawTargetPrice = Math.max(
               floorPrice,

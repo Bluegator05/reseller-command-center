@@ -42,6 +42,7 @@ const CHANNEL_BADGE: Record<string, string> = {
   etsy: "bg-[#FFF7ED] text-[#9A3412] border border-[#FDBA74]",
   poshmark: "bg-[#FEF2F2] text-[#9F1239] border border-[#FECDD3]",
   mercari: "bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]",
+  depop: "bg-[#FEF2F2] text-[#DC2626] border border-[#FECACA]",
   facebook: "bg-[#ECFDF5] text-[#0F766E] border border-[#A7F3D0]",
 };
 
@@ -242,6 +243,7 @@ export function ExtensionQueuePanel({
     if (
       job.marketplace !== "poshmark" &&
       job.marketplace !== "mercari" &&
+      job.marketplace !== "depop" &&
       job.marketplace !== "facebook"
     ) {
       return;
@@ -402,12 +404,12 @@ export function ExtensionQueuePanel({
                 {pendingDelistCount > 0 ? ` (${pendingDelistCount})` : ""}
               </button>
               <a
-                href="/rcc-companion-extension.zip?v=1.1.25"
-                download="rcc-companion-extension-v1.1.25.zip"
+                href="/rcc-companion-extension.zip?v=1.1.26"
+                download="rcc-companion-extension-v1.1.26.zip"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] transition shrink-0 whitespace-nowrap shadow-xs"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Extension v1.1.25 (.zip)
+                Download Extension v1.1.26 (.zip)
               </a>
             </div>
           </div>
@@ -560,6 +562,7 @@ export function ExtensionQueuePanel({
                 isDone &&
                 (job.marketplace === "poshmark" ||
                   job.marketplace === "mercari" ||
+                  job.marketplace === "depop" ||
                   job.marketplace === "facebook") &&
                 (activeItemIdSet.size === 0 || activeItemIdSet.has(job.item_id));
               return (

@@ -91,6 +91,10 @@ function estimateMarketplaceFee(
     // 6.5% transaction fee + 3% + $0.25 payment processing + $0.20 listing fee
     return roundCurrency(gross * 0.095 + 0.45);
   }
+  if (marketplace === "depop") {
+    // US Depop: 0% selling fee, 3.3% + $0.45 payment processing
+    return roundCurrency(gross * 0.033 + 0.45);
+  }
   return roundCurrency(Math.max(0.8, gross * 0.1));
 }
 
@@ -111,11 +115,12 @@ export async function POST(request: Request) {
     if (
       marketplace !== "poshmark" &&
       marketplace !== "mercari" &&
+      marketplace !== "depop" &&
       marketplace !== "facebook" &&
       marketplace !== "etsy"
     ) {
       return NextResponse.json(
-        { error: "marketplace must be poshmark, mercari, etsy, or facebook" },
+        { error: "marketplace must be poshmark, mercari, depop, etsy, or facebook" },
         { status: 400 }
       );
     }

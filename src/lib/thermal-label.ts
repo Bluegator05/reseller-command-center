@@ -179,6 +179,7 @@ function formatMarketplaceShort(marketplace: string): string {
   if (m === "ebay") return "EBAY";
   if (m === "poshmark") return "POSH";
   if (m === "mercari") return "MERCARI";
+  if (m === "depop") return "DEPOP";
   if (m === "etsy") return "ETSY";
   if (m === "facebook") return "FB";
   return m.toUpperCase() || "SHOP";

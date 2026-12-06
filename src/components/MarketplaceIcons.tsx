@@ -83,6 +83,18 @@ export function MarketplaceIcon({
     );
   }
 
+  if (marketplace === "depop") {
+    return (
+      <span
+        className="inline-flex items-center justify-center rounded-md bg-[#FF2300] text-white font-sans font-black shrink-0 shadow-2xs"
+        style={{ width: size + 2, height: size + 2, fontSize: size * 0.58 }}
+        aria-hidden="true"
+      >
+        D
+      </span>
+    );
+  }
+
   // Facebook Marketplace
   return (
     <span

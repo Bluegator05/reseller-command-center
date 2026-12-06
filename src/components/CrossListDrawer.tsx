@@ -62,6 +62,12 @@ const TARGET_CHANNELS: Array<{
   },
   { key: "mercari", label: "Mercari", mode: "Ext", feeNote: "10% fee · +5%" },
   {
+    key: "depop",
+    label: "Depop",
+    mode: "Ext",
+    feeNote: "3.3% + $0.45 · Fashion only",
+  },
+  {
     key: "facebook",
     label: "FB Marketplace",
     mode: "Ext",

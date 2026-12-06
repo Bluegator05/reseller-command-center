@@ -1085,7 +1085,7 @@ export function SalesLedgerPanel({
               Marketplace:
             </span>
             {(
-              ["all", "ebay", "poshmark", "mercari", "etsy", "facebook"] as const
+              ["all", "ebay", "poshmark", "mercari", "depop", "etsy", "facebook"] as const
             ).map((ch) => (
               <button
                 key={ch}

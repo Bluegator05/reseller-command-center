@@ -59,6 +59,14 @@ export const MARKETPLACE_LIMITS: Record<
     maxPrice: 50000,
     wholeDollarOnly: true,
   },
+  depop: {
+    maxTitle: 80,
+    maxDescription: 1000,
+    maxPhotos: 8,
+    minPrice: 1,
+    maxPrice: 50000,
+    wholeDollarOnly: false,
+  },
 };
 
 const CRAFT_SUPPLY_RE =
@@ -109,6 +117,13 @@ const POSHMARK_AUTO_PARTS_RE =
 const POSHMARK_AUTO_PARTS_EXCLUDE_RE =
   /\b(shirt|t-shirt|tee|hoodie|sweatshirt|jacket|hat|cap|beanie|poster|tin sign|sign|diecast|hot wheels|matchbox|model kit|toy|lego|book|manual|magazine|sticker|decal|keychain|patch|mug|tumbler)\b/i;
 
+// Depop gate: strictly clothing, shoes, hats, bags, and vintage/fashion accessories ONLY
+const DEPOP_MISLEADING_NON_FASHION_PHRASES_RE =
+  /\b(timing belt|serpentine belt|drive belt|fan belt|v-belt|conveyor belt|vacuum bag|golf bag|camera bag|sleeping bag|trash bag|garbage bag|snack bag|tea bag|sandbag|hubcap|hub cap|lens cap|gas cap|radiator cap|bottle cap|valve cap|end cap|center cap|distributor cap|shower cap|keycap|capacitor|piston ring|o-ring|ring light|ring doorbell|elden ring|key ring|napkin ring|curtain ring|trim ring|table top|countertop|desktop|laptop|cooktop|flat top|roll top|spin top|top loader|cv boot|dust boot|trunk boot|shift boot|boot disk|hard case|carrying case|phone case|tablet case|camera case|tool bag|tackle bag|diaper bag|cooling vest|life vest|safety vest|flotation vest|zip tie|cable tie|twist tie|tie fighter|tie rod|tie down|moscow mule|copper mule|photo slides|35mm slides|drawer slides|mobile suit|car sun visor|apple watch|smartwatch|smart watch|garmin watch|watch dogs|ammo pouch|tool pouch|pencil pouch|laminating pouch)\b/gi;
+
+const DEPOP_FASHION_ALLOWED_RE =
+  /\b(shirt|t-shirt|tshirt|tee|polo|blouse|tank top|crop top|tube top|halter top|knit top|peplum top|wrap top|tunic top|mesh top|corset top|babydoll top|womens top|women's top|ladies top|girls top|sleeveless top|long sleeve top|short sleeve top|camisole|cami|sweater|pullover|cardigan|sweatshirt|hoodie|jacket|coat|windbreaker|parka|blazer|vest|flannel|fleece|jersey|henley|tunic|pants|jeans|denim|trousers|slacks|chinos|shorts|leggings|joggers|sweatpants|cargo pants|overalls|skirt|dress|romper|jumpsuit|playsuit|bodysuit|mens suit|men's suit|womens suit|women's suit|pantsuit|pant suit|skirt suit|track suit|sweat suit|snowsuit|suit jacket|suit pants|tuxedo|swimsuit|bikini|boardshorts|swim trunks|robe|pajama|pajamas|lingerie|bra|corset|kimono|poncho|shacket|tracksuit|activewear|athleisure|apparel|clothing|shoe|shoes|sneaker|sneakers|boot|boots|sandal|sandals|heel|heels|loafer|loafers|ballet flats|leather flats|suede flats|dress flats|womens flats|women's flats|mary jane flats|mule shoes|mule heels|mule sandals|mule flats|leather mule|suede mule|clog|clogs|slipper|slippers|oxford|oxfords|cleats|espadrille|wedge|wedges|flip flops|slide sandals|pool slides|foam slides|recovery slides|nike slides|adidas slides|yeezy slides|birkenstock slides|footwear|jordan|jordans|converse|vans|birkenstock|crocs|hat|hats|baseball cap|dad cap|snapback|strapback|trucker cap|trucker hat|fitted cap|flat cap|newsboy cap|golf cap|running cap|mesh cap|corduroy cap|embroidered cap|vintage cap|polo cap|skull cap|watch cap|camp cap|beanie|fedora|beret|bucket hat|sun hat|cowboy hat|boonie|golf visor|tennis visor|straw visor|visor hat|headband|bandana|handbag|purse|tote|crossbody|shoulder bag|clutch|satchel|backpack|fanny pack|belt bag|sling bag|duffel|duffle|weekender|messenger bag|briefcase|wallet|cardholder|coin purse|wristlet|makeup pouch|cosmetic pouch|leather pouch|wristlet pouch|clutch pouch|coin pouch|belt|belt buckle|scarf|scarves|gloves|mittens|sunglasses|eyeglasses|shades|necktie|bow tie|silk tie|mens tie|men's tie|bolo tie|suspenders|socks|tights|hosiery|jewelry|necklace|bracelet|earrings|gold ring|silver ring|sterling ring|diamond ring|gemstone ring|signet ring|statement ring|cocktail ring|band ring|wedding ring|engagement ring|vintage ring|fashion ring|midi ring|pinky ring|class ring|spoon ring|brooch|pendant|choker|anklet|wristwatch|wrist watch|pocket watch|analog watch|quartz watch|chronograph watch|dress watch|vintage watch|mens watch|men's watch|womens watch|women's watch|hair clip|scrunchie|claw clip)\b/i;
+
 const DIGITAL_GOODS_RE =
   /\b(digital download|pdf download|ebook download|gift card|egift card|redeem code|activation key|steam key|xbox code|psn code)\b/i;
 
@@ -142,6 +157,7 @@ export function sanitizeMarketplaceCopy(params: {
     { key: "ebay", pattern: /\b(ebay|e-bay)\b/gi, name: "eBay" },
     { key: "poshmark", pattern: /\b(poshmark|posh closet)\b/gi, name: "Poshmark" },
     { key: "mercari", pattern: /\bmercari\b/gi, name: "Mercari" },
+    { key: "depop", pattern: /\bdepop\b/gi, name: "Depop" },
     { key: "etsy", pattern: /\betsy\b/gi, name: "Etsy" },
     {
       key: "facebook",
@@ -504,6 +520,44 @@ export function evaluateMarketplaceCompliance(params: {
     }
   }
 
+  // 7. Depop Eligibility Rules (Strictly Clothing, Shoes, Hats, Bags & Fashion/Vintage Accessories ONLY)
+  if (targetMarketplace === "depop") {
+    const cleanedIdentity = productIdentity.replace(
+      DEPOP_MISLEADING_NON_FASHION_PHRASES_RE,
+      " "
+    );
+    const isDepopFashionEligible = DEPOP_FASHION_ALLOWED_RE.test(cleanedIdentity);
+    const isAutoPartHardgood =
+      POSHMARK_AUTO_PARTS_RE.test(productIdentity) &&
+      !POSHMARK_AUTO_PARTS_EXCLUDE_RE.test(productIdentity);
+
+    if (!isDepopFashionEligible || isAutoPartHardgood) {
+      issues.push({
+        code: "DEPOP_FASHION_ONLY",
+        severity: "block",
+        rule: "Depop Fashion Gate (Clothing / Shoes / Hats / Bags / Accessories Only)",
+        detail:
+          "Depop is gated to clothing, shoes, hats, bags, and vintage/fashion accessories only — hardgoods, electronics, auto parts, books, and consumables are automatically skipped.",
+      });
+    }
+    if (DIGITAL_GOODS_RE.test(productIdentity)) {
+      issues.push({
+        code: "DEPOP_DIGITAL",
+        severity: "block",
+        rule: "Depop Physical Goods Only",
+        detail: "Digital downloads and gift cards are prohibited on Depop.",
+      });
+    }
+    if (weightLb !== null && weightLb > 10) {
+      issues.push({
+        code: "DEPOP_OVER_10LB",
+        severity: "warning",
+        rule: "Depop Prepaid Shipping 10 lb Max",
+        detail: `Item weighs ${weightLb.toFixed(1)} lbs, exceeding Depop's 10 lb XL prepaid shipping tier.`,
+      });
+    }
+  }
+
   // Merge any AI-detected policy issues (deduping by code)
   const seenCodes = new Set(issues.map((i) => i.code));
   for (const aiIssue of aiPolicyIssues) {
@@ -549,6 +603,12 @@ export function mapConditionForMarketplace(
     if (isPoor) return "Poor";
     if (isFair) return "Fair";
     return "Good";
+  }
+  if (targetMarketplace === "depop") {
+    if (isNewWithTags) return "Brand new";
+    if (isLikeNew) return "Like new";
+    if (isFair || isPoor) return "Used - Fair";
+    return "Used - Good";
   }
   if (targetMarketplace === "facebook") {
     if (isNewWithTags) return "New";
@@ -806,6 +866,149 @@ export function inferStructuredCategory(
     };
   }
 
+  if (targetMarketplace === "depop") {
+    const dept = isKids ? "Kids" : isMens ? "Menswear" : "Womenswear";
+    if (/\b(hat|cap|snapback|trucker|beanie|fedora|beret|bucket hat|visor|headband|bandana)\b/.test(hay)) {
+      return {
+        department: dept,
+        category: "Accessories",
+        subcategory: "Hats",
+        conditionLabel,
+        sizeLabel: rawSize || "One Size",
+      };
+    }
+    if (/\b(shoe|sneaker|boot|sandal|heel|loafer|flat|mule|clog|slipper|oxford|cleat|wedge|slides|jordan|converse|vans|birkenstock|crocs)\b/.test(hay)) {
+      return {
+        department: dept,
+        category: "Footwear",
+        subcategory: /\b(boot|boots)\b/.test(hay)
+          ? "Boots"
+          : /\b(sandal|slides|flip flop|birkenstock|clog|crocs)\b/.test(hay)
+            ? "Sandals"
+            : /\b(heel|wedge|pump)\b/.test(hay)
+              ? "Heels"
+              : /\b(loafer|oxford|flat|mule)\b/.test(hay)
+                ? "Loafers"
+                : "Sneakers",
+        conditionLabel,
+        sizeLabel: rawSize || null,
+      };
+    }
+    if (/\b(handbag|purse|tote|crossbody|shoulder bag|clutch|satchel|backpack|fanny pack|belt bag|sling bag|duffel|duffle|messenger bag|wallet|wristlet|pouch)\b/.test(hay)) {
+      return {
+        department: dept,
+        category: "Bags",
+        subcategory: /\bbackpack\b/.test(hay)
+          ? "Backpacks"
+          : /\b(wallet|cardholder|coin purse|wristlet)\b/.test(hay)
+            ? "Wallets"
+            : /\btote\b/.test(hay)
+              ? "Tote bags"
+              : /\bcrossbody\b/.test(hay)
+                ? "Crossbody bags"
+                : "Shoulder bags",
+        conditionLabel,
+        sizeLabel: "One Size",
+      };
+    }
+    if (/\b(necklace|bracelet|earrings|ring|brooch|pendant|choker|anklet|jewelry|watch|wristwatch)\b/.test(hay)) {
+      return {
+        department: dept,
+        category: "Jewelry",
+        subcategory: /\b(watch|wristwatch)\b/.test(hay)
+          ? "Watches"
+          : /\bnecklace|pendant|choker\b/.test(hay)
+            ? "Necklaces"
+            : /\bearrings\b/.test(hay)
+              ? "Earrings"
+              : /\bbracelet|anklet\b/.test(hay)
+                ? "Bracelets"
+                : "Rings",
+        conditionLabel,
+        sizeLabel: rawSize || "One Size",
+      };
+    }
+    if (/\b(belt|scarf|gloves|mittens|sunglasses|eyeglasses|shades|tie|necktie|bow tie|suspenders|socks|tights)\b/.test(hay)) {
+      return {
+        department: dept,
+        category: "Accessories",
+        subcategory: /\b(sunglasses|eyeglasses|shades)\b/.test(hay)
+          ? "Sunglasses"
+          : /\bbelt\b/.test(hay)
+            ? "Belts"
+            : /\bscarf\b/.test(hay)
+              ? "Scarves"
+              : /\bsocks|tights\b/.test(hay)
+                ? "Socks"
+                : "Accessories",
+        conditionLabel,
+        sizeLabel: rawSize || "One Size",
+      };
+    }
+    if (/\b(jacket|coat|windbreaker|parka|blazer|vest|fleece|shacket|poncho)\b/.test(hay)) {
+      return {
+        department: dept,
+        category: "Outerwear",
+        subcategory: /\bcoat|parka\b/.test(hay)
+          ? "Coats"
+          : /\bvest\b/.test(hay)
+            ? "Vests"
+            : /\bblazer\b/.test(hay)
+              ? "Blazers"
+              : "Jackets",
+        conditionLabel,
+        sizeLabel: rawSize || null,
+      };
+    }
+    if (/\b(dress|romper|jumpsuit|skirt)\b/.test(hay)) {
+      return {
+        department: isKids ? "Kids" : "Womenswear",
+        category: /\bskirt\b/.test(hay) ? "Bottoms" : "Dresses",
+        subcategory: /\bskirt\b/.test(hay)
+          ? "Skirts"
+          : /\b(romper|jumpsuit)\b/.test(hay)
+            ? "Jumpsuits"
+            : "Dresses",
+        conditionLabel,
+        sizeLabel: rawSize || null,
+      };
+    }
+    if (/\b(jeans|denim|pants|trousers|slacks|chinos|shorts|leggings|joggers|sweatpants|cargo|overalls)\b/.test(hay)) {
+      return {
+        department: dept,
+        category: "Bottoms",
+        subcategory: /\bjeans|denim\b/.test(hay)
+          ? "Jeans"
+          : /\bshorts\b/.test(hay)
+            ? "Shorts"
+            : /\bsweatpants|joggers\b/.test(hay)
+              ? "Sweatpants"
+              : /\bleggings\b/.test(hay)
+                ? "Leggings"
+                : "Pants",
+        conditionLabel,
+        sizeLabel: rawSize || null,
+      };
+    }
+    return {
+      department: dept,
+      category: "Tops",
+      subcategory: /\bhoodie\b/.test(hay)
+        ? "Hoodies"
+        : /\bsweatshirt|crewneck\b/.test(hay)
+          ? "Sweatshirts"
+          : /\bsweater|cardigan|pullover\b/.test(hay)
+            ? "Sweaters"
+            : /\bpolo\b/.test(hay)
+              ? "Polo shirts"
+              : /\b(button|flannel|dress shirt)\b/.test(hay)
+                ? "Shirts"
+                : "T-shirts",
+      conditionLabel,
+      sizeLabel: rawSize || null,
+    };
+  }
+
   // Etsy default
   return {
     department: isCraft ? "Craft Supplies & Tools" : "Vintage & Collectibles",
@@ -819,6 +1022,7 @@ export function inferStructuredCategory(
 export const CROSS_LIST_MARKETPLACES: CrossListMarketplace[] = [
   "poshmark",
   "mercari",
+  "depop",
   "etsy",
   "facebook",
 ];

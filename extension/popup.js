@@ -69,8 +69,8 @@ function resolvePopupJobUrl(job) {
   const isDelist = job.action === "delist";
   const isSynth = (s) =>
     !s ||
-    /^(poshmark|mercari|facebook)-(?:draft-)?\d{5,}$/i.test(s) ||
-    /\/(?:listing|item)\/(poshmark|mercari|facebook)-(?:draft-)?\d{5,}/i.test(s);
+    /^(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}$/i.test(s) ||
+    /\/(?:listing|item|products)\/(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}/i.test(s);
   const hasRealUrl = Boolean(extUrl && /^https?:\/\//i.test(extUrl) && !isSynth(extUrl));
   const hasRealId = Boolean(extId && !isSynth(extId));
 
@@ -101,6 +101,20 @@ function resolvePopupJobUrl(job) {
     }
     if (hasRealUrl) return extUrl;
     return "https://www.mercari.com/mypage/listings/active/";
+  }
+
+  if (job.marketplace === "depop") {
+    const m =
+      (hasRealUrl ? extUrl.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i) : null) ||
+      (hasRealId && !/^https?:/i.test(extId) ? [extId, extId] : null);
+    if (m?.[1]) {
+      const slug = m[1].replace(/\/+$/, "");
+      return isDelist
+        ? `https://www.depop.com/products/edit/${slug}/`
+        : `https://www.depop.com/products/${slug}/`;
+    }
+    if (hasRealUrl) return extUrl;
+    return "https://www.depop.com/sellinghub/selling/";
   }
 
   if (hasRealUrl) return extUrl;
@@ -347,6 +361,7 @@ if (btnSyncAllMkts) {
         includeEbay: true,
         includePoshmark: true,
         includeMercari: true,
+        includeDepop: true,
       });
       await loadState();
       if (!res?.ok) {
@@ -358,7 +373,7 @@ if (btnSyncAllMkts) {
       scanStatusEl.innerHTML = `<strong>All-Marketplace Sync Complete:</strong> ${res.message}`;
     } finally {
       btnSyncAllMkts.disabled = false;
-      btnSyncAllMkts.textContent = "Sync eBay, Poshmark & Mercari Now";
+      btnSyncAllMkts.textContent = "Sync eBay, Posh, Mercari & Depop Now";
     }
   });
 }
@@ -522,13 +537,14 @@ if (btnScanEl) {
 const btnCheckNewSales = document.getElementById("btn-check-new-sales");
 const btnImportPoshSales = document.getElementById("btn-import-posh-sales");
 const btnImportMercariSales = document.getElementById("btn-import-mercari-sales");
+const btnImportDepopSales = document.getElementById("btn-import-depop-sales");
 const btnImportEtsySales = document.getElementById("btn-import-etsy-sales");
 const salesImportStatusEl = document.getElementById("sales-import-status");
 
 if (btnCheckNewSales) {
   btnCheckNewSales.addEventListener("click", async () => {
     btnCheckNewSales.disabled = true;
-    btnCheckNewSales.textContent = "Checking eBay, Poshmark, Mercari & Etsy...";
+    btnCheckNewSales.textContent = "Checking eBay, Posh, Mercari, Depop & Etsy...";
     errorBarEl.style.display = "none";
     if (salesImportStatusEl) salesImportStatusEl.style.display = "none";
     try {
@@ -588,6 +604,11 @@ if (btnImportPoshSales) {
 if (btnImportMercariSales) {
   btnImportMercariSales.addEventListener("click", () =>
     runSalesImport("mercari", btnImportMercariSales, "Mercari Sales")
+  );
+}
+if (btnImportDepopSales) {
+  btnImportDepopSales.addEventListener("click", () =>
+    runSalesImport("depop", btnImportDepopSales, "Depop Sales")
   );
 }
 if (btnImportEtsySales) {

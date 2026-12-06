@@ -27,6 +27,7 @@ const DEFAULT_CHANNEL_FEES: Record<
   poshmark: { feePct: 20, markupPct: 12 },
   mercari: { feePct: 10, markupPct: 5 },
   facebook: { feePct: 5, markupPct: 0 },
+  depop: { feePct: 3.3, markupPct: 0 },
 };
 
 interface EtsyTaxonomyMatch {
@@ -470,6 +471,13 @@ export async function mapItemForMarketplace(params: {
     etsy: [
       `Etsy ONLY allows Handmade, Vintage (20+ years old, i.e., 2006 or earlier), or Craft Supplies & Tools (isSupply = true, e.g., paper punches, stamps, yarn, beads, fabric, sewing patterns).`,
       `If the item is a modern mass-produced resale item (2007+) and NOT a craft supply, set policyAllowed = false and explain in policyBlockReason.`,
+    ].join(" "),
+    depop: [
+      `Depop is STRICTLY gated to Clothing, Shoes, Hats, Bags, and Vintage/Fashion Accessories ONLY. If the item is a hardgood (electronics, GPS, auto parts, books, tools, kitchenware, consumables, toys), set policyAllowed = false and explain in policyBlockReason.`,
+      `Depop Departments MUST be one of: "Menswear", "Womenswear", "Kids".`,
+      `Depop Categories MUST be one of: "Tops", "Bottoms", "Outerwear", "Dresses", "Footwear", "Bags", "Accessories", "Jewelry".`,
+      `Depop Condition MUST be one of: "Brand new", "Like new", "Used - Excellent", "Used - Good", "Used - Fair".`,
+      `Depop SEO: Depop has NO separate title field — the first line of descriptionPlain acts as the headline. Keep mappedTitle punchy (<= 80 chars, Brand + Style/Era + Item + Color + Size). Write descriptionPlain (<= 1000 chars) starting with the headline, followed by condition, fit/measurements, and finish with 4-5 concise lowercase #hashtags (e.g. #vintage #streetwear #truckerhat #y2k #90s — strictly relevant to THIS item, max 5 hashtags, zero unrelated brand spam).`,
     ].join(" "),
     ebay: `eBay standard resale listing rules.`,
   };

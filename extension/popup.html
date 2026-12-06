@@ -140,9 +140,9 @@
         <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:8px;padding-top:8px;border-top:1px solid #ecece6;">
           <input id="cfg-autosync" type="checkbox" style="margin-top:2px;" />
           <span>
-            <strong style="display:block;font-size:11px;color:#14151a;">Auto-Sync Active Listings (eBay 1h · Poshmark &amp; Mercari 3h)</strong>
+            <strong style="display:block;font-size:11px;color:#14151a;">Auto-Sync Active Listings (eBay 1h · Posh/Mercari/Depop 3h)</strong>
             <span style="display:block;color:#5c606b;font-size:10px;line-height:1.35;margin-top:1px;">
-              Refreshes eBay via API every hour and scans Poshmark + Mercari quietly in background tabs every 3 hours (Facebook stays manual).
+              Refreshes eBay via API every hour and scans Poshmark, Mercari &amp; Depop quietly in background tabs every 3 hours (Facebook stays manual).
             </span>
           </span>
         </label>
@@ -162,15 +162,15 @@
     <div class="card">
       <div class="card-head">
         <span>Sync Active Marketplace Listings</span>
-        <span style="color:#0f766e;font-weight:700;">v1.1.11</span>
+        <span style="color:#0f766e;font-weight:700;">v1.1.26</span>
       </div>
       <div class="card-body">
         <div id="autosync-meta" style="color:#0f766e;font-size:10.5px;font-weight:600;margin-bottom:7px;display:none;"></div>
         <button id="btn-sync-all-mkts" class="btn btn-primary" type="button" style="width:100%;margin-bottom:8px;">
-          Sync eBay, Poshmark &amp; Mercari Now
+          Sync eBay, Posh, Mercari &amp; Depop Now
         </button>
         <div style="color:#5c606b;font-size:10.5px;line-height:1.4;margin-bottom:6px;">
-          Or manually scan the currently open tab (<strong>Facebook Marketplace</strong>, Poshmark, or Mercari):
+          Or manually scan the currently open tab (<strong>Facebook</strong>, Poshmark, Mercari, or Depop):
         </div>
         <button id="btn-scan-page" class="btn btn-confirm" type="button" style="width:100%;">
           Manual Scan Active Tab (FB / Any)
@@ -187,17 +187,20 @@
       </div>
       <div class="card-body">
         <div style="color:#5c606b;font-size:11px;line-height:1.45;margin-bottom:8px;">
-          <strong>Auto-Pilot ON (Mac Mini):</strong> Checks eBay, Poshmark, Mercari &amp; Etsy every 10 min &amp; auto-delists sold items everywhere. Run anytime on demand:
+          <strong>Auto-Pilot ON (Mac Mini):</strong> Checks eBay, Poshmark, Mercari, Depop &amp; Etsy every 10 min &amp; auto-delists sold items everywhere. Run anytime on demand:
         </div>
         <button id="btn-check-new-sales" class="btn btn-primary" type="button" style="width:100%;margin-bottom:8px;">
           Check New Sales &amp; Auto-Delist Now
         </button>
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
           <button id="btn-import-posh-sales" class="btn btn-ghost" type="button" style="border-color:#7f1d1d;color:#7f1d1d;padding:5px 6px;">
             Poshmark Sales
           </button>
           <button id="btn-import-mercari-sales" class="btn btn-ghost" type="button" style="border-color:#3730a3;color:#3730a3;padding:5px 6px;">
             Mercari Sales
+          </button>
+          <button id="btn-import-depop-sales" class="btn btn-ghost" type="button" style="border-color:#dc2626;color:#dc2626;padding:5px 6px;">
+            Depop Sales
           </button>
           <button id="btn-import-etsy-sales" class="btn btn-ghost" type="button" style="border-color:#c2410c;color:#c2410c;padding:5px 6px;">
             Etsy Sales

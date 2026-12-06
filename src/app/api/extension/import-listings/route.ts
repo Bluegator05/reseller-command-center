@@ -111,6 +111,10 @@ function extractIdFromUrl(
     const m = url.match(/\/item\/(m\d+)/i);
     if (m) return m[1];
   }
+  if (marketplace === "depop") {
+    const m = url.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+    if (m) return m[1];
+  }
   if (marketplace === "facebook") {
     const m = url.match(/\/item\/(\d+)/i);
     if (m) return m[1];
@@ -120,7 +124,7 @@ function extractIdFromUrl(
 
 /**
  * POST /api/extension/import-listings
- * Links already-cross-listed Poshmark, Mercari, or Facebook Marketplace listings
+ * Links already-cross-listed Poshmark, Mercari, Depop, Etsy, or Facebook Marketplace listings
  * into Supabase `marketplace_listings` — either via bulk page scan matching or
  * direct 1-item URL linking.
  */
@@ -133,7 +137,7 @@ export async function POST(request: Request) {
   }
 
   const marketplace = body.marketplace;
-  if (!["poshmark", "mercari", "facebook", "etsy"].includes(marketplace)) {
+  if (!["poshmark", "mercari", "depop", "facebook", "etsy"].includes(marketplace)) {
     return NextResponse.json(
       { error: "Unsupported marketplace" },
       { status: 400 }

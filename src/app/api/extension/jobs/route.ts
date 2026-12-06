@@ -37,6 +37,7 @@ export const maxDuration = 60;
 const EXTENSION_CHANNELS: MarketplaceType[] = [
   "poshmark",
   "mercari",
+  "depop",
   "facebook",
 ];
 
@@ -268,7 +269,7 @@ export async function POST(request: Request) {
   const marketplace = body.marketplace;
   if (!marketplace || !EXTENSION_CHANNELS.includes(marketplace)) {
     return NextResponse.json(
-      { error: "marketplace must be poshmark, mercari, or facebook" },
+      { error: "marketplace must be poshmark, mercari, depop, or facebook" },
       { status: 400, headers: CORS_HEADERS }
     );
   }

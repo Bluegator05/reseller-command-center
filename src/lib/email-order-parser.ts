@@ -20,6 +20,7 @@ function detectMarketplace(from: string, subject: string, body: string): Marketp
   const hay = `${from} ${subject} ${body}`.toLowerCase();
   if (hay.includes("poshmark")) return "poshmark";
   if (hay.includes("mercari")) return "mercari";
+  if (hay.includes("depop")) return "depop";
   if (hay.includes("facebook") || hay.includes("marketplace order")) return "facebook";
   if (hay.includes("etsy")) return "etsy";
   return "ebay";

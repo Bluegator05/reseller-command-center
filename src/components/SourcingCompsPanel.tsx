@@ -29,6 +29,7 @@ const CHANNEL_FEES: Array<{ key: MarketplaceType; label: string; feePct: number 
   { key: "etsy", label: "Etsy (9.5%)", feePct: 9.5 },
   { key: "poshmark", label: "Poshmark (20%)", feePct: 20 },
   { key: "mercari", label: "Mercari (10%)", feePct: 10 },
+  { key: "depop", label: "Depop (3.3%)", feePct: 3.3 },
   { key: "facebook", label: "FB Market (5%)", feePct: 5 },
 ];
 

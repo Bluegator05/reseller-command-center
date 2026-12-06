@@ -16,6 +16,7 @@ const MARKETPLACE_SYNC_ALARM_NAME = "rcc_auto_sync_marketplaces";
 const MARKETPLACE_CREATE_URLS = {
   poshmark: "https://poshmark.com/create-listing",
   mercari: "https://www.mercari.com/sell/",
+  depop: "https://www.depop.com/products/create/",
   facebook: "https://www.facebook.com/marketplace/create/item",
 };
 
@@ -241,7 +242,9 @@ async function runAutoPilotCycle(jobs, config) {
       (j) =>
         j.status === "pending" &&
         j.action === "delist" &&
-        (j.marketplace === "poshmark" || j.marketplace === "mercari")
+        (j.marketplace === "poshmark" ||
+          j.marketplace === "mercari" ||
+          j.marketplace === "depop")
     )
     .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
 
@@ -253,7 +256,9 @@ async function runAutoPilotCycle(jobs, config) {
           (j) =>
             j.status === "pending" &&
             j.action === "create" &&
-            (j.marketplace === "poshmark" || j.marketplace === "mercari") &&
+            (j.marketplace === "poshmark" ||
+              j.marketplace === "mercari" ||
+              j.marketplace === "depop") &&
             now - Date.parse(j.created_at || 0) >= 4000
         )
         .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
@@ -307,8 +312,8 @@ function isSyntheticFallbackUrlOrId(val) {
   const s = String(val || "").trim();
   if (!s) return false;
   return (
-    /^(poshmark|mercari|facebook)-(?:draft-)?\d{5,}$/i.test(s) ||
-    /\/(?:listing|item)\/(poshmark|mercari|facebook)-(?:draft-)?\d{5,}/i.test(s)
+    /^(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}$/i.test(s) ||
+    /\/(?:listing|item|products)\/(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}/i.test(s)
   );
 }
 
@@ -344,6 +349,20 @@ function resolveDelistTargetUrl(job) {
     }
     // Items saved to Mercari Drafts (100-active cap) have no m... ID — open Drafts Ready-to-list directly!
     return "https://www.mercari.com/mypage/listings/draft/ready-to-list/?page=1";
+  }
+
+  if (job.marketplace === "depop") {
+    const dpMatch =
+      (!isSynthetic && String(extUrl).match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i)) ||
+      (!isSynthetic && extId && !/^https?:/i.test(String(extId)) ? [extId, String(extId)] : null);
+    if (dpMatch?.[1]) {
+      const slug = dpMatch[1].replace(/\/+$/, "");
+      return `https://www.depop.com/products/edit/${slug}/`;
+    }
+    if (!isSynthetic && extUrl && /depop\.com/i.test(extUrl)) {
+      return extUrl;
+    }
+    return "https://www.depop.com/sellinghub/selling/";
   }
 
   return !isSynthetic && extUrl ? extUrl : null;
@@ -477,7 +496,9 @@ async function scrapeActiveListingsFromDom(marketplace) {
       ? 'a[href*="/listing/"]'
       : marketplace === "mercari"
         ? 'a[href*="/us/item/m"], a[href*="/item/m"]'
-        : 'a[href*="/marketplace/item/"], [role="button"], button';
+        : marketplace === "depop"
+          ? 'a[href*="/products/"]'
+          : 'a[href*="/marketplace/item/"], [role="button"], button';
 
   // Find scrollable container for Facebook Seller Hub (sometimes scrolls inside an inner pane)
   const scrollContainers = [];
@@ -681,6 +702,51 @@ async function scrapeActiveListingsFromDom(marketplace) {
         externalUrl: `https://www.mercari.com/us/item/${extId}/`,
         title: cleanTitle,
         price: extractPrice(cardText),
+      });
+    }
+  } else if (marketplace === "depop") {
+    const links = Array.from(document.querySelectorAll('a[href*="/products/"]'));
+    for (const link of links) {
+      const href = link.getAttribute("href") || "";
+      const slugMatch = href.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+      const slug = slugMatch?.[1]?.replace(/\/+$/, "");
+      if (!slug || /^(create|new|drafts?)$/i.test(slug) || seen.has(slug)) continue;
+
+      let card =
+        link.closest('li, article, tr, [role="row"], [data-testid*="product" i], [data-testid*="listing" i]') ||
+        link.parentElement;
+      for (let up = 0; up < 3 && card && (card.innerText || "").trim().length < 10; up++) {
+        card = card.parentElement;
+      }
+      const cardText = card?.innerText || link.innerText || "";
+      if (/\bsold\b/i.test(cardText) && !/\bunsold\b/i.test(cardText)) continue;
+
+      const img = card?.querySelector("img") || link.querySelector("img");
+      const imgAlt = (img?.getAttribute("alt") || "").trim();
+      const imgSrc = img?.currentSrc || img?.getAttribute("src") || null;
+      const lines = cardText
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(
+          (s) =>
+            s.length >= 3 &&
+            !/^\$[\d,.]+$/.test(s) &&
+            !/^(edit|delete|boost|mark as sold|copy|share|active)$/i.test(s)
+        );
+      const slugTitle = slug.replace(/[-_]+/g, " ").trim();
+      const cleanTitle = (lines[0] || imgAlt || slugTitle)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120);
+      if (cleanTitle.length < 3) continue;
+
+      seen.add(slug);
+      results.push({
+        externalListingId: slug,
+        externalUrl: `https://www.depop.com/products/${slug}/`,
+        title: cleanTitle,
+        price: extractPrice(cardText),
+        imageUrl: imgSrc && imgSrc.startsWith("http") ? imgSrc : null,
       });
     }
   } else if (marketplace === "facebook") {
@@ -900,11 +966,12 @@ async function scanActiveTabAndImport() {
   let marketplace = null;
   if (tab.url.includes("poshmark.com")) marketplace = "poshmark";
   else if (tab.url.includes("mercari.com")) marketplace = "mercari";
+  else if (tab.url.includes("depop.com")) marketplace = "depop";
   else if (tab.url.includes("facebook.com/marketplace")) marketplace = "facebook";
 
   if (!marketplace) {
     throw new Error(
-      "Open your Poshmark Closet, Mercari Active Listings, or Facebook Marketplace Selling tab first, then click Scan Current Page."
+      "Open your Poshmark Closet, Mercari Active Listings, Depop Selling Hub, or Facebook Marketplace Selling tab first, then click Scan Current Page."
     );
   }
 
@@ -1191,7 +1258,11 @@ async function syncEbayActiveListings() {
  * and closes the temporary background tab when done.
  */
 async function syncMarketplaceListingsBackground(marketplace) {
-  if (marketplace !== "poshmark" && marketplace !== "mercari") {
+  if (
+    marketplace !== "poshmark" &&
+    marketplace !== "mercari" &&
+    marketplace !== "depop"
+  ) {
     throw new Error(`Background auto-sync not enabled for ${marketplace}`);
   }
 
@@ -1204,6 +1275,8 @@ async function syncMarketplaceListingsBackground(marketplace) {
       );
     }
     targetUrl = `${closetUrl}?availability=available`;
+  } else if (marketplace === "depop") {
+    targetUrl = "https://www.depop.com/sellinghub/selling/";
   }
 
   const created = await chrome.tabs.create({ url: targetUrl, active: false });
@@ -1262,7 +1335,7 @@ async function syncMarketplaceListingsBackground(marketplace) {
 }
 
 /**
- * Hands-free active listings sync across eBay (API), Poshmark, and Mercari
+ * Hands-free active listings sync across eBay (API), Poshmark, Mercari, and Depop
  * (Facebook stays manual). Collision-safe: skips background browser scraping
  * while an Auto-Pilot cross-list or 10-min sale check is actively running.
  */
@@ -1270,6 +1343,7 @@ async function runFullMarketplaceSync({
   includeEbay = true,
   includePoshmark = true,
   includeMercari = true,
+  includeDepop = true,
   manual = false,
 } = {}) {
   if (inventorySyncBusy) {
@@ -1277,7 +1351,7 @@ async function runFullMarketplaceSync({
   }
   if (
     !manual &&
-    (includePoshmark || includeMercari) &&
+    (includePoshmark || includeMercari || includeDepop) &&
     (autoPilotBusy || saleWatchBusy || watchedPublishTabs.size > 0)
   ) {
     return {
@@ -1295,6 +1369,8 @@ async function runFullMarketplaceSync({
     poshMatched: null,
     mercariScanned: null,
     mercariMatched: null,
+    depopScanned: null,
+    depopMatched: null,
     errors: [],
   };
 
@@ -1332,6 +1408,18 @@ async function runFullMarketplaceSync({
       }
     }
 
+    if (includeDepop) {
+      try {
+        const dp = await syncMarketplaceListingsBackground("depop");
+        result.depopScanned = dp.scannedCount;
+        result.depopMatched = dp.matchedCount;
+      } catch (err) {
+        result.errors.push(
+          `Depop: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
     const parts = [];
     if (result.ebaySynced !== null) parts.push(`eBay ${result.ebaySynced}`);
     if (result.poshScanned !== null) {
@@ -1339,6 +1427,9 @@ async function runFullMarketplaceSync({
     }
     if (result.mercariScanned !== null) {
       parts.push(`Mercari ${result.mercariScanned} (${result.mercariMatched} linked)`);
+    }
+    if (result.depopScanned !== null) {
+      parts.push(`Depop ${result.depopScanned} (${result.depopMatched} linked)`);
     }
 
     const summaryText =
@@ -1366,6 +1457,13 @@ async function runFullMarketplaceSync({
             mercariScanned: result.mercariScanned,
             mercariMatched: result.mercariMatched,
             mercariAt: result.at,
+          }
+        : {}),
+      ...(result.depopScanned !== null
+        ? {
+            depopScanned: result.depopScanned,
+            depopMatched: result.depopMatched,
+            depopAt: result.at,
           }
         : {}),
       summary: summaryText,
@@ -2379,6 +2477,110 @@ async function scrapeSoldOrdersFromDom(marketplace) {
     return results;
   }
 
+  if (marketplace === "depop") {
+    await autoScrollAll('a[href*="/sellinghub/sold-items/"], a[href*="/products/"], [data-testid*="sold" i]');
+    const seen = new Set();
+
+    const extractDepopOrderImage = (root) => {
+      if (!root) return null;
+      const imgs = Array.from(root.querySelectorAll("img"));
+      for (const img of imgs) {
+        const src = (img.currentSrc || img.getAttribute("src") || "").trim();
+        if (!src || !/^https?:\/\//i.test(src) || /avatar|icon|logo/i.test(src)) continue;
+        return src;
+      }
+      return null;
+    };
+
+    const anchors = Array.from(
+      document.querySelectorAll(
+        'a[href*="/sellinghub/sold-items/"], a[href*="/receipt/"], a[href*="/products/"]'
+      )
+    );
+    const cardSet = new Set();
+    for (const a of anchors) {
+      let card =
+        a.closest('li, article, tr, [role="row"], [data-testid*="order" i], [data-testid*="sold" i]') ||
+        a.parentElement;
+      for (let up = 0; up < 4 && card && (card.innerText || "").trim().length < 20; up++) {
+        card = card.parentElement;
+      }
+      if (card && (card.innerText || "").trim().length >= 10) {
+        cardSet.add(card);
+      }
+    }
+
+    let fallbackIdx = 0;
+    for (const card of cardSet) {
+      const cardText = card.innerText || "";
+      const dollars = extractDollars(cardText);
+      const grossPrice = dollars.length > 0 ? dollars[0] : 0;
+      if (grossPrice <= 0 && !/sold|ship|deliver|order/i.test(cardText)) continue;
+
+      const orderLink = card.querySelector('a[href*="/sold-items/"], a[href*="/receipt/"]');
+      const prodLink = card.querySelector('a[href*="/products/"]');
+      const orderHref = orderLink?.getAttribute("href") || "";
+      const prodHref = prodLink?.getAttribute("href") || "";
+
+      const orderIdMatch =
+        orderHref.match(/sold-items\/([a-z0-9_-]{4,})/i) ||
+        orderHref.match(/receipt\/([a-z0-9_-]{4,})/i) ||
+        cardText.match(/#([A-Z0-9-]{5,18})/i);
+      const prodSlugMatch = prodHref.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+      const prodSlug = prodSlugMatch?.[1]?.replace(/\/+$/, "") || null;
+
+      const lines = cardText
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(
+          (s) =>
+            s.length >= 3 &&
+            !/^\$[\d,.]+$/.test(s) &&
+            !/^(ship|print|label|view|receipt|sold|delivered|in transit|to ship|shipped|get shipping label|mark as shipped)$/i.test(
+              s
+            )
+        );
+      const img = card.querySelector("img");
+      const title = (
+        lines[0] ||
+        (img?.getAttribute("alt") || "").trim() ||
+        (prodSlug ? prodSlug.replace(/[-_]+/g, " ") : "")
+      )
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120);
+      if (title.length < 3) continue;
+
+      const soldAt = parseDateFromText(cardText);
+      const fulfillmentStatus = inferStatus(cardText, "to_ship");
+      fallbackIdx += 1;
+      const extOrderId = orderIdMatch?.[1]
+        ? `DEPOP-${orderIdMatch[1]}`
+        : prodSlug
+          ? `DEPOP-${prodSlug}`
+          : `DEPOP-${title.toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 18)}-${fallbackIdx}`;
+
+      if (seen.has(extOrderId)) continue;
+      seen.add(extOrderId);
+
+      results.push({
+        externalOrderId: extOrderId,
+        externalListingId: prodSlug,
+        sku: null,
+        title,
+        imageUrl: extractDepopOrderImage(card),
+        quantity: 1,
+        grossSalePrice: grossPrice,
+        marketplaceFees: null,
+        shippingCost: 0,
+        fulfillmentStatus,
+        soldAt,
+      });
+    }
+
+    return results;
+  }
+
   return results;
 }
 
@@ -2386,6 +2588,7 @@ async function importMarketplaceSales(marketplace, options = {}) {
   if (
     marketplace !== "poshmark" &&
     marketplace !== "mercari" &&
+    marketplace !== "depop" &&
     marketplace !== "etsy"
   ) {
     throw new Error(`Unsupported sales import marketplace: ${marketplace}`);
@@ -2453,6 +2656,14 @@ async function importMarketplaceSales(marketplace, options = {}) {
     targetTab = activeTab;
   } else if (
     !background &&
+    marketplace === "depop" &&
+    activeTab?.id &&
+    activeTab.url &&
+    activeTab.url.includes("depop.com/sellinghub/sold")
+  ) {
+    targetTab = activeTab;
+  } else if (
+    !background &&
     marketplace === "etsy" &&
     activeTab?.id &&
     activeTab.url &&
@@ -2465,7 +2676,9 @@ async function importMarketplaceSales(marketplace, options = {}) {
         ? "https://poshmark.com/seller-hub/sales"
         : marketplace === "mercari"
           ? "https://www.mercari.com/mypage/listings/completed/"
-          : "https://www.etsy.com/your/orders/sold";
+          : marketplace === "depop"
+            ? "https://www.depop.com/sellinghub/sold-items/"
+            : "https://www.etsy.com/your/orders/sold";
     const created = await chrome.tabs.create({ url: startUrl, active: !background });
     createdTempTab = background;
     await new Promise((resolve) => {
@@ -2517,7 +2730,7 @@ async function importMarketplaceSales(marketplace, options = {}) {
         func: () => {
           const links = Array.from(document.querySelectorAll("a[href]"))
             .map((a) => a.getAttribute("href") || "")
-            .filter((h) => /order|sale|listing/i.test(h))
+            .filter((h) => /order|sale|listing|sold|product/i.test(h))
             .slice(0, 4);
           const imgs = Array.from(document.querySelectorAll("img"))
             .map((i) => i.currentSrc || i.getAttribute("src") || "")
@@ -2537,7 +2750,9 @@ async function importMarketplaceSales(marketplace, options = {}) {
         ? "No Poshmark sold orders detected on this page. Make sure you are signed into Poshmark on My Sales (/order/sales) and try again."
         : marketplace === "mercari"
           ? "No Mercari sold orders detected. Make sure you are signed into Mercari (My listings → Sold → Complete) and try again."
-          : "No Etsy sold orders detected. Make sure you are signed into Etsy Shop Manager (Orders & Shipping) and try again.") +
+          : marketplace === "depop"
+            ? "No Depop sold orders detected. Make sure you are signed into Depop Selling Hub (Sold items) and try again."
+            : "No Etsy sold orders detected. Make sure you are signed into Etsy Shop Manager (Orders & Shipping) and try again.") +
       diagSuffix;
     await showSalesHudOnTab(
       targetTab.id,
@@ -2593,9 +2808,9 @@ async function importMarketplaceSales(marketplace, options = {}) {
 
 /**
  * 24/7 Anti-Double-Sell Sale Watcher:
- * Checks eBay (API), Poshmark, Mercari, and Etsy for brand-new recent sales,
+ * Checks eBay (API), Poshmark, Mercari, Depop, and Etsy for brand-new recent sales,
  * immediately ends eBay via API when sold elsewhere, queues urgent delist jobs for
- * Poshmark/Mercari/FB, and immediately dispatches them!
+ * Poshmark/Mercari/Depop/FB, and immediately dispatches them!
  */
 async function runSaleWatchCycle({ background = true } = {}) {
   if (saleWatchBusy) {
@@ -2606,6 +2821,7 @@ async function runSaleWatchCycle({ background = true } = {}) {
     ebayNew: 0,
     poshmarkNew: 0,
     mercariNew: 0,
+    depopNew: 0,
     etsyNew: 0,
     delistsTriggered: 0,
     errors: [],
@@ -2634,8 +2850,8 @@ async function runSaleWatchCycle({ background = true } = {}) {
       summary.errors.push(`eBay: ${e instanceof Error ? e.message : String(e)}`);
     }
 
-    // 2. Check Poshmark, Mercari & Etsy quietly in background tabs (auto-closes after scraping)
-    for (const mkt of ["poshmark", "mercari", "etsy"]) {
+    // 2. Check Poshmark, Mercari, Depop & Etsy quietly in background tabs (auto-closes after scraping)
+    for (const mkt of ["poshmark", "mercari", "depop", "etsy"]) {
       try {
         const r = await importMarketplaceSales(mkt, {
           cascadeDelist: true,
@@ -2643,6 +2859,7 @@ async function runSaleWatchCycle({ background = true } = {}) {
         });
         if (mkt === "poshmark") summary.poshmarkNew = Number(r.importedCount || 0);
         if (mkt === "mercari") summary.mercariNew = Number(r.importedCount || 0);
+        if (mkt === "depop") summary.depopNew = Number(r.importedCount || 0);
         if (mkt === "etsy") summary.etsyNew = Number(r.importedCount || 0);
         summary.delistsTriggered += Number(r.delistedCount || 0);
       } catch (e) {
@@ -2657,7 +2874,9 @@ async function runSaleWatchCycle({ background = true } = {}) {
         (j) =>
           j.status === "pending" &&
           j.action === "delist" &&
-          (j.marketplace === "poshmark" || j.marketplace === "mercari")
+          (j.marketplace === "poshmark" ||
+            j.marketplace === "mercari" ||
+            j.marketplace === "depop")
       );
       if (pendingDelist) {
         await dispatchJobToTab(pendingDelist, { autoPilot: false });
@@ -2668,14 +2887,15 @@ async function runSaleWatchCycle({ background = true } = {}) {
       summary.ebayNew +
       summary.poshmarkNew +
       summary.mercariNew +
+      summary.depopNew +
       summary.etsyNew;
     return {
       ok: true,
       ...summary,
       message:
         totalNew > 0 || summary.delistsTriggered > 0
-          ? `Found ${totalNew} new sale${totalNew === 1 ? "" : "s"} (eBay ${summary.ebayNew}, Posh ${summary.poshmarkNew}, Mercari ${summary.mercariNew}, Etsy ${summary.etsyNew}) · ${summary.delistsTriggered} auto-delist${summary.delistsTriggered === 1 ? "" : "s"} triggered!`
-          : `Checked eBay, Poshmark, Mercari & Etsy — no new sales to delist right now.`,
+          ? `Found ${totalNew} new sale${totalNew === 1 ? "" : "s"} (eBay ${summary.ebayNew}, Posh ${summary.poshmarkNew}, Mercari ${summary.mercariNew}, Depop ${summary.depopNew}, Etsy ${summary.etsyNew}) · ${summary.delistsTriggered} auto-delist${summary.delistsTriggered === 1 ? "" : "s"} triggered!`
+          : `Checked eBay, Poshmark, Mercari, Depop & Etsy — no new sales to delist right now.`,
     };
   } finally {
     saleWatchBusy = false;
@@ -2750,6 +2970,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
           includeEbay: true,
           includePoshmark: false,
           includeMercari: false,
+          includeDepop: false,
           manual: false,
         });
       }
@@ -2761,6 +2982,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
           includeEbay: true,
           includePoshmark: true,
           includeMercari: true,
+          includeDepop: true,
           manual: false,
         });
       }
@@ -2809,12 +3031,19 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       (!url.includes("/sell") &&
         (url.includes("/item/m") || url.includes("/us/item/m") || url.includes("/mypage/"))));
 
-  if (!isPoshmarkPublished && !isMercariPublished) return;
+  const isDepopPublished =
+    watch.marketplace === "depop" &&
+    url.includes("depop.com") &&
+    !url.includes("/products/create") &&
+    !url.includes("/login") &&
+    (url.includes("/products/") || url.includes("/sellinghub/"));
 
-  // Wait for page load completion on closet / mypage so we can grab the exact matching listing URL.
-  // Mercari uses SPA navigation (history.pushState), so tab.status can already be "complete" when changeInfo.url fires.
+  if (!isPoshmarkPublished && !isMercariPublished && !isDepopPublished) return;
+
+  // Wait for page load completion on closet / mypage / sellinghub so we can grab the exact matching listing URL.
+  // Mercari/Depop use SPA navigation (history.pushState), so tab.status can already be "complete" when changeInfo.url fires.
   if (
-    (url.includes("/closet/") || url.includes("/mypage/")) &&
+    (url.includes("/closet/") || url.includes("/mypage/") || url.includes("/sellinghub/")) &&
     changeInfo.status !== "complete" &&
     tab?.status !== "complete"
   ) {
@@ -2836,6 +3065,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (directId) {
       finalExternalId = directId[1];
       finalUrl = `https://www.mercari.com/us/item/${directId[1]}/`;
+    }
+  } else if (watch.marketplace === "depop") {
+    const directDepop = finalUrl.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+    if (directDepop && !/^create$/i.test(directDepop[1])) {
+      finalExternalId = directDepop[1];
+      finalUrl = `https://www.depop.com/products/${directDepop[1]}/`;
     }
   }
 
@@ -3131,6 +3366,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       !url.includes("/sell/edit") &&
       (url.includes("/mypage/listings") || url.includes("/us/item/"));
     confirmedNavigatedAway = leftEditPage;
+  } else if (delistWatch.marketplace === "depop") {
+    const leftEditPage =
+      url.includes("depop.com") &&
+      !url.includes("/products/edit") &&
+      (!delistWatch.listingId || !url.includes(delistWatch.listingId)) &&
+      (url.includes("/sellinghub") || /depop\.com\/[^/]+\/?(\?|$)/i.test(url));
+    confirmedNavigatedAway = leftEditPage;
   }
 
   if (!confirmedNavigatedAway) return;
@@ -3394,6 +3636,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             includeEbay: message.includeEbay !== false,
             includePoshmark: message.includePoshmark !== false,
             includeMercari: message.includeMercari !== false,
+            includeDepop: message.includeDepop !== false,
             manual: true,
           });
           sendResponse(syncRes);

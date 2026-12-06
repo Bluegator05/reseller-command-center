@@ -557,6 +557,7 @@ export function ListingStudioPanel({
   const [sellOn, setSellOn] = useState<"ebay" | "facebook" | "both">("ebay");
   const [crossListPoshmark, setCrossListPoshmark] = useState(true);
   const [crossListMercari, setCrossListMercari] = useState(true);
+  const [crossListDepop, setCrossListDepop] = useState(true);
   const [freeShipping, setFreeShipping] = useState(false); // Default: Buyer Pays Calculated Shipping!
   const [instantPublish, setInstantPublish] = useState(false);
 
@@ -1206,6 +1207,7 @@ export function ListingStudioPanel({
       if (sellOn === "ebay" || sellOn === "both") {
         if (crossListPoshmark) crossListTargets.push("poshmark");
         if (crossListMercari) crossListTargets.push("mercari");
+        if (crossListDepop) crossListTargets.push("depop");
       }
 
       setStatusBanner(
@@ -2193,6 +2195,18 @@ export function ListingStudioPanel({
                   className="accent-[#0F766E]"
                 />
                 Mercari
+              </label>
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-[#14151A]"
+                title="Automatically queued for clothing, shoes, hats, bags & vintage accessories only (hardgoods auto-skipped)"
+              >
+                <input
+                  type="checkbox"
+                  checked={crossListDepop}
+                  onChange={(e) => setCrossListDepop(e.target.checked)}
+                  className="accent-[#FF2300]"
+                />
+                Depop <span className="text-[10px] text-[#7C858D]">(fashion only)</span>
               </label>
             </div>
 

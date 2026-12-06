@@ -130,6 +130,10 @@ function fallbackChannelUrl(
       return `https://poshmark.com/search?query=${q}`;
     case "mercari":
       return `https://www.mercari.com/search/?keyword=${q}`;
+    case "depop":
+      return externalId
+        ? `https://www.depop.com/products/${externalId}/`
+        : `https://www.depop.com/search/?q=${q}`;
     case "facebook":
       return `https://www.facebook.com/marketplace/search/?query=${q}`;
   }

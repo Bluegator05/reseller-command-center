@@ -4,8 +4,8 @@ function isSyntheticPlaceholder(raw: string): boolean {
   const s = (raw || "").trim();
   if (!s) return true;
   return (
-    /^(poshmark|mercari|facebook)-(?:draft-)?\d{5,}$/i.test(s) ||
-    /\/(?:listing|item)\/(poshmark|mercari|facebook)-(?:draft-)?\d{5,}/i.test(s)
+    /^(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}$/i.test(s) ||
+    /\/(?:listing|item|products)\/(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}/i.test(s)
   );
 }
 
@@ -73,6 +73,28 @@ export function resolveChannelJobUrl(job: ChannelJob): {
     return {
       url: "https://www.mercari.com/mypage/listings/active/",
       label: "Open Mercari Listings",
+    };
+  }
+
+  if (job.marketplace === "depop") {
+    const depopSlugMatch =
+      (hasRealUrl ? extUrl.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i) : null) ||
+      (hasRealId && !/^https?:/i.test(extId) ? [extId, extId] : null);
+    if (depopSlugMatch?.[1]) {
+      const slug = depopSlugMatch[1].replace(/\/+$/, "");
+      return {
+        url: isDelist
+          ? `https://www.depop.com/products/edit/${slug}/`
+          : `https://www.depop.com/products/${slug}/`,
+        label: isDelist ? "Open Depop Edit" : "Open Depop",
+      };
+    }
+    if (hasRealUrl) {
+      return { url: extUrl, label: "Open Depop" };
+    }
+    return {
+      url: "https://www.depop.com/sellinghub/selling/",
+      label: "Open Depop Selling Hub",
     };
   }
 

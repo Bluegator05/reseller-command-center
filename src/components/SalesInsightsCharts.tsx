@@ -22,6 +22,7 @@ const MARKETPLACE_COLORS: Record<MarketplaceType, { label: string; color: string
   poshmark: { label: "Poshmark", color: "#9F1239" },
   mercari: { label: "Mercari", color: "#4F46E5" },
   etsy: { label: "Etsy", color: "#EA580C" },
+  depop: { label: "Depop", color: "#FF2300" },
   facebook: { label: "Facebook", color: "#2563EB" },
 };
 
@@ -551,6 +552,7 @@ export function SalesInsightsCharts({
       "ebay",
       "poshmark",
       "mercari",
+      "depop",
       "etsy",
       "facebook",
     ];

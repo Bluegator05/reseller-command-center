@@ -58,6 +58,14 @@ const CHANNEL_ORDER: ChannelMeta[] = [
     isExtension: true,
   },
   {
+    key: "depop",
+    label: "Depop",
+    integrationMode: "MV3 Extension",
+    defaultFee: 3.3,
+    markupPct: 0,
+    isExtension: true,
+  },
+  {
     key: "etsy",
     label: "Etsy",
     integrationMode: "Open API v3",
@@ -115,7 +123,7 @@ export function ChannelStatusStrip({
           </span>
           <span className="text-[#C8C8BE]">•</span>
           <span>
-            All 5 marketplaces connected (eBay &amp; Etsy APIs + MV3 Extension)
+            All 6 marketplaces connected (eBay &amp; Etsy APIs + MV3 Extension)
           </span>
         </div>
 

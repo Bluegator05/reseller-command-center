@@ -400,6 +400,7 @@ export function AnalyticsTaxPanel({
       etsy: "Etsy",
       poshmark: "Poshmark",
       mercari: "Mercari",
+      depop: "Depop",
       facebook: "FB Market",
     };
     for (const [k, label] of Object.entries(labels)) {
