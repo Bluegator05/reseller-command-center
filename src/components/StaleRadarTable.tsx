@@ -1887,6 +1887,16 @@ export function StaleRadarTable({
                                   {row.sku}
                                 </strong>
                               </span>
+                              {(row.quantity_available ?? 1) > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenItemDetail?.(row)}
+                                  title={`${row.quantity_available} units available — click to edit quantity & sync to eBay`}
+                                  className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#EEF2FF] text-[#4338CA] border border-[#C7D2FE] font-mono text-[10px] font-bold hover:bg-[#E0E7FF] transition cursor-pointer"
+                                >
+                                  Qty {row.quantity_available}
+                                </button>
+                              )}
                               {row.bin_location && (
                                 <span className="font-mono">
                                   Bin {row.bin_location}

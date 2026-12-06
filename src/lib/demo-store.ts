@@ -1782,6 +1782,22 @@ export function updateDemoInventoryItem(
   }
   if (req.brand !== undefined) item.brand = req.brand;
   if (req.category_hint !== undefined) item.category_hint = req.category_hint;
+  if (
+    typeof req.quantity_available === "number" &&
+    Number.isFinite(req.quantity_available) &&
+    req.quantity_available >= 1
+  ) {
+    const qty = Math.min(999, Math.max(1, Math.floor(req.quantity_available)));
+    const specs = (item.item_specifics || {}) as Record<string, string | string[]>;
+    const prevSold = Math.max(0, Math.floor(Number(specs.quantity_sold || 0)));
+    const prevPurchased = Math.max(0, Math.floor(Number(specs.quantity_purchased || 0)));
+    item.item_specifics = {
+      ...specs,
+      quantity_available: String(qty),
+      quantity_total: String(qty + prevSold),
+      quantity_purchased: String(Math.max(prevPurchased, qty + prevSold)),
+    };
+  }
   if (typeof req.cogs === "number" && Number.isFinite(req.cogs)) {
     item.cogs = Math.max(0, roundCurrency(req.cogs));
   }

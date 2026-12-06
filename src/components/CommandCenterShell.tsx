@@ -2282,6 +2282,16 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               liveEbaySku?: string | null;
               warning?: string;
             };
+            ebayQtySync?: {
+              attempted: boolean;
+              synced: boolean;
+              method?: "inventory_api" | "trading" | "error";
+              listingId?: string;
+              quantity?: number;
+              liveEbayQuantity?: number | null;
+              liveEbaySold?: number | null;
+              warning?: string;
+            };
           };
           if (!res.ok) {
             pushToast(
@@ -2292,17 +2302,32 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             throw new Error(payload.error || "Failed to save item");
           }
           await refreshInventory();
+          const syncedParts: string[] = [];
+          const warnParts: string[] = [];
           if (payload.ebaySkuSync?.synced) {
+            syncedParts.push(`SKU "${payload.ebaySkuSync.sku || updates.sku || ""}"`);
+          } else if (payload.ebaySkuSync?.attempted && payload.ebaySkuSync.warning) {
+            warnParts.push(`SKU: ${payload.ebaySkuSync.warning}`);
+          }
+          if (payload.ebayQtySync?.synced) {
+            syncedParts.push(`Qty ${payload.ebayQtySync.quantity ?? updates.quantity_available ?? ""}`);
+          } else if (payload.ebayQtySync?.attempted && payload.ebayQtySync.warning) {
+            warnParts.push(`Qty: ${payload.ebayQtySync.warning}`);
+          }
+
+          if (syncedParts.length > 0 && warnParts.length === 0) {
+            const lid =
+              payload.ebayQtySync?.listingId || payload.ebaySkuSync?.listingId || "";
             pushToast(
               "success",
-              `Updated ${updates.sku || "Item"} · Verified on eBay`,
-              `Saved details and verified Custom Label (SKU) on live eBay listing #${payload.ebaySkuSync.listingId || ""}.`
+              `Verified on eBay · ${syncedParts.join(" + ")}`,
+              `Saved details and verified ${syncedParts.join(" and ")} on live eBay listing${lid ? ` #${lid}` : ""}.`
             );
-          } else if (payload.ebaySkuSync?.attempted && payload.ebaySkuSync.warning) {
+          } else if (warnParts.length > 0) {
             pushToast(
               "info",
-              `Saved ${updates.sku || "Item"} (eBay SKU unchanged)`,
-              payload.ebaySkuSync.warning
+              `Saved ${updates.sku || "Item"} (${syncedParts.length > 0 ? `Synced ${syncedParts.join(", ")}` : "eBay unchanged"})`,
+              warnParts.join(" · ")
             );
           } else {
             pushToast(
@@ -2311,7 +2336,10 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               "Sourcing, COGS, SKU, and tax details saved & profit recalculated."
             );
           }
-          return { ebaySkuSync: payload.ebaySkuSync };
+          return {
+            ebaySkuSync: payload.ebaySkuSync,
+            ebayQtySync: payload.ebayQtySync,
+          };
         }}
       />
 

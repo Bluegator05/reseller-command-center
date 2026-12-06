@@ -10,6 +10,7 @@ import {
 } from "@/lib/demo-store";
 import {
   isEbayConfigured,
+  updateEbayListingQuantity,
   updateEbayListingSku,
   withdrawEbayOffer,
 } from "@/lib/ebay";
@@ -1146,20 +1147,52 @@ export async function PATCH(request: Request) {
         }
       }
 
-      // Check existing SKU before saving so we only call eBay when Custom SKU actually changes
+      // Check existing SKU & item_specifics before saving so we only call eBay when SKU or Qty actually changes
       let previousSku: string | null = null;
+      let previousQty: number | null = null;
+      let existingSpecs: Record<string, unknown> = {};
       const requestedSku =
         typeof updates.sku === "string" && updates.sku.length > 0
           ? updates.sku
           : null;
-      if (requestedSku) {
+      const requestedQty =
+        typeof body.quantity_available === "number" &&
+        Number.isFinite(body.quantity_available) &&
+        body.quantity_available >= 1
+          ? Math.min(999, Math.max(1, Math.floor(body.quantity_available)))
+          : null;
+
+      if (requestedSku || requestedQty !== null) {
         const { data: prevRow } = await supabase
           .from("inventory_items")
-          .select("sku")
+          .select("sku, item_specifics")
           .eq("id", body.itemId)
           .maybeSingle();
         previousSku =
           typeof prevRow?.sku === "string" ? prevRow.sku.trim() : null;
+        existingSpecs =
+          prevRow?.item_specifics && typeof prevRow.item_specifics === "object"
+            ? (prevRow.item_specifics as Record<string, unknown>)
+            : {};
+        const parsedPrevQty = Number(existingSpecs.quantity_available);
+        previousQty =
+          Number.isFinite(parsedPrevQty) && parsedPrevQty >= 1
+            ? Math.floor(parsedPrevQty)
+            : 1;
+      }
+
+      if (requestedQty !== null) {
+        const prevSold = Math.max(0, Math.floor(Number(existingSpecs.quantity_sold || 0)));
+        const prevPurchased = Math.max(
+          0,
+          Math.floor(Number(existingSpecs.quantity_purchased || 0))
+        );
+        updates.item_specifics = {
+          ...existingSpecs,
+          quantity_available: String(requestedQty),
+          quantity_total: String(requestedQty + prevSold),
+          quantity_purchased: String(Math.max(prevPurchased, requestedQty + prevSold)),
+        };
       }
 
       const { data, error } = await supabase
@@ -1185,7 +1218,21 @@ export async function PATCH(request: Request) {
           }
         | undefined;
 
+      let ebayQtySync:
+        | {
+            attempted: boolean;
+            synced: boolean;
+            method?: "inventory_api" | "trading" | "error";
+            listingId?: string;
+            quantity?: number;
+            liveEbayQuantity?: number | null;
+            liveEbaySold?: number | null;
+            warning?: string;
+          }
+        | undefined;
+
       const forceSyncSku = Boolean(body.forceSyncSkuToEbay);
+      const forceSyncQty = Boolean(body.forceSyncQtyToEbay);
       const effectiveSku =
         requestedSku ||
         (typeof data?.sku === "string" ? data.sku.trim() : "") ||
@@ -1193,15 +1240,31 @@ export async function PATCH(request: Request) {
       const skuChanged = Boolean(
         requestedSku && previousSku !== null && requestedSku !== previousSku
       );
+      const qtyChanged = Boolean(
+        requestedQty !== null && previousQty !== null && requestedQty !== previousQty
+      );
 
-      if (effectiveSku && (skuChanged || forceSyncSku)) {
+      const shouldSyncSku = Boolean(effectiveSku && (skuChanged || forceSyncSku));
+      const shouldSyncQty = Boolean(requestedQty !== null && (qtyChanged || forceSyncQty));
+
+      if (shouldSyncSku || shouldSyncQty) {
         if (!isEbayConfigured()) {
-          ebaySkuSync = {
-            attempted: true,
-            synced: false,
-            sku: effectiveSku,
-            warning: "eBay API is not connected in Command Center.",
-          };
+          if (shouldSyncSku) {
+            ebaySkuSync = {
+              attempted: true,
+              synced: false,
+              sku: effectiveSku,
+              warning: "eBay API is not connected in Command Center.",
+            };
+          }
+          if (shouldSyncQty && requestedQty !== null) {
+            ebayQtySync = {
+              attempted: true,
+              synced: false,
+              quantity: requestedQty,
+              warning: "eBay API is not connected in Command Center.",
+            };
+          }
         } else {
           const { data: ebayRows } = await supabase
             .from("marketplace_listings")
@@ -1229,27 +1292,56 @@ export async function PATCH(request: Request) {
             : "";
 
           if (!activeListingId) {
-            ebaySkuSync = {
-              attempted: true,
-              synced: false,
-              sku: effectiveSku,
-              warning:
-                "No linked eBay Item ID was found on this item — run Sync eBay first, then retry.",
-            };
+            if (shouldSyncSku) {
+              ebaySkuSync = {
+                attempted: true,
+                synced: false,
+                sku: effectiveSku,
+                warning:
+                  "No linked eBay Item ID was found on this item — run Sync eBay first, then retry.",
+              };
+            }
+            if (shouldSyncQty && requestedQty !== null) {
+              ebayQtySync = {
+                attempted: true,
+                synced: false,
+                quantity: requestedQty,
+                warning:
+                  "No linked eBay Item ID was found on this item — run Sync eBay first, then retry.",
+              };
+            }
           } else {
-            const result = await updateEbayListingSku({
-              listingId: activeListingId,
-              newSku: effectiveSku,
-            });
-            ebaySkuSync = {
-              attempted: true,
-              ...result,
-            };
+            if (shouldSyncSku) {
+              const result = await updateEbayListingSku({
+                listingId: activeListingId,
+                newSku: effectiveSku,
+              });
+              ebaySkuSync = {
+                attempted: true,
+                ...result,
+              };
+            }
+            if (shouldSyncQty && requestedQty !== null) {
+              const qtyResult = await updateEbayListingQuantity({
+                listingId: activeListingId,
+                sku: effectiveSku,
+                newQuantity: requestedQty,
+              });
+              ebayQtySync = {
+                attempted: true,
+                ...qtyResult,
+              };
+            }
           }
         }
       }
 
-      return NextResponse.json({ mode: "live", item: data, ebaySkuSync });
+      return NextResponse.json({
+        mode: "live",
+        item: data,
+        ebaySkuSync,
+        ebayQtySync,
+      });
     }
 
     const updated = updateDemoInventoryItem(body);

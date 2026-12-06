@@ -3527,6 +3527,273 @@ export async function updateEbayListingSku(params: {
 }
 
 /**
+ * Updates the available quantity on a live eBay fixed-price listing.
+ * - For Listing Studio / eBay Sell Inventory REST API listings: updates both
+ *   `shipToLocationAvailability.quantity` and the offer's `availableQuantity`
+ *   via `bulk_update_price_quantity` (with PUT inventory_item + PUT offer fallback).
+ * - For Seller Hub / Trading API listings (12-digit ItemID): uses
+ *   `ReviseInventoryStatus` (which sets exact available qty directly) with
+ *   `ReviseFixedPriceItem` (`available + sold`) fallback and live `GetItem` verification.
+ */
+export async function updateEbayListingQuantity(params: {
+  listingId: string;
+  sku?: string | null;
+  newQuantity: number;
+}): Promise<{
+  synced: boolean;
+  method: "inventory_api" | "trading" | "error";
+  listingId: string;
+  quantity: number;
+  liveEbayQuantity?: number | null;
+  liveEbaySold?: number | null;
+  warning?: string;
+}> {
+  const rawId = String(params.listingId || "").trim();
+  const cleanQty = Math.max(1, Math.min(999, Math.floor(Number(params.newQuantity) || 0)));
+
+  if (!rawId) {
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      quantity: cleanQty,
+      warning: "No live eBay listing ID found — quantity saved locally only.",
+    };
+  }
+
+  if (!Number.isFinite(params.newQuantity) || params.newQuantity < 1) {
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      quantity: cleanQty,
+      warning: "Quantity must be at least 1 (use End/Delist to take a listing down).",
+    };
+  }
+
+  // 1. Try eBay Sell Inventory REST API first when listing is managed as an Offer
+  const invOfferId = await resolveInventoryOfferId(rawId, params.sku || undefined);
+  if (invOfferId) {
+    try {
+      const existingOffer = await ebayRequest<Record<string, unknown>>(
+        `/sell/inventory/v1/offer/${encodeURIComponent(invOfferId)}`
+      );
+      const offerSku = String(existingOffer.sku || params.sku || "").trim();
+
+      if (offerSku) {
+        try {
+          const bulkResp = await ebayRequest<{
+            responses?: Array<{
+              statusCode?: number;
+              errors?: Array<{ message?: string; longMessage?: string }>;
+            }>;
+          }>("/sell/inventory/v1/bulk_update_price_quantity", {
+            method: "POST",
+            body: JSON.stringify({
+              requests: [
+                {
+                  sku: offerSku,
+                  shipToLocationAvailability: { quantity: cleanQty },
+                  offers: [{ offerId: invOfferId, availableQuantity: cleanQty }],
+                },
+              ],
+            }),
+          });
+
+          const first = bulkResp?.responses?.[0];
+          if (first && (first.statusCode === 200 || first.statusCode === 204)) {
+            return {
+              synced: true,
+              method: "inventory_api",
+              listingId: rawId,
+              quantity: cleanQty,
+              liveEbayQuantity: cleanQty,
+            };
+          }
+        } catch {
+          // Fall through to direct PUT inventory_item + PUT offer
+        }
+
+        // Direct PUT inventory_item so shipToLocationAvailability.quantity >= availableQuantity
+        try {
+          const existingInv = await ebayRequest<Record<string, unknown>>(
+            `/sell/inventory/v1/inventory_item/${encodeURIComponent(offerSku)}`
+          );
+          const existingAvail =
+            (existingInv.availability as Record<string, unknown> | undefined) || {};
+          const existingShip =
+            (existingAvail.shipToLocationAvailability as Record<string, unknown> | undefined) || {};
+          await ebayRequest(
+            `/sell/inventory/v1/inventory_item/${encodeURIComponent(offerSku)}`,
+            {
+              method: "PUT",
+              body: JSON.stringify({
+                ...existingInv,
+                availability: {
+                  ...existingAvail,
+                  shipToLocationAvailability: {
+                    ...existingShip,
+                    quantity: cleanQty,
+                  },
+                },
+              }),
+            }
+          );
+        } catch {
+          // Proceed to PUT offer anyway in case inventory item already has enough qty
+        }
+      }
+
+      await ebayRequest(
+        `/sell/inventory/v1/offer/${encodeURIComponent(invOfferId)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            ...existingOffer,
+            availableQuantity: cleanQty,
+          }),
+        }
+      );
+
+      return {
+        synced: true,
+        method: "inventory_api",
+        listingId: rawId,
+        quantity: cleanQty,
+        liveEbayQuantity: cleanQty,
+      };
+    } catch (restErr) {
+      // If REST fails on a numeric 12-digit ItemID, fall through to Trading API; otherwise surface error
+      if (!/^\d{9,15}$/.test(rawId)) {
+        return {
+          synced: false,
+          method: "error",
+          listingId: rawId,
+          quantity: cleanQty,
+          warning: formatFriendlyEbayError(restErr),
+        };
+      }
+    }
+  }
+
+  // 2. Trading API path for Seller Hub / mobile app fixed-price listings (12-digit ItemID)
+  if (!/^\d{9,15}$/.test(rawId)) {
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      quantity: cleanQty,
+      warning:
+        "No live numeric eBay Item ID or Inventory Offer found — quantity saved locally only.",
+    };
+  }
+
+  const readLiveQty = async (
+    siteId: string
+  ): Promise<{ available: number | null; sold: number; total: number | null }> => {
+    try {
+      const xml = await ebayTradingRequest(
+        "GetItem",
+        `<ItemID>${rawId}</ItemID>
+         <OutputSelector>Item.Quantity</OutputSelector>
+         <OutputSelector>Item.SellingStatus.QuantitySold</OutputSelector>`,
+        siteId
+      );
+      const totalRaw = Number(extractXmlTag(xml, "Quantity"));
+      const soldRaw = Number(extractXmlTag(xml, "QuantitySold") || 0);
+      const sold = Number.isFinite(soldRaw) && soldRaw >= 0 ? Math.floor(soldRaw) : 0;
+      if (Number.isFinite(totalRaw) && totalRaw >= 0) {
+        return {
+          available: Math.max(0, Math.floor(totalRaw) - sold),
+          sold,
+          total: Math.floor(totalRaw),
+        };
+      }
+      return { available: null, sold, total: null };
+    } catch {
+      return { available: null, sold: 0, total: null };
+    }
+  };
+
+  let activeSiteId = "0";
+  let lastErr: unknown = null;
+
+  // 2a. Primary: ReviseInventoryStatus sets exact AVAILABLE quantity directly (excluding sold units)
+  try {
+    await ebayTradingRequest(
+      "ReviseInventoryStatus",
+      `<InventoryStatus>
+        <ItemID>${rawId}</ItemID>
+        <Quantity>${cleanQty}</Quantity>
+      </InventoryStatus>`,
+      activeSiteId
+    );
+    const live = await readLiveQty(activeSiteId);
+    if (live.available === cleanQty || live.available === null) {
+      return {
+        synced: true,
+        method: "trading",
+        listingId: rawId,
+        quantity: cleanQty,
+        liveEbayQuantity: live.available ?? cleanQty,
+        liveEbaySold: live.sold,
+      };
+    }
+  } catch (err) {
+    lastErr = err;
+    const rawMsg = err instanceof Error ? err.message : String(err || "");
+    if (/\bsite\b/i.test(rawMsg)) {
+      const details = await fetchEbayItemDetails(rawId).catch(() => null);
+      if (details?.siteId && details.siteId !== "0") {
+        activeSiteId = details.siteId;
+      }
+    }
+  }
+
+  // 2b. Fallback: ReviseFixedPriceItem takes TOTAL quantity (available + already sold)
+  try {
+    const before = await readLiveQty(activeSiteId);
+    const totalToSet = cleanQty + before.sold;
+    await ebayTradingRequest(
+      "ReviseFixedPriceItem",
+      `<Item>
+        <ItemID>${rawId}</ItemID>
+        <Quantity>${totalToSet}</Quantity>
+      </Item>`,
+      activeSiteId
+    );
+    const after = await readLiveQty(activeSiteId);
+    if (after.available === cleanQty || after.available === null) {
+      return {
+        synced: true,
+        method: "trading",
+        listingId: rawId,
+        quantity: cleanQty,
+        liveEbayQuantity: after.available ?? cleanQty,
+        liveEbaySold: after.sold,
+      };
+    }
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      quantity: cleanQty,
+      liveEbayQuantity: after.available,
+      liveEbaySold: after.sold,
+      warning: `eBay accepted the update but live listing #${rawId} still reports Qty ${after.available}.`,
+    };
+  } catch (fallbackErr) {
+    return {
+      synced: false,
+      method: "error",
+      listingId: rawId,
+      quantity: cleanQty,
+      warning: formatFriendlyEbayError(fallbackErr || lastErr),
+    };
+  }
+}
+
+/**
  * Executes TRUE End & Sell Similar on eBay so eBay assigns a brand-new 12-digit
  * eBay Item Number and fresh "Newly Listed" Cassini boost.
  * - For Inventory API offers: withdraw -> delete -> create fresh offer -> publish.

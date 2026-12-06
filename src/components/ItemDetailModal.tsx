@@ -46,6 +46,17 @@ interface EbaySkuSyncResult {
   warning?: string;
 }
 
+interface EbayQtySyncResult {
+  attempted: boolean;
+  synced: boolean;
+  method?: "inventory_api" | "trading" | "error";
+  listingId?: string;
+  quantity?: number;
+  liveEbayQuantity?: number | null;
+  liveEbaySold?: number | null;
+  warning?: string;
+}
+
 interface ItemDetailModalProps {
   row: StaleRadarRow | null;
   bulkBuys?: BulkBuyRecord[];
@@ -53,7 +64,10 @@ interface ItemDetailModalProps {
   onClose: () => void;
   onSave: (
     updates: ItemDetailUpdateRequest
-  ) => Promise<{ ebaySkuSync?: EbaySkuSyncResult } | void>;
+  ) => Promise<{
+    ebaySkuSync?: EbaySkuSyncResult;
+    ebayQtySync?: EbayQtySyncResult;
+  } | void>;
   onDispose?: (
     itemId: string,
     disposition: "donated" | "discarded"
@@ -156,7 +170,10 @@ function ItemDetailModalInner({
   onClose: () => void;
   onSave: (
     updates: ItemDetailUpdateRequest
-  ) => Promise<{ ebaySkuSync?: EbaySkuSyncResult } | void>;
+  ) => Promise<{
+    ebaySkuSync?: EbaySkuSyncResult;
+    ebayQtySync?: EbayQtySyncResult;
+  } | void>;
   onDispose?: (
     itemId: string,
     disposition: "donated" | "discarded"
@@ -179,6 +196,9 @@ function ItemDetailModalInner({
   const [isPushingEbaySku, setIsPushingEbaySku] = useState(false);
   const [ebaySkuSyncFeedback, setEbaySkuSyncFeedback] =
     useState<EbaySkuSyncResult | null>(null);
+  const [isPushingEbayQty, setIsPushingEbayQty] = useState(false);
+  const [ebayQtySyncFeedback, setEbayQtySyncFeedback] =
+    useState<EbayQtySyncResult | null>(null);
   const [assignBulkBuyId, setAssignBulkBuyId] = useState(
     row.bulk_buy_id ?? ""
   );
@@ -186,6 +206,9 @@ function ItemDetailModalInner({
   const [isUpdatingStandalone, setIsUpdatingStandalone] = useState(false);
   const [title, setTitle] = useState(row.title);
   const [sku, setSku] = useState(row.sku);
+  const [quantityAvailable, setQuantityAvailable] = useState(
+    String(Math.max(1, row.quantity_available || 1))
+  );
   const [condition, setCondition] = useState(row.condition);
   const [brand, setBrand] = useState(row.brand ?? "");
   const [binLocation, setBinLocation] = useState(row.bin_location ?? "");
@@ -348,15 +371,40 @@ function ItemDetailModalInner({
     }
   };
 
+  const handlePushQtyToEbay = async () => {
+    const parsedQty = Math.min(999, Math.max(1, Math.floor(Number(quantityAvailable) || 1)));
+    setQuantityAvailable(String(parsedQty));
+    setIsPushingEbayQty(true);
+    setEbayQtySyncFeedback(null);
+    try {
+      const res = await onSave({
+        itemId: row.item_id,
+        quantity_available: parsedQty,
+        forceSyncQtyToEbay: true,
+      });
+      if (res?.ebayQtySync) {
+        setEbayQtySyncFeedback(res.ebayQtySync);
+      }
+    } finally {
+      setIsPushingEbayQty(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSaving(true);
     try {
       const cleanSku = sku.trim() || row.sku;
+      const parsedQty = Math.min(
+        999,
+        Math.max(1, Math.floor(Number(quantityAvailable) || row.quantity_available || 1))
+      );
+      const initialQty = Math.max(1, row.quantity_available || 1);
       await onSave({
         itemId: row.item_id,
         title: title.trim() || row.title,
         sku: cleanSku,
+        quantity_available: parsedQty,
         condition: condition.trim() || row.condition,
         brand: brand.trim() || null,
         bin_location: binLocation.trim() || null,
@@ -377,6 +425,9 @@ function ItemDetailModalInner({
         notes: notes.trim() || null,
         forceSyncSkuToEbay: Boolean(
           row.external_listing_id && cleanSku !== row.sku.trim()
+        ),
+        forceSyncQtyToEbay: Boolean(
+          row.external_listing_id && parsedQty !== initialQty
         ),
       });
       onClose();
@@ -528,6 +579,9 @@ function ItemDetailModalInner({
             <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#5F666D]">
               <span className="px-2 py-0.5 rounded bg-[#ECFDF5] text-[#0F766E] font-semibold">
                 {sku || row.sku}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-[#EEF2FF] text-[#4338CA] font-semibold">
+                Qty {Math.max(1, Math.floor(Number(quantityAvailable) || row.quantity_available || 1))}
               </span>
               {linkedBulkBuy && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FFF7ED] text-[#C2410C] font-semibold">
@@ -789,7 +843,7 @@ function ItemDetailModalInner({
               <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-[#5F666D]">
                 <span>Live Marketplace Links</span>
                 <span className="font-mono text-[#0F766E]">
-                  {liveChannels.length}/5
+                  {liveChannels.length}/6
                 </span>
               </div>
               <div className="space-y-1.5">
@@ -911,7 +965,7 @@ function ItemDetailModalInner({
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-1">
                     <label className="block text-[11px] font-medium text-[#5F666D]">
@@ -920,7 +974,7 @@ function ItemDetailModalInner({
                     {row.external_listing_id && (
                       <button
                         type="button"
-                        disabled={isPushingEbaySku || isSaving}
+                        disabled={isPushingEbaySku || isPushingEbayQty || isSaving}
                         onClick={handlePushSkuToEbay}
                         title="Save this Custom SKU and push it directly to the live eBay listing"
                         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#F0FDFA] text-[#0F766E] border border-[#99F6E4] hover:bg-[#CCFBF1] disabled:opacity-50 transition cursor-pointer"
@@ -974,6 +1028,61 @@ function ItemDetailModalInner({
                     row.external_listing_id && (
                       <p className="mt-1 text-[10px] text-[#7A8189]">
                         Syncs to eBay Custom Label on Save (max 50 chars)
+                      </p>
+                    )
+                  )}
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-medium text-[#5F666D]">
+                      Quantity Available
+                    </label>
+                    {row.external_listing_id && (
+                      <button
+                        type="button"
+                        disabled={isPushingEbayQty || isPushingEbaySku || isSaving}
+                        onClick={handlePushQtyToEbay}
+                        title="Save this Quantity Available and push it directly to the live eBay listing"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#EEF2FF] text-[#4338CA] border border-[#C7D2FE] hover:bg-[#E0E7FF] disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {isPushingEbayQty ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-2.5 h-2.5" />
+                        )}
+                        Push Qty to eBay
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="number"
+                    min={1}
+                    max={999}
+                    step={1}
+                    value={quantityAvailable}
+                    onChange={(e) => {
+                      setQuantityAvailable(e.target.value);
+                      if (ebayQtySyncFeedback) setEbayQtySyncFeedback(null);
+                    }}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-[#DCE1DE] bg-white text-[#171A1D] focus:outline-none focus:border-[#0F766E]"
+                  />
+                  {ebayQtySyncFeedback ? (
+                    <p
+                      className={`mt-1 text-[10px] font-medium ${
+                        ebayQtySyncFeedback.synced
+                          ? "text-[#0F766E]"
+                          : "text-[#B45309]"
+                      }`}
+                    >
+                      {ebayQtySyncFeedback.synced
+                        ? `✓ Verified on eBay: Qty ${ebayQtySyncFeedback.liveEbayQuantity ?? ebayQtySyncFeedback.quantity} available`
+                        : ebayQtySyncFeedback.warning ||
+                          "eBay did not confirm the quantity update."}
+                    </p>
+                  ) : (
+                    row.external_listing_id && (
+                      <p className="mt-1 text-[10px] text-[#7A8189]">
+                        Syncs live to eBay (Seller Hub &amp; Listing Studio)
                       </p>
                     )
                   )}
