@@ -913,23 +913,100 @@
         // 8. Price
         const priceNum = Number(payload.suggestedPrice || payload.listedPrice || 0);
         if (priceNum > 0) {
-          const priceInput = await waitForSelector(
-            [
-              'input[name="priceAmount"]',
-              'input[name="price"]',
-              'input[data-testid*="price" i]',
-              'input[placeholder*="price" i]',
-              'input[aria-label*="price" i]',
-              'input[type="number"]',
-            ],
-            5000
-          );
+          const priceFound = findControlByLabel([/^item price$/i, /^price$/i], [
+            'input[name="priceAmount"]',
+            'input[name="price"]',
+            'input[data-testid*="price" i]',
+            'input[placeholder*="price" i]',
+            'input[aria-label*="price" i]',
+            'input[type="number"]',
+          ]);
+          const priceInput =
+            priceFound?.triggerEl ||
+            (await waitForSelector(
+              [
+                'input[name="priceAmount"]',
+                'input[name="price"]',
+                'input[data-testid*="price" i]',
+                'input[placeholder*="price" i]',
+                'input[aria-label*="price" i]',
+                'input[type="number"]',
+              ],
+              4000
+            ));
           if (priceInput) {
+            priceInput.scrollIntoView({ block: "center" });
+            await sleep(120);
             setNativeValue(priceInput, priceNum.toFixed(2));
             debugLog.push(`Price set: $${priceNum.toFixed(2)}`);
-            await sleep(300);
+            await sleep(350);
+          } else {
+            debugLog.push("Price input not found");
           }
         }
+
+        // Helper: detect if Depop published (either navigated off /create OR rendered a live-listing confirmation modal)
+        const detectDepopPublished = () => {
+          const href = window.location.href;
+          const path = window.location.pathname.toLowerCase();
+          if (!path.includes("/products/create") && !path.includes("/login")) {
+            const slug = extractDepopSlugFromUrl(href);
+            return {
+              url: slug ? `https://www.depop.com/products/${slug}/` : href.split("?")[0],
+              slug,
+            };
+          }
+          // Check for Depop "Your listing is live" / "View listing" success overlay while still on /create
+          const bodyTxt = (document.body?.innerText || "").toLowerCase();
+          if (
+            /your listing is live|your item is listed|listing posted|successfully listed/i.test(
+              bodyTxt
+            )
+          ) {
+            const liveLink = Array.from(document.querySelectorAll('a[href*="/products/"]')).find(
+              (a) => {
+                const s = extractDepopSlugFromUrl(a.getAttribute("href") || "");
+                return Boolean(s);
+              }
+            );
+            const liveSlug = liveLink
+              ? extractDepopSlugFromUrl(liveLink.getAttribute("href") || "")
+              : null;
+            return {
+              url: liveSlug
+                ? `https://www.depop.com/products/${liveSlug}/`
+                : "https://www.depop.com/sellinghub/",
+              slug: liveSlug,
+            };
+          }
+          return null;
+        };
+
+        let syncedCompletion = false;
+        const markPublishedNow = async (pub) => {
+          if (syncedCompletion) return;
+          syncedCompletion = true;
+          await chrome.runtime.sendMessage({
+            type: "RCC_JOB_STATUS_UPDATE",
+            jobId: job.id,
+            status: "completed",
+            extra: {
+              externalUrl: pub.url,
+              externalListingId: pub.slug || undefined,
+              listedPrice: priceNum,
+            },
+          });
+          showRccHud({
+            title: "Depop Published!",
+            message: "Live Depop listing synced back to Command Center.",
+            tone: "success",
+          });
+          if (message.autoPilot) {
+            setTimeout(() => {
+              chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" }).catch(() => {});
+            }, 2200);
+          }
+        };
 
         // 9. Register URL publish watcher & attempt Post Listing
         await chrome.runtime.sendMessage({
@@ -942,39 +1019,34 @@
           autoPilot: Boolean(message.autoPilot),
         });
 
-        await sleep(600);
-        const postedLabel = await clickButtonByText(
-          [/^post listing$/i, /^list item$/i, /^post$/i, /^publish$/i],
-          helpers
-        );
+        window.scrollTo(0, document.body.scrollHeight);
+        await sleep(700);
+        const postBtn = Array.from(
+          document.querySelectorAll('button, [role="button"]')
+        ).find((el) => {
+          if (!isVisible(el) || el.disabled) return false;
+          const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+          return /^(?:post listing|post item|list item|post|publish)$/i.test(txt);
+        });
 
-        if (postedLabel) {
+        if (postBtn) {
+          const postedLabel = (postBtn.textContent || "").replace(/\s+/g, " ").trim();
+          postBtn.scrollIntoView({ block: "center" });
+          await sleep(180);
+          clickElementRobust(postBtn);
           debugLog.push(`Clicked "${postedLabel}"`);
-          // Wait up to 9s to see if Depop navigates to the live product page
-          const startHref = window.location.href;
-          for (let wait = 0; wait < 18; wait++) {
+          // Wait up to 12s to see if Depop navigates or shows live confirmation
+          for (let wait = 0; wait < 24; wait++) {
             await sleep(500);
-            if (window.location.href !== startHref && !window.location.pathname.includes("/create")) {
-              const liveSlug = extractDepopSlugFromUrl(window.location.href);
-              await chrome.runtime.sendMessage({
-                type: "RCC_JOB_STATUS_UPDATE",
-                jobId: job.id,
-                status: "completed",
-                extra: {
-                  externalUrl: window.location.href.split("?")[0],
-                  externalListingId: liveSlug || undefined,
-                  listedPrice: priceNum,
-                },
-              });
-              showRccHud({
-                title: "Depop Published!",
-                message: "Live Depop listing synced back to Command Center.",
-                tone: "success",
-              });
+            const pub = detectDepopPublished();
+            if (pub) {
+              await markPublishedNow(pub);
               sendResponse({ ok: true });
               return;
             }
           }
+        } else {
+          debugLog.push("Post listing button not found or disabled");
         }
 
         // Check for visible validation errors if still on /products/create
@@ -985,7 +1057,7 @@
 
         const confirmMsg = validationError
           ? `Depop needs a quick check before posting: ${validationError}`
-          : "Depop form filled — verify Category/Size/Shipping, then click Post listing.";
+          : "Depop form filled — verify fields, then click Post listing (auto-syncs once posted).";
 
         await chrome.runtime.sendMessage({
           type: "RCC_JOB_STATUS_UPDATE",
@@ -994,32 +1066,38 @@
           extra: { errorMessage: confirmMsg },
         });
 
+        // Keep watching in-page too so the instant the user clicks Post listing, it auto-completes without clicking the HUD!
+        const publishPoll = window.setInterval(async () => {
+          if (syncedCompletion) {
+            window.clearInterval(publishPoll);
+            return;
+          }
+          const pub = detectDepopPublished();
+          if (pub) {
+            window.clearInterval(publishPoll);
+            await markPublishedNow(pub);
+          }
+        }, 1200);
+        window.setTimeout(() => window.clearInterval(publishPoll), 10 * 60 * 1000);
+
         showRccHud({
           title: "Depop Ready to Post",
           message: confirmMsg,
           tone: "warning",
           actionLabel: "I Posted It — Sync to RCC",
           onAction: async () => {
+            window.clearInterval(publishPoll);
             const liveSlug = extractDepopSlugFromUrl(window.location.href);
-            await chrome.runtime.sendMessage({
-              type: "RCC_JOB_STATUS_UPDATE",
-              jobId: job.id,
-              status: "completed",
-              extra: {
-                externalUrl: window.location.href.split("?")[0],
-                externalListingId: liveSlug || undefined,
-                listedPrice: priceNum,
-              },
-            });
-            showRccHud({
-              title: "Depop Synced",
-              message: "Listing recorded in Command Center.",
-              tone: "success",
+            await markPublishedNow({
+              url: liveSlug
+                ? `https://www.depop.com/products/${liveSlug}/`
+                : window.location.href.split("?")[0],
+              slug: liveSlug,
             });
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.28 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.30 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {

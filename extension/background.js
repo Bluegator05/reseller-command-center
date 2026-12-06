@@ -3037,19 +3037,38 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       (!url.includes("/sell") &&
         (url.includes("/item/m") || url.includes("/us/item/m") || url.includes("/mypage/"))));
 
+  const depopPath = (() => {
+    try {
+      return new URL(url).pathname.toLowerCase();
+    } catch {
+      return "";
+    }
+  })();
+  const isDepopShopProfile =
+    /^\/[a-z0-9._-]{2,}\/?$/.test(depopPath) &&
+    !/^\/(login|signin|signup|search|category|bag|cart|checkout|messages|settings|help|about|sell|products|drafts)\/?$/.test(
+      depopPath
+    );
   const isDepopPublished =
     watch.marketplace === "depop" &&
     url.includes("depop.com") &&
-    !url.includes("/products/create") &&
-    !url.includes("/login") &&
-    (url.includes("/products/") || url.includes("/sellinghub/"));
+    !depopPath.includes("/products/create") &&
+    !depopPath.includes("/products/edit") &&
+    !depopPath.includes("/login") &&
+    (depopPath.startsWith("/products/") ||
+      depopPath.includes("/sellinghub") ||
+      depopPath.startsWith("/selling") ||
+      isDepopShopProfile);
 
   if (!isPoshmarkPublished && !isMercariPublished && !isDepopPublished) return;
 
-  // Wait for page load completion on closet / mypage / sellinghub so we can grab the exact matching listing URL.
+  // Wait for page load completion on closet / mypage / sellinghub / depop shop profile so we can grab the exact matching listing URL.
   // Mercari/Depop use SPA navigation (history.pushState), so tab.status can already be "complete" when changeInfo.url fires.
   if (
-    (url.includes("/closet/") || url.includes("/mypage/") || url.includes("/sellinghub/")) &&
+    (url.includes("/closet/") ||
+      url.includes("/mypage/") ||
+      url.includes("/sellinghub") ||
+      (watch.marketplace === "depop" && !depopPath.startsWith("/products/"))) &&
     changeInfo.status !== "complete" &&
     tab?.status !== "complete"
   ) {
@@ -3313,6 +3332,69 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     } catch {
       // fall back to mypage URL
     }
+  } else if (watch.marketplace === "depop" && !finalExternalId) {
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId },
+        args: [watch.title || ""],
+        func: async (targetTitle) => {
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const tok = (s) =>
+            String(s || "")
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, " ")
+              .split(/\s+/)
+              .filter((w) => w.length >= 2);
+          const targetTokens = new Set(tok(targetTitle));
+          const score = (text) => {
+            if (targetTokens.size === 0) return 0;
+            const cand = new Set(tok(text));
+            if (cand.size === 0) return 0;
+            let hit = 0;
+            for (const w of targetTokens) {
+              if (cand.has(w)) hit += 1;
+            }
+            return (2 * hit) / (targetTokens.size + cand.size);
+          };
+
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const direct = window.location.pathname.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+            if (direct && !/^(create|new)$/i.test(direct[1])) {
+              return { id: direct[1], url: `https://www.depop.com/products/${direct[1]}/` };
+            }
+            const links = Array.from(document.querySelectorAll('a[href*="/products/"]'));
+            let best = null;
+            let bestScore = -1;
+            for (let i = 0; i < links.length; i++) {
+              const a = links[i];
+              const href = a.getAttribute("href") || "";
+              const m = href.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+              if (!m || /^(create|new|drafts?)$/i.test(m[1])) continue;
+              const slug = m[1];
+              const card = a.closest("li, article, div") || a;
+              const txt = `${slug.replace(/[-_]+/g, " ")} ${a.getAttribute("aria-label") || ""} ${a.querySelector("img")?.getAttribute("alt") || ""} ${card?.innerText || ""}`;
+              // Newly posted Depop items appear at the very top of the shop grid (index 0)
+              const s = score(txt) + (i === 0 ? 0.15 : 0);
+              if (s > bestScore) {
+                bestScore = s;
+                best = { id: slug, url: `https://www.depop.com/products/${slug}/` };
+              }
+            }
+            if (best && (bestScore >= 0.25 || links.length > 0)) {
+              return best;
+            }
+            await sleep(900);
+          }
+          return null;
+        },
+      });
+      if (injected?.[0]?.result?.url) {
+        finalUrl = injected[0].result.url;
+        finalExternalId = injected[0].result.id || null;
+      }
+    } catch {
+      // keep fallback URL
+    }
   }
 
   try {
@@ -3538,7 +3620,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         case "RCC_JOB_STATUS_UPDATE": {
           if (sender?.tab?.id) {
-            if (message.status !== "processing") {
+            // Keep watching the tab during `needs_user_confirm` so the moment the user clicks
+            // Post listing on Depop/Poshmark/Mercari, the redirect auto-completes the job!
+            if (message.status === "completed" || message.status === "failed") {
               watchedPublishTabs.delete(sender.tab.id);
             }
             watchedDelistTabs.delete(sender.tab.id);
