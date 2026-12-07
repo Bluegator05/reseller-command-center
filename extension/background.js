@@ -852,55 +852,340 @@ async function scrapeActiveListingsFromDom(marketplace) {
       });
     }
   } else if (marketplace === "depop") {
+    const decodeHtml = (str) => {
+      if (!str) return "";
+      const txt = document.createElement("textarea");
+      txt.innerHTML = String(str);
+      return txt.value;
+    };
+
+    const stripDepopHash = (s) => {
+      const trimmed = String(s || "").trim();
+      // Depop appends a 4-char random hex/alphanumeric suffix (e.g. -f4e9, -2a1b); keep 4-digit years like 1998/2024
+      const m = trimmed.match(/^(.{6,}?)[-_ ]([a-f0-9]{4})$/i);
+      if (m && !/^(19|20)\d{2}$/.test(m[2])) {
+        return m[1].trim();
+      }
+      return trimmed;
+    };
+
+    const parseDepopApiPrice = (p) => {
+      const candidates = [
+        p?.pricing?.discounted_price?.total_price,
+        p?.pricing?.discounted_price?.price_breakdown?.price?.amount,
+        p?.pricing?.original_price?.price_breakdown?.price?.amount,
+        p?.pricing?.original_price?.total_price,
+        p?.pricing?.originalPrice?.totalPrice,
+        p?.price?.priceAmount,
+        p?.priceAmount,
+      ];
+      for (const c of candidates) {
+        const n = Number(c);
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      return 0;
+    };
+
+    const isDepopNoiseLine = (line) => {
+      const t = String(line || "").trim();
+      if (t.length < 3) return true;
+      if (/^\$[\d,.]+(?:\s+\$[\d,.]+)?$/.test(t)) return true;
+      if (/^\d+%(\s+off)?$/i.test(t)) return true;
+      if (
+        /^(edit|delete|boost|boosted|mark as sold|copy|share|active|sold|reserved|free shipping|shipping|bundle|discount|discounted|new with tags?|like new|good|fair|one size|os|osfa|xs|xxs|s|m|l|xl|xxl|2xl|3xl|4xl|small|medium|large)$/i.test(
+          t
+        )
+      ) {
+        return true;
+      }
+      if (/^(?:size\s+|us\s+|uk\s+|eu\s+|mens?\s+|womens?\s+)?(?:xx?[sl]|[sml]|[2-5]xl|\d{1,2}(?:\.\d)?(?:x\d{1,2})?|one\s*size)$/i.test(t)) {
+        return true;
+      }
+      if (/^(?:in\s+\d+\s+bags?|\d+\s+likes?|\d+\s+views?|\d+\s+(?:mins?|hours?|days?|weeks?|months?)\s+ago)$/i.test(t)) {
+        return true;
+      }
+      return false;
+    };
+
+    const reservedPaths = new Set([
+      "login", "signin", "signup", "search", "category", "bag", "cart", "checkout",
+      "messages", "settings", "help", "about", "sell", "selling", "sellinghub",
+      "products", "drafts", "offers", "receipt", "api", "explore", "brands", "kids",
+      "menswear", "womenswear", "sale", "gifts", "sports", "trending", "likes",
+    ]);
+    const pathMatch = window.location.pathname.match(/^\/([a-z0-9._-]{2,35})\/?$/i);
+    let shopHandlePrefix =
+      pathMatch?.[1] && !reservedPaths.has(pathMatch[1].toLowerCase())
+        ? pathMatch[1].toLowerCase()
+        : "";
+
+    // Build lookup of structured product info from in-page API + Next.js/RSC payloads
+    const metaBySlug = new Map();
+    const recordMeta = (slugRaw, obj) => {
+      const slug = String(slugRaw || "").trim().replace(/^\/+|\/+$/g, "");
+      if (!slug || /^(create|new|drafts?|edit)$/i.test(slug)) return;
+      const prev = metaBySlug.get(slug) || {};
+      metaBySlug.set(slug, {
+        description: obj.description || prev.description || "",
+        title: obj.title || prev.title || "",
+        price: Number(obj.price) > 0 ? Number(obj.price) : prev.price || 0,
+        imageUrl: obj.imageUrl || prev.imageUrl || null,
+        sold: Boolean(obj.sold || prev.sold),
+      });
+    };
+
+    // 1. Try in-page Depop Shop API (carries the live tab's Cloudflare clearance + cookies!)
+    if (shopHandlePrefix) {
+      try {
+        let shopId = null;
+        const shopRes = await fetch(
+          `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(shopHandlePrefix)}/`,
+          { credentials: "include" }
+        ).catch(() => null);
+        if (shopRes && shopRes.ok) {
+          const shopJson = await shopRes.json().catch(() => null);
+          shopId = shopJson?.id || shopJson?.userId || shopJson?.shop?.id || null;
+        }
+        const shopKey = shopId || shopHandlePrefix;
+        let offsetId = "";
+        for (let page = 0; page < 4; page++) {
+          const qs = `limit=100&lang=en${offsetId ? `&offset_id=${encodeURIComponent(offsetId)}` : ""}`;
+          const prodRes = await fetch(
+            `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(String(shopKey))}/products/?${qs}`,
+            { credentials: "include" }
+          ).catch(() => null);
+          if (!prodRes || !prodRes.ok) break;
+          const prodJson = await prodRes.json().catch(() => null);
+          const rawList = Array.isArray(prodJson?.products)
+            ? prodJson.products
+            : Array.isArray(prodJson?.items)
+              ? prodJson.items
+              : [];
+          if (rawList.length === 0) break;
+
+          for (const p of rawList) {
+            const st = String(p?.status || "").toUpperCase();
+            const isSold = st === "SOLD" || st === "DELETED" || st === "RESERVED" || p?.isSold === true;
+            const slug = String(p?.slug || "").trim();
+            if (!slug) continue;
+            const desc = String(p?.description || "").trim();
+            const firstLine = desc
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .find((s) => s.length >= 3 && !isDepopNoiseLine(s));
+            const pic =
+              p?.preview?.["640"] ||
+              p?.preview?.["480"] ||
+              p?.pictures?.[0]?.["640"] ||
+              p?.pictures?.[0]?.[0]?.url ||
+              p?.pictures?.[0]?.url ||
+              null;
+            recordMeta(slug, {
+              title: firstLine || "",
+              description: desc,
+              price: parseDepopApiPrice(p),
+              imageUrl: typeof pic === "string" && pic.startsWith("http") ? pic : null,
+              sold: isSold,
+            });
+          }
+
+          const nextOffset = prodJson?.meta?.last_offset_id || prodJson?.meta?.cursor || "";
+          if (!nextOffset || nextOffset === offsetId || prodJson?.meta?.end === true) break;
+          offsetId = String(nextOffset);
+        }
+      } catch {
+        // continue with DOM + per-item enrichment
+      }
+    }
+
+    // 2. Scrape all visible DOM product links (including scrolled lazy-loaded cards)
     const links = Array.from(document.querySelectorAll('a[href*="/products/"]'));
+
+    // Infer shopHandlePrefix from repeated slug prefix if we're on a non-profile Depop page
+    if (!shopHandlePrefix && links.length >= 3) {
+      const prefixCounts = new Map();
+      for (const link of links) {
+        const m = (link.getAttribute("href") || "").match(/\/products\/(?:edit\/)?([a-z0-9._-]+?)-/i);
+        if (m?.[1]) {
+          const p = m[1].toLowerCase();
+          prefixCounts.set(p, (prefixCounts.get(p) || 0) + 1);
+        }
+      }
+      for (const [prefix, cnt] of prefixCounts.entries()) {
+        if (cnt >= 3 && cnt >= Math.floor(links.length * 0.5)) {
+          shopHandlePrefix = prefix;
+          break;
+        }
+      }
+    }
+
+    const domItems = [];
     for (const link of links) {
       const href = link.getAttribute("href") || "";
       const slugMatch = href.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
       const slug = slugMatch?.[1]?.replace(/\/+$/, "");
-      if (!slug || /^(create|new|drafts?)$/i.test(slug) || seen.has(slug)) continue;
+      if (!slug || /^(create|new|drafts?|edit)$/i.test(slug) || seen.has(slug)) continue;
 
       let card =
         link.closest('li, article, tr, [role="row"], [data-testid*="product" i], [data-testid*="listing" i]') ||
         link.parentElement;
-      for (let up = 0; up < 3 && card && (card.innerText || "").trim().length < 10; up++) {
+      for (let up = 0; up < 3 && card && (card.innerText || "").trim().length < 8; up++) {
         card = card.parentElement;
       }
       const cardText = card?.innerText || link.innerText || "";
-      if (/\bsold\b/i.test(cardText) && !/\bunsold\b/i.test(cardText)) continue;
+      const isSoldCard =
+        (/\bsold\b/i.test(cardText) && !/\bunsold\b/i.test(cardText)) ||
+        Boolean(card?.querySelector('[data-testid*="sold" i], [aria-label*="sold" i]'));
+      if (isSoldCard || metaBySlug.get(slug)?.sold) continue;
 
       const img = card?.querySelector("img") || link.querySelector("img");
-      const imgAlt = (img?.getAttribute("alt") || "").trim();
+      const rawAlt = (img?.getAttribute("alt") || "").trim();
+      const imgAlt =
+        rawAlt.length >= 8 &&
+        !/^(product\s*image|image\s+of|photo\s+of|depop\s+item|listing\s+image)/i.test(rawAlt) &&
+        !isDepopNoiseLine(rawAlt) &&
+        (!shopHandlePrefix || rawAlt.toLowerCase() !== shopHandlePrefix)
+          ? rawAlt
+          : "";
       const imgSrc = img?.currentSrc || img?.getAttribute("src") || null;
+
       const lines = cardText
         .split("\n")
         .map((s) => s.trim())
-        .filter(
-          (s) =>
-            s.length >= 3 &&
-            !/^\$[\d,.]+$/.test(s) &&
-            !/^(edit|delete|boost|mark as sold|copy|share|active)$/i.test(s)
-        );
-      const shopHandlePrefix = (window.location.pathname.match(/^\/([a-z0-9._-]{2,})\/?$/i)?.[1] || "").toLowerCase();
+        .filter((s) => s.length >= 6 && !isDepopNoiseLine(s));
+
       const strippedSlug =
         shopHandlePrefix && slug.toLowerCase().startsWith(`${shopHandlePrefix}-`)
           ? slug.slice(shopHandlePrefix.length + 1)
           : slug;
-      const slugTitle = strippedSlug.replace(/[-_]+/g, " ").trim();
-      const cleanTitle = (lines[0] || imgAlt || slugTitle)
+      const slugTitle = stripDepopHash(strippedSlug.replace(/[-_]+/g, " ")).trim();
+
+      const meta = metaBySlug.get(slug);
+      const bestTitle = (meta?.title || lines[0] || imgAlt || slugTitle)
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 120);
-      if (cleanTitle.length < 3) continue;
+      if (bestTitle.length < 3) continue;
 
       seen.add(slug);
-      results.push({
+      domItems.push({
+        externalListingId: slug,
+        externalUrl: `https://www.depop.com/products/${slug}/`,
+        title: bestTitle,
+        description: meta?.description || "",
+        price: meta?.price || extractPrice(cardText),
+        imageUrl: meta?.imageUrl || (imgSrc && imgSrc.startsWith("http") ? imgSrc : null),
+      });
+    }
+
+    // Add any active API items that weren't yet rendered in the DOM (e.g., paginated beyond viewport)
+    for (const [slug, meta] of metaBySlug.entries()) {
+      if (meta.sold || seen.has(slug)) continue;
+      const strippedSlug =
+        shopHandlePrefix && slug.toLowerCase().startsWith(`${shopHandlePrefix}-`)
+          ? slug.slice(shopHandlePrefix.length + 1)
+          : slug;
+      const slugTitle = stripDepopHash(strippedSlug.replace(/[-_]+/g, " ")).trim();
+      const cleanTitle = (meta.title || slugTitle).replace(/\s+/g, " ").trim().slice(0, 120);
+      if (cleanTitle.length < 3) continue;
+      seen.add(slug);
+      domItems.push({
         externalListingId: slug,
         externalUrl: `https://www.depop.com/products/${slug}/`,
         title: cleanTitle,
-        price: extractPrice(cardText),
-        imageUrl: imgSrc && imgSrc.startsWith("http") ? imgSrc : null,
+        description: meta.description || "",
+        price: meta.price || 0,
+        imageUrl: meta.imageUrl || null,
       });
     }
+
+    // 3. Polite same-origin JSON-LD / og:description enrichment for items missing full descriptions
+    // (gives us the exact verbatim Command Center title on every Depop listing, capped at 80 items!)
+    const needsEnrich = domItems.filter((it) => !it.description).slice(0, 80);
+    let rateLimited = false;
+    const BATCH_SIZE = 3;
+    for (let i = 0; i < needsEnrich.length && !rateLimited; i += BATCH_SIZE) {
+      const batch = needsEnrich.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (it) => {
+          if (rateLimited) return;
+          try {
+            const resp = await fetch(it.externalUrl, { credentials: "include" });
+            if (resp.status === 429 || resp.status === 403) {
+              rateLimited = true;
+              return;
+            }
+            if (!resp.ok) return;
+            const html = await resp.text();
+            let fullDesc = "";
+            let ldPrice = 0;
+
+            // Extract <script type="application/ld+json"> Product block
+            const ldMatches = html.matchAll(
+              /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+            );
+            for (const m of ldMatches) {
+              try {
+                const parsed = JSON.parse(m[1].trim());
+                const objs = Array.isArray(parsed) ? parsed : [parsed];
+                for (const o of objs) {
+                  if (
+                    o &&
+                    (o["@type"] === "Product" ||
+                      (Array.isArray(o["@type"]) && o["@type"].includes("Product")))
+                  ) {
+                    if (typeof o.description === "string" && o.description.trim().length > fullDesc.length) {
+                      fullDesc = decodeHtml(o.description).trim();
+                    }
+                    const offerPrice = Number(
+                      Array.isArray(o.offers) ? o.offers[0]?.price : o.offers?.price
+                    );
+                    if (Number.isFinite(offerPrice) && offerPrice > 0) {
+                      ldPrice = offerPrice;
+                    }
+                  }
+                }
+              } catch {
+                // ignore malformed JSON-LD block
+              }
+            }
+
+            // Fallback: <meta property="og:description" content="...">
+            if (!fullDesc) {
+              const ogMatch =
+                html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) ||
+                html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']/i);
+              if (ogMatch?.[1]) {
+                fullDesc = decodeHtml(ogMatch[1])
+                  .replace(/\s*[-–—]\s*Sold by\s+@[^\s]+.*$/i, "")
+                  .trim();
+              }
+            }
+
+            if (fullDesc) {
+              it.description = fullDesc;
+              const firstLine = fullDesc
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .find((s) => s.length >= 4 && !isDepopNoiseLine(s));
+              if (firstLine && firstLine.length >= 4) {
+                it.title = firstLine.replace(/\s+/g, " ").trim().slice(0, 120);
+              }
+            }
+            if ((!it.price || it.price <= 0) && ldPrice > 0) {
+              it.price = ldPrice;
+            }
+          } catch {
+            // keep cleaned slug title
+          }
+        })
+      );
+      if (!rateLimited && i + BATCH_SIZE < needsEnrich.length) {
+        await sleep(140);
+      }
+    }
+
+    results.push(...domItems);
   } else if (marketplace === "facebook") {
     const seenTitleKeys = new Set();
 
@@ -1142,13 +1427,40 @@ async function scanActiveTabAndImport() {
 
   let listings = [];
   if (marketplace === "depop") {
-    const handle = extractDepopHandleFromUrl(tab.url) || (await resolveDepopShopHandle());
-    if (handle) {
-      listings = await fetchDepopShopProductsViaApi(handle, 100);
-    }
-  }
+    // 1. Run directly inside the active Depop tab first (carries Cloudflare clearance + scrolls + enriches JSON-LD!)
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: scrapeActiveListingsFromDom,
+      args: ["depop"],
+    });
+    listings = injected?.[0]?.result || [];
 
-  if (listings.length === 0) {
+    // 2. If user clicked Scan Current Page from a non-shop Depop page (e.g. /sellinghub/ or home page),
+    // automatically resolve their Depop shop handle and scan their full shop page in a quiet tab!
+    if (listings.length === 0) {
+      const handle = extractDepopHandleFromUrl(tab.url) || (await resolveDepopShopHandle());
+      if (handle) {
+        listings = await fetchDepopShopProductsViaApi(handle, 100);
+        if (listings.length === 0) {
+          const shopUrl = `https://www.depop.com/${handle}/`;
+          const created = await chrome.tabs.create({ url: shopUrl, active: false });
+          try {
+            await waitForTabLoad(created.id, 2500, 20000);
+            const shopInj = await chrome.scripting.executeScript({
+              target: { tabId: created.id },
+              func: scrapeActiveListingsFromDom,
+              args: ["depop"],
+            });
+            listings = shopInj?.[0]?.result || [];
+          } finally {
+            if (created?.id) {
+              chrome.tabs.remove(created.id).catch(() => {});
+            }
+          }
+        }
+      }
+    }
+  } else {
     const injected = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: scrapeActiveListingsFromDom,
@@ -1534,69 +1846,118 @@ async function resolveDepopShopHandle() {
  */
 async function fetchDepopShopProductsViaApi(handle, limit = 100) {
   if (!handle) return [];
-  const urls = [
-    `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(handle)}/products/?limit=${limit}&lang=en`,
-    `https://webapi.depop.com/api/v2/shop/${encodeURIComponent(handle)}/products/?limit=${limit}&lang=en`,
-  ];
 
-  for (const apiUrl of urls) {
-    try {
-      const res = await fetch(apiUrl, { credentials: "include" });
-      if (!res.ok) continue;
-      const data = await res.json();
-      const rawList = Array.isArray(data?.products)
-        ? data.products
-        : Array.isArray(data?.items)
-          ? data.items
-          : [];
-      if (rawList.length === 0) continue;
+  const stripDepopHash = (s) => {
+    const trimmed = String(s || "").trim();
+    const m = trimmed.match(/^(.{6,}?)[-_ ]([a-f0-9]{4})$/i);
+    if (m && !/^(19|20)\d{2}$/.test(m[2])) return m[1].trim();
+    return trimmed;
+  };
 
-      const out = [];
-      const seen = new Set();
-      for (const p of rawList) {
-        const statusStr = String(p?.status || "").toUpperCase();
-        if (statusStr === "SOLD" || statusStr === "DELETED" || p?.isSold === true) continue;
-        const slug = String(p?.slug || "").trim().replace(/^\/+|\/+$/g, "");
-        if (!slug || seen.has(slug)) continue;
-        seen.add(slug);
+  const parseDepopApiPrice = (p) => {
+    const candidates = [
+      p?.pricing?.discounted_price?.total_price,
+      p?.pricing?.discounted_price?.price_breakdown?.price?.amount,
+      p?.pricing?.original_price?.price_breakdown?.price?.amount,
+      p?.pricing?.original_price?.total_price,
+      p?.pricing?.originalPrice?.totalPrice,
+      p?.price?.priceAmount,
+      p?.priceAmount,
+    ];
+    for (const c of candidates) {
+      const n = Number(c);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  };
 
-        const desc = String(p?.description || "").trim();
-        const firstLine = desc
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .find((s) => s.length >= 3);
-        const strippedSlug = slug.toLowerCase().startsWith(`${handle.toLowerCase()}-`)
-          ? slug.slice(handle.length + 1)
-          : slug;
-        const cleanTitle = (firstLine || strippedSlug.replace(/[-_]+/g, " "))
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 120);
+  // Resolve numeric shopId first (Depop's Shop API requires numeric shop ID!)
+  let shopId = null;
+  try {
+    const shopRes = await fetch(
+      `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(handle)}/`,
+      { credentials: "include" }
+    );
+    if (shopRes.ok) {
+      const shopData = await shopRes.json();
+      shopId = shopData?.id || shopData?.userId || shopData?.shop?.id || null;
+    }
+  } catch {
+    // fallback to handle below
+  }
 
-        const rawPrice =
-          Number(p?.price?.priceAmount) ||
-          Number(p?.pricing?.nationalShippingCost ? p?.pricing?.originalPrice?.totalPrice : 0) ||
-          Number(p?.priceAmount) ||
-          0;
-        const pic =
-          p?.preview?.["640"] ||
-          p?.preview?.["480"] ||
-          p?.pictures?.[0]?.[0]?.url ||
-          p?.pictures?.[0]?.url ||
-          null;
+  const shopKeys = shopId ? [String(shopId), handle] : [handle];
+  const maxPages = limit > 25 ? 4 : 1;
 
-        out.push({
-          externalListingId: slug,
-          externalUrl: `https://www.depop.com/products/${slug}/`,
-          title: cleanTitle,
-          description: desc,
-          price: Number.isFinite(rawPrice) ? rawPrice : 0,
-          imageUrl: typeof pic === "string" && pic.startsWith("http") ? pic : null,
-        });
+  for (const shopKey of shopKeys) {
+    for (const version of ["v1", "v2"]) {
+      try {
+        const out = [];
+        const seen = new Set();
+        let offsetId = "";
+        for (let page = 0; page < maxPages; page++) {
+          const qs = `limit=${Math.min(limit, 100)}&lang=en${
+            offsetId ? `&offset_id=${encodeURIComponent(offsetId)}` : ""
+          }`;
+          const apiUrl = `https://webapi.depop.com/api/${version}/shop/${encodeURIComponent(shopKey)}/products/?${qs}`;
+          const res = await fetch(apiUrl, { credentials: "include" });
+          if (!res.ok) break;
+          const data = await res.json();
+          const rawList = Array.isArray(data?.products)
+            ? data.products
+            : Array.isArray(data?.items)
+              ? data.items
+              : [];
+          if (rawList.length === 0) break;
+
+          for (const p of rawList) {
+            const statusStr = String(p?.status || "").toUpperCase();
+            if (statusStr === "SOLD" || statusStr === "DELETED" || statusStr === "RESERVED" || p?.isSold === true) continue;
+            const slug = String(p?.slug || "").trim().replace(/^\/+|\/+$/g, "");
+            if (!slug || seen.has(slug)) continue;
+            seen.add(slug);
+
+            const desc = String(p?.description || "").trim();
+            const firstLine = desc
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .find((s) => s.length >= 4);
+            const strippedSlug = slug.toLowerCase().startsWith(`${handle.toLowerCase()}-`)
+              ? slug.slice(handle.length + 1)
+              : slug;
+            const slugTitle = stripDepopHash(strippedSlug.replace(/[-_]+/g, " "));
+            const cleanTitle = (firstLine || slugTitle)
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 120);
+
+            const rawPrice = parseDepopApiPrice(p);
+            const pic =
+              p?.preview?.["640"] ||
+              p?.preview?.["480"] ||
+              p?.pictures?.[0]?.["640"] ||
+              p?.pictures?.[0]?.[0]?.url ||
+              p?.pictures?.[0]?.url ||
+              null;
+
+            out.push({
+              externalListingId: slug,
+              externalUrl: `https://www.depop.com/products/${slug}/`,
+              title: cleanTitle,
+              description: desc,
+              price: Number.isFinite(rawPrice) ? rawPrice : 0,
+              imageUrl: typeof pic === "string" && pic.startsWith("http") ? pic : null,
+            });
+          }
+
+          const nextOffset = data?.meta?.last_offset_id || data?.meta?.cursor || "";
+          if (!nextOffset || nextOffset === offsetId || data?.meta?.end === true) break;
+          offsetId = String(nextOffset);
+        }
+        if (out.length > 0) return out;
+      } catch {
+        // try next endpoint
       }
-      if (out.length > 0) return out;
-    } catch {
-      // try next endpoint
     }
   }
   return [];
@@ -1612,7 +1973,61 @@ async function resolveLatestDepopProduct({ title = "", price = 0 } = {}) {
 
   let products = await fetchDepopShopProductsViaApi(handle, 15);
 
-  // Fallback: fetch the shop HTML page directly and parse `/products/<slug>/` links
+  // Fallback 1: fetch the shop HTML/API from inside an open Depop browser tab (has Cloudflare cookies!)
+  if (products.length === 0) {
+    try {
+      const depopTabs = await chrome.tabs.query({
+        url: ["https://www.depop.com/*", "https://depop.com/*"],
+      });
+      const liveTab = depopTabs.find((t) => t.id);
+      if (liveTab?.id) {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId: liveTab.id },
+          func: async (shopHandle) => {
+            const out = [];
+            try {
+              const r = await fetch(`https://www.depop.com/${encodeURIComponent(shopHandle)}/`, {
+                credentials: "include",
+              });
+              if (!r.ok) return out;
+              const html = await r.text();
+              const matches = Array.from(html.matchAll(/\/products\/([a-z0-9_-]{4,})\b/gi));
+              const seen = new Set();
+              for (const m of matches) {
+                const slug = m[1];
+                if (/^(create|new|drafts?|edit)$/i.test(slug) || seen.has(slug)) continue;
+                seen.add(slug);
+                const stripped = slug.toLowerCase().startsWith(`${shopHandle.toLowerCase()}-`)
+                  ? slug.slice(shopHandle.length + 1)
+                  : slug;
+                const cleanSlug = stripped
+                  .replace(/[-_]+/g, " ")
+                  .replace(/\s+[a-f0-9]{4}$/i, "")
+                  .trim();
+                out.push({
+                  externalListingId: slug,
+                  externalUrl: `https://www.depop.com/products/${slug}/`,
+                  title: cleanSlug,
+                  description: "",
+                  price: 0,
+                });
+                if (out.length >= 15) break;
+              }
+            } catch {
+              // ignore
+            }
+            return out;
+          },
+          args: [handle],
+        });
+        products = res?.[0]?.result || [];
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Fallback 2: direct service-worker HTML fetch
   if (products.length === 0) {
     try {
       const res = await fetch(`https://www.depop.com/${encodeURIComponent(handle)}/`, {
@@ -1634,7 +2049,7 @@ async function resolveLatestDepopProduct({ title = "", price = 0 } = {}) {
           products.push({
             externalListingId: slug,
             externalUrl: `https://www.depop.com/products/${slug}/`,
-            title: stripped.replace(/[-_]+/g, " "),
+            title: stripped.replace(/[-_]+/g, " ").replace(/\s+[a-f0-9]{4}$/i, "").trim(),
             description: "",
             price: 0,
           });
@@ -1711,10 +2126,14 @@ async function syncMarketplaceListingsBackground(marketplace) {
         "Could not detect your Depop shop URL — open your Depop shop page once while signed in."
       );
     }
-    // Fast path: Depop Shop JSON API gives full titles/descriptions + exact /products/<slug>/ URLs!
-    listings = await fetchDepopShopProductsViaApi(depopHandle, 100);
+    // Try fast API path first; only accept if it returned real descriptions, otherwise open real shop tab!
+    const apiListings = await fetchDepopShopProductsViaApi(depopHandle, 100);
+    if (apiListings.length > 0 && apiListings.some((it) => it.description)) {
+      listings = apiListings;
+    }
 
-    // Fallback: open the real Depop shop page (https://www.depop.com/<handle>/) and scrape DOM
+    // Fallback: open the real Depop shop page (https://www.depop.com/<handle>/) with live Cloudflare clearance
+    // and run the upgraded DOM + in-page API + JSON-LD description extractor!
     if (listings.length === 0) {
       const shopUrl = `https://www.depop.com/${depopHandle}/`;
       const created = await chrome.tabs.create({ url: shopUrl, active: false });
@@ -1725,7 +2144,7 @@ async function syncMarketplaceListingsBackground(marketplace) {
           func: scrapeActiveListingsFromDom,
           args: ["depop"],
         });
-        listings = injected?.[0]?.result || [];
+        listings = injected?.[0]?.result || apiListings;
       } finally {
         if (created?.id) {
           chrome.tabs.remove(created.id).catch(() => {});

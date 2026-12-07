@@ -251,10 +251,15 @@ function resolveMarketplaceUrl(
     depop: "depop.com",
     facebook: "facebook.com",
   };
+  const isGenericDepopUrl =
+    marketplace === "depop" &&
+    (!/\/products\/(?!create|new|drafts?)[a-z0-9_-]{4,}/i.test(cleanUrl) ||
+      cleanUrl.toLowerCase().includes("/sellinghub"));
   if (
     cleanUrl &&
     cleanUrl.toLowerCase().includes(domainByMarket[marketplace]) &&
-    !/\/(?:poshmark|mercari|depop|facebook)-\d+\/?$/i.test(cleanUrl)
+    !/\/(?:poshmark|mercari|depop|facebook)-\d+\/?$/i.test(cleanUrl) &&
+    !isGenericDepopUrl
   ) {
     return cleanUrl;
   }
@@ -275,9 +280,11 @@ function resolveMarketplaceUrl(
     case "mercari":
       return `https://www.mercari.com/search/?keyword=${q}`;
     case "depop":
-      return cleanId && !isSyntheticId && !/^(create|new|drafts?)$/i.test(cleanId)
+      return cleanId &&
+        !isSyntheticId &&
+        !/^(create|new|drafts?|selling|sellinghub)$/i.test(cleanId)
         ? `https://www.depop.com/products/${cleanId}/`
-        : "https://www.depop.com/sellinghub/selling/";
+        : "https://www.depop.com/selling/";
     case "facebook":
       return `https://www.facebook.com/marketplace/search/?query=${q}`;
   }

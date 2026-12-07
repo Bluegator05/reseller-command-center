@@ -8,6 +8,7 @@ interface ScannedListingInput {
   externalListingId?: string | null;
   externalUrl?: string | null;
   title: string;
+  description?: string | null;
   price?: number;
   sku?: string | null;
   imageUrl?: string | null;
@@ -57,8 +58,17 @@ const STOPWORDS = new Set([
   "an",
 ]);
 
+function stripDepopSlugHash(raw: string): string {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^(.{6,}?)[-_ ]([a-f0-9]{4})$/i);
+  if (m && !/^(19|20)\d{2}$/.test(m[2])) {
+    return m[1].trim();
+  }
+  return trimmed;
+}
+
 function tokenizeTitle(raw: string): string[] {
-  return raw
+  return stripDepopSlugHash(raw)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .split(/\s+/)
@@ -68,7 +78,8 @@ function tokenizeTitle(raw: string): string[] {
 function scoreTitleMatch(
   scannedTitle: string,
   invTitle: string,
-  invBrand: string | null
+  invBrand: string | null,
+  options?: { allowShortPrefixBoost?: boolean }
 ): number {
   const aTokens = tokenizeTitle(scannedTitle);
   const bTokens = tokenizeTitle(invTitle);
@@ -82,10 +93,13 @@ function scoreTitleMatch(
   }
   if (intersection === 0) return 0;
 
-  // Dice similarity + containment bonus (Poshmark titles are often shorter subsets of eBay titles)
+  // Dice similarity + containment bonus (Poshmark & Depop titles/slugs are often shorter subsets of eBay titles)
   const dice = (2 * intersection) / (setA.size + setB.size);
   const containment = intersection / Math.min(setA.size, setB.size);
-  let score = dice * 0.65 + containment * 0.35;
+  let score =
+    options?.allowShortPrefixBoost && setA.size >= 3 && setA.size <= 6 && containment >= 0.75
+      ? dice * 0.4 + containment * 0.6
+      : dice * 0.65 + containment * 0.35;
 
   if (
     invBrand &&
@@ -371,18 +385,63 @@ export async function POST(request: Request) {
     if (rows.length < 1000) break;
   }
 
-  // Also check existing listings already linked on this marketplace by external_listing_id
+  // Also check existing listings already linked on this marketplace (including placeholder URLs that need direct links!)
   const { data: existingChannelRows } = await supabase
     .from("marketplace_listings")
-    .select("item_id, external_listing_id")
+    .select("item_id, external_listing_id, external_url, listed_price")
     .eq("marketplace", marketplace)
     .in("status", ["active", "draft"]);
 
+  const isPlaceholderChannelUrl = (
+    mkt: string,
+    url: string | null | undefined,
+    extId: string | null | undefined
+  ): boolean => {
+    const u = (url || "").trim().toLowerCase();
+    const id = (extId || "").trim();
+    if (!u) return true;
+    if (/^(?:poshmark|mercari|depop|facebook)-\d+$/i.test(id)) return true;
+    if (mkt === "depop") {
+      if (!u.includes("depop.com")) return true;
+      if (
+        u.includes("/sellinghub") ||
+        u.includes("/products/create") ||
+        u.includes("/products/new") ||
+        u.includes("/products/drafts") ||
+        !/\/products\/[a-z0-9_-]{4,}/i.test(u)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const existingByExtId = new Map<string, string>();
+  const existingChannelByItemId = new Map<
+    string,
+    { external_listing_id: string | null; external_url: string | null; listed_price: number }
+  >();
+  const needsDirectUrlItemIds = new Set<string>();
+
   for (const r of existingChannelRows ?? []) {
-    const rec = r as { item_id: string; external_listing_id?: string | null };
-    if (rec.external_listing_id) {
-      existingByExtId.set(rec.external_listing_id.trim(), rec.item_id);
+    const rec = r as {
+      item_id: string;
+      external_listing_id?: string | null;
+      external_url?: string | null;
+      listed_price?: number | null;
+    };
+    const extTrim = (rec.external_listing_id || "").trim();
+    const isSynthetic = /^(?:poshmark|mercari|depop|facebook)-\d+$/i.test(extTrim);
+    if (extTrim && !isSynthetic) {
+      existingByExtId.set(extTrim, rec.item_id);
+    }
+    existingChannelByItemId.set(rec.item_id, {
+      external_listing_id: rec.external_listing_id ?? null,
+      external_url: rec.external_url ?? null,
+      listed_price: Number(rec.listed_price ?? 0) || 0,
+    });
+    if (isPlaceholderChannelUrl(marketplace, rec.external_url, rec.external_listing_id)) {
+      needsDirectUrlItemIds.add(rec.item_id);
     }
   }
   const invById = new Map(inventory.map((i) => [i.id, i]));
@@ -416,9 +475,30 @@ export async function POST(request: Request) {
 
   const usedItemIds = new Set<string>();
 
+  type PreparedScanned = {
+    raw: ScannedListingInput;
+    cleanTitle: string;
+    firstDescLine: string;
+    fullDescLower: string;
+    slugTitle: string;
+    extId: string;
+    externalUrl: string | null;
+    scannedPrice: number;
+    scannedSkuLower: string;
+    imageUrl: string | null;
+  };
+
+  const prepared: PreparedScanned[] = [];
   for (const item of scanned) {
     const cleanTitle = (item.title || "").trim();
-    if (!cleanTitle) continue;
+    const rawDesc = typeof item.description === "string" ? item.description.trim() : "";
+    const firstDescLine =
+      rawDesc
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find((s) => s.length >= 4) || "";
+    const effectiveTitle = cleanTitle || firstDescLine;
+    if (!effectiveTitle) continue;
 
     const extId =
       item.externalListingId?.trim() ||
@@ -429,88 +509,251 @@ export async function POST(request: Request) {
         ? item.imageUrl.trim()
         : null;
 
-    // 0. Check if already linked by exact external_listing_id
-    let bestInv: (typeof inventory)[number] | null = null;
-    let bestScore = 0;
+    let slugTitle = "";
+    if (marketplace === "depop" && extId && !/^depop-\d+$/i.test(extId)) {
+      // Strip leading "<handle>-" prefix if present (handles like cb5starsales-nike-tee-f4e9)
+      const withoutHash = stripDepopSlugHash(extId);
+      const parts = withoutHash.split("-");
+      const withoutHandle = parts.length >= 4 ? parts.slice(1).join(" ") : withoutHash.replace(/[-_]+/g, " ");
+      slugTitle = withoutHandle.replace(/\s+/g, " ").trim();
+    }
 
-    const preLinkedItemId = existingByExtId.get(extId);
+    const rawUrl = item.externalUrl?.trim() || null;
+    const normalizedUrl =
+      marketplace === "depop" && extId && !/^depop-\d+$/i.test(extId) && !/^(create|new|drafts?)$/i.test(extId)
+        ? `https://www.depop.com/products/${extId}/`
+        : rawUrl;
+
+    prepared.push({
+      raw: item,
+      cleanTitle: effectiveTitle,
+      firstDescLine,
+      fullDescLower: rawDesc.toLowerCase(),
+      slugTitle,
+      extId,
+      externalUrl: normalizedUrl,
+      scannedPrice: Number(item.price) || 0,
+      scannedSkuLower: (item.sku || "").trim().toLowerCase(),
+      imageUrl,
+    });
+  }
+
+  const scoreCandidate = (
+    p: PreparedScanned,
+    inv: (typeof inventory)[number]
+  ): { titleScore: number; effectiveScore: number; exact: boolean } => {
+    const invSkuLower = inv.sku.trim().toLowerCase();
+    const titleLower = p.cleanTitle.toLowerCase();
+    if (
+      (p.scannedSkuLower && p.scannedSkuLower === invSkuLower) ||
+      (invSkuLower.length >= 6 &&
+        !invSkuLower.startsWith("ebay-") &&
+        (titleLower.includes(invSkuLower) || p.fullDescLower.includes(invSkuLower)))
+    ) {
+      return { titleScore: 1.0, effectiveScore: 1.0, exact: true };
+    }
+
+    const isDepop = marketplace === "depop";
+    const s1 = scoreTitleMatch(p.cleanTitle, inv.title, inv.brand, {
+      allowShortPrefixBoost: isDepop,
+    });
+    const s2 = p.firstDescLine
+      ? scoreTitleMatch(p.firstDescLine, inv.title, inv.brand, {
+          allowShortPrefixBoost: isDepop,
+        })
+      : 0;
+    const s3 = p.slugTitle
+      ? scoreTitleMatch(p.slugTitle, inv.title, inv.brand, {
+          allowShortPrefixBoost: true,
+        })
+      : 0;
+    const titleScore = Math.max(s1, s2, s3);
+    if (titleScore < 0.28) {
+      return { titleScore, effectiveScore: titleScore, exact: false };
+    }
+
+    let effective = titleScore;
+    const existingRow = existingChannelByItemId.get(inv.id);
+    const refPrice = Number(existingRow?.listed_price || inv.target_price || 0);
+    const priceDiff =
+      p.scannedPrice > 0 && refPrice > 0 ? Math.abs(p.scannedPrice - refPrice) : Infinity;
+
+    if (needsDirectUrlItemIds.has(inv.id)) {
+      // Strong signal: this inventory item ALREADY has a Depop listing missing its real direct URL!
+      effective += 0.1;
+      if (priceDiff <= 0.5) {
+        effective += 0.22;
+      } else if (priceDiff <= 2.0) {
+        effective += 0.08;
+      }
+    } else if (priceDiff <= 0.5) {
+      effective += 0.07;
+    }
+
+    return {
+      titleScore,
+      effectiveScore: Math.min(1, Math.round(effective * 100) / 100),
+      exact: false,
+    };
+  };
+
+  const linkScannedToInv = (
+    p: PreparedScanned,
+    inv: (typeof inventory)[number],
+    confidence: number
+  ) => {
+    usedItemIds.add(inv.id);
+    const existingRow = existingChannelByItemId.get(inv.id);
+    const price =
+      p.scannedPrice > 0
+        ? p.scannedPrice
+        : Number(existingRow?.listed_price || inv.target_price || 0) || 0;
+    // Never overwrite an already-valid direct URL with a blank or placeholder URL
+    const finalUrl =
+      p.externalUrl && !isPlaceholderChannelUrl(marketplace, p.externalUrl, p.extId)
+        ? p.externalUrl
+        : existingRow?.external_url || p.externalUrl;
+
+    autoLinkedRows.push({
+      item_id: inv.id,
+      marketplace,
+      external_listing_id: p.extId,
+      external_url: finalUrl,
+      listed_price: price,
+      shipping_price: 0,
+      status: "active",
+      listed_at: nowIso,
+      last_synced_at: nowIso,
+    });
+    autoLinkedSummary.push({
+      sku: inv.sku,
+      title: inv.title,
+      confidence,
+      price,
+    });
+  };
+
+  const claimedScannedIdx = new Set<number>();
+
+  // Pass 1: Pre-linked external_listing_id and exact SKU matches claim their inventory rows first
+  prepared.forEach((p, idx) => {
+    const preLinkedItemId = existingByExtId.get(p.extId);
     if (preLinkedItemId && !usedItemIds.has(preLinkedItemId)) {
       const found = invById.get(preLinkedItemId);
       if (found) {
-        bestInv = found;
-        bestScore = 1.0;
+        claimedScannedIdx.add(idx);
+        linkScannedToInv(p, found, 1.0);
+        return;
       }
     }
+    for (const inv of inventory) {
+      if (usedItemIds.has(inv.id)) continue;
+      const scored = scoreCandidate(p, inv);
+      if (scored.exact) {
+        claimedScannedIdx.add(idx);
+        linkScannedToInv(p, inv, 1.0);
+        break;
+      }
+    }
+  });
 
-    // 1. Check exact SKU match or fuzzy title similarity
-    const scannedSkuLower = (item.sku || "").trim().toLowerCase();
-    const titleLower = cleanTitle.toLowerCase();
+  // Pass 2: Best-first fuzzy + price + placeholder-URL backfill matching
+  // Compute best candidate for each unclaimed scanned listing, then assign highest-confidence pairs first
+  const scoredCandidates: Array<{
+    idx: number;
+    p: PreparedScanned;
+    bestInv: (typeof inventory)[number] | null;
+    titleScore: number;
+    effectiveScore: number;
+  }> = [];
 
-    if (!bestInv) {
+  prepared.forEach((p, idx) => {
+    if (claimedScannedIdx.has(idx)) return;
+    let bestInv: (typeof inventory)[number] | null = null;
+    let bestTitleScore = 0;
+    let bestEffective = 0;
+    for (const inv of inventory) {
+      if (usedItemIds.has(inv.id)) continue;
+      const s = scoreCandidate(p, inv);
+      if (
+        s.effectiveScore > bestEffective ||
+        (s.effectiveScore === bestEffective && s.titleScore > bestTitleScore)
+      ) {
+        bestEffective = s.effectiveScore;
+        bestTitleScore = s.titleScore;
+        bestInv = inv;
+      }
+    }
+    scoredCandidates.push({
+      idx,
+      p,
+      bestInv,
+      titleScore: bestTitleScore,
+      effectiveScore: bestEffective,
+    });
+  });
+
+  scoredCandidates.sort(
+    (a, b) => b.effectiveScore - a.effectiveScore || b.titleScore - a.titleScore
+  );
+
+  for (const entry of scoredCandidates) {
+    const { p } = entry;
+    let bestInv = entry.bestInv;
+    let titleScore = entry.titleScore;
+    let effectiveScore = entry.effectiveScore;
+
+    // Recompute best remaining unused inventory item if our initial top choice was already claimed
+    if (bestInv && usedItemIds.has(bestInv.id)) {
+      bestInv = null;
+      titleScore = 0;
+      effectiveScore = 0;
       for (const inv of inventory) {
         if (usedItemIds.has(inv.id)) continue;
-        const invSkuLower = inv.sku.trim().toLowerCase();
+        const s = scoreCandidate(p, inv);
         if (
-          (scannedSkuLower && scannedSkuLower === invSkuLower) ||
-          (invSkuLower.length >= 6 &&
-            !invSkuLower.startsWith("ebay-") &&
-            titleLower.includes(invSkuLower))
+          s.effectiveScore > effectiveScore ||
+          (s.effectiveScore === effectiveScore && s.titleScore > titleScore)
         ) {
-          bestInv = inv;
-          bestScore = 1.0;
-          break;
-        }
-
-        const score = scoreTitleMatch(cleanTitle, inv.title, inv.brand);
-        if (score > bestScore) {
-          bestScore = score;
+          effectiveScore = s.effectiveScore;
+          titleScore = s.titleScore;
           bestInv = inv;
         }
       }
     }
 
-    const price = Number(item.price) || Number(bestInv?.target_price ?? 0) || 0;
+    const price =
+      p.scannedPrice > 0 ? p.scannedPrice : Number(bestInv?.target_price ?? 0) || 0;
+    const isPlaceholderBackfill = Boolean(bestInv && needsDirectUrlItemIds.has(bestInv.id));
+    const shouldAutoLink = Boolean(
+      bestInv &&
+        ((effectiveScore >= 0.65 && titleScore >= 0.42) ||
+          (isPlaceholderBackfill && effectiveScore >= 0.58 && titleScore >= 0.36))
+    );
 
-    if (bestInv && bestScore >= 0.65) {
-      usedItemIds.add(bestInv.id);
-      autoLinkedRows.push({
-        item_id: bestInv.id,
-        marketplace,
-        external_listing_id: extId,
-        external_url: item.externalUrl?.trim() || null,
-        listed_price: price,
-        shipping_price: 0,
-        status: "active",
-        listed_at: nowIso,
-        last_synced_at: nowIso,
-      });
-      autoLinkedSummary.push({
-        sku: bestInv.sku,
-        title: bestInv.title,
-        confidence: bestScore,
-        price,
-      });
-    } else if (bestInv && bestScore >= 0.38) {
+    if (shouldAutoLink && bestInv) {
+      linkScannedToInv(p, bestInv, effectiveScore);
+    } else if (bestInv && effectiveScore >= 0.38) {
       reviewMatches.push({
-        scannedTitle: cleanTitle,
+        scannedTitle: p.cleanTitle,
         scannedPrice: price,
-        externalUrl: item.externalUrl?.trim() || null,
-        externalListingId: extId,
-        imageUrl,
+        externalUrl: p.externalUrl,
+        externalListingId: p.extId,
+        imageUrl: p.imageUrl,
         candidateItemId: bestInv.id,
         candidateSku: bestInv.sku,
         candidateTitle: bestInv.title,
-        confidence: bestScore,
+        confidence: effectiveScore,
       });
     } else {
       unmatchedCount += 1;
       if (unmatchedListings.length < 50) {
         unmatchedListings.push({
-          title: cleanTitle,
+          title: p.cleanTitle,
           price,
-          externalUrl: item.externalUrl?.trim() || null,
-          externalListingId: extId,
-          imageUrl,
+          externalUrl: p.externalUrl,
+          externalListingId: p.extId,
+          imageUrl: p.imageUrl,
         });
       }
     }

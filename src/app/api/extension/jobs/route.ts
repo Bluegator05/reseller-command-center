@@ -863,7 +863,7 @@ export async function PATCH(request: Request) {
       if (resolvedExtId || cleanUrl) {
         const filters: string[] = [];
         if (resolvedExtId) filters.push(`external_listing_id.eq.${resolvedExtId}`);
-        if (cleanUrl && /\/(?:listing|item)\//i.test(cleanUrl)) {
+        if (cleanUrl && /\/(?:listing|item|products)\//i.test(cleanUrl)) {
           filters.push(`external_url.eq.${cleanUrl}`);
         }
         if (filters.length > 0) {
