@@ -419,9 +419,26 @@ if (btnScanEl) {
       ? res.remainingPlaceholderItems
       : [];
     const remainingCount = Number(res.remainingPlaceholderCount || remainingPlaceholders.length || 0);
+    const zombieDelists = Array.isArray(res.zombieDelists) ? res.zombieDelists : [];
+    const zombieCount = Number(res.zombieDelistsQueued || zombieDelists.length || 0);
 
     scanStatusEl.style.display = "block";
-    scanStatusEl.innerHTML = `<strong>${escapeHtml(String(res.marketplace || "").toUpperCase())} Scan Complete:</strong> Found ${res.scannedCount} active · <strong>${res.matchedCount} auto-linked</strong>${review.length ? ` · ${review.length} need 1-click link` : ""}${remainingCount ? ` · <span style="color:#b45309;">${remainingCount} still missing direct URL</span>` : ""}${unmatched.length ? ` · ${unmatched.length} not in Inventory yet` : ""}.`;
+    scanStatusEl.innerHTML = `<strong>${escapeHtml(String(res.marketplace || "").toUpperCase())} Scan Complete:</strong> Found ${res.scannedCount} active · <strong>${res.matchedCount} auto-linked</strong>${zombieCount ? ` · <strong style="color:#b91c1c;">${zombieCount} ALREADY SOLD — queued auto-delist!</strong>` : ""}${review.length ? ` · ${review.length} need 1-click link` : ""}${remainingCount ? ` · <span style="color:#b45309;">${remainingCount} still missing direct URL</span>` : ""}${unmatched.length ? ` · ${unmatched.length} not in Inventory yet` : ""}.`;
+
+    if (zombieDelists.length > 0) {
+      const zBox = document.createElement("div");
+      zBox.style.cssText =
+        "margin-top:6px;padding:7px 9px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;font-size:10.5px;color:#991b1b;";
+      const zHtml = zombieDelists
+        .slice(0, 10)
+        .map(
+          (z) =>
+            `<div style="margin-top:2px;">• <strong>${escapeHtml(z.sku)}</strong> (sold on ${escapeHtml(String(z.soldOn || "").toUpperCase())}) — ${escapeHtml(String(z.title || "").slice(0, 50))}</div>`
+        )
+        .join("");
+      zBox.innerHTML = `<strong>Anti-Double-Sell Caught ${zombieCount} Already-Sold Listing${zombieCount === 1 ? "" : "s"} Still Live!</strong><div style="opacity:0.9;margin-top:1px;">Queued urgent delist job${zombieCount === 1 ? "" : "s"} in your Extension Queue:</div>${zHtml}`;
+      scanReviewEl.appendChild(zBox);
+    }
 
     if (remainingPlaceholders.length > 0) {
       const remBox = document.createElement("div");

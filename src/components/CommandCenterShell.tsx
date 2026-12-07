@@ -343,7 +343,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
         const res = await fetch("/api/ebay/sync-sales", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ daysBack }),
+          body: JSON.stringify({ daysBack, cascadeDelist: true }),
         });
         const payload = (await res.json()) as {
           importedCount?: number;

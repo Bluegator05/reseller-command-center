@@ -748,36 +748,126 @@ export async function POST(request: Request) {
       }
     }
 
-    // 5. Anti-Double-Sell Cascade (ONLY when explicitly enabled for live sale watch,
-    //    strictly limited to brand-new paid sales from the past 7 days, with mass-delist circuit breaker!)
+    // 5. Anti-Double-Sell Cascade & Recent-Sold Zombie Sweeper:
+    //    (a) Cascade brand-new paid eBay sales from the past 7 days (skipping multi-qty items still active on eBay)
+    //    (b) Also sweep any paid non-returned eBay sales from the past 30 days whose eBay listing is
+    //        now sold/ended yet STILL has an active cross-listing on Poshmark/Mercari/Depop/FB/Etsy!
     const delistedCount = { total: 0 };
-    if (cascadeDelist && newSalesPayloads.length > 0) {
-      const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    if (cascadeDelist) {
+      const nowMs = Date.now();
+      const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+      const thirtyDaysAgoIso = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
       const lineByOrderId = new Map(orders.map((o) => [o.externalOrderId, o]));
-      const eligibleCascadeRows = newSalesPayloads.filter((row) => {
+
+      // Collect candidate item_ids from BOTH newly imported recent eBay sales AND recent 30-day paid eBay orders
+      const cascadeQueue = new Map<
+        string,
+        { itemId: string; externalOrderId: string; sku?: string; title?: string }
+      >();
+
+      for (const row of newSalesPayloads) {
         if (
           row.fulfillment_status === "unpaid" ||
           row.fulfillment_status === "returned"
         ) {
-          return false;
+          continue;
         }
         const soldMs = Date.parse(row.sold_at);
-        if (Number.isNaN(soldMs) || soldMs < sevenDaysAgoMs) return false;
-        return true;
-      });
-      if (eligibleCascadeRows.length > 8) {
+        if (Number.isNaN(soldMs) || soldMs < sevenDaysAgoMs) continue;
+        const orig = lineByOrderId.get(row.external_order_id);
+        cascadeQueue.set(row.item_id, {
+          itemId: row.item_id,
+          externalOrderId: row.external_order_id,
+          sku: orig?.sku,
+          title: orig?.title,
+        });
+      }
+
+      // Also check previously imported paid eBay sales from the past 30 days that STILL have active cross-listings
+      const { data: recentPaidEbayOrders } = await supabase
+        .from("sales_orders")
+        .select("item_id, external_order_id, fulfillment_status, inventory_items(sku, title, status)")
+        .eq("marketplace", "ebay")
+        .gte("sold_at", thirtyDaysAgoIso)
+        .not("fulfillment_status", "in", "(unpaid,returned)")
+        .limit(250);
+
+      const recentOrderItemIds = Array.from(
+        new Set(
+          (recentPaidEbayOrders ?? [])
+            .map((r) => String(r.item_id || ""))
+            .filter((id) => id && !cascadeQueue.has(id))
+        )
+      );
+
+      if (recentOrderItemIds.length > 0) {
+        // Only pull items that STILL have an active listing on a NON-eBay channel
+        const { data: activeOtherRows } = await supabase
+          .from("marketplace_listings")
+          .select("item_id, marketplace, status")
+          .in("item_id", recentOrderItemIds.slice(0, 200))
+          .eq("status", "active");
+
+        const stillActiveOnEbay = new Set<string>();
+        const stillActiveElsewhere = new Set<string>();
+        for (const r of activeOtherRows ?? []) {
+          const iid = String(r.item_id || "");
+          if (!iid) continue;
+          if (r.marketplace === "ebay") stillActiveOnEbay.add(iid);
+          else stillActiveElsewhere.add(iid);
+        }
+
+        for (const r of recentPaidEbayOrders ?? []) {
+          const iid = String(r.item_id || "");
+          if (!iid || cascadeQueue.has(iid)) continue;
+          // Skip multi-quantity items that are still live/active on eBay!
+          if (stillActiveOnEbay.has(iid)) continue;
+          if (!stillActiveElsewhere.has(iid)) continue;
+          const invRaw = r.inventory_items as
+            | { sku?: string; title?: string; status?: string }
+            | Array<{ sku?: string; title?: string; status?: string }>
+            | null;
+          const inv = Array.isArray(invRaw) ? invRaw[0] : invRaw;
+          cascadeQueue.set(iid, {
+            itemId: iid,
+            externalOrderId: String(r.external_order_id || `EBAY-SWEEP-${iid.slice(0, 8)}`),
+            sku: inv?.sku,
+            title: inv?.title,
+          });
+        }
+      }
+
+      // Filter out any newly imported multi-qty items that remain active on eBay
+      const allCandidateIds = Array.from(cascadeQueue.keys());
+      const multiQtyActiveOnEbay = new Set<string>();
+      if (allCandidateIds.length > 0) {
+        const { data: ebayActiveCheck } = await supabase
+          .from("marketplace_listings")
+          .select("item_id")
+          .eq("marketplace", "ebay")
+          .eq("status", "active")
+          .in("item_id", allCandidateIds);
+        for (const r of ebayActiveCheck ?? []) {
+          if (r.item_id) multiQtyActiveOnEbay.add(String(r.item_id));
+        }
+      }
+
+      const eligibleCascadeItems = Array.from(cascadeQueue.values()).filter(
+        (c) => !multiQtyActiveOnEbay.has(c.itemId)
+      );
+
+      if (eligibleCascadeItems.length > 12) {
         console.error(
-          `[sync-sales SAFETY BREAKER] Skipped auto-delist cascade for ${eligibleCascadeRows.length} orders in a single background check (>8 threshold).`
+          `[sync-sales SAFETY BREAKER] Skipped auto-delist cascade for ${eligibleCascadeItems.length} orders in a single check (>12 threshold).`
         );
       } else {
-        for (const row of eligibleCascadeRows) {
-          const orig = lineByOrderId.get(row.external_order_id);
+        for (const entry of eligibleCascadeItems) {
           const cascaded = await cascadeDelistOtherChannelsForSoldItem({
-            itemId: row.item_id,
+            itemId: entry.itemId,
             soldOnMarketplace: "ebay",
-            externalOrderId: row.external_order_id,
-            sku: orig?.sku,
-            title: orig?.title,
+            externalOrderId: entry.externalOrderId,
+            sku: entry.sku,
+            title: entry.title,
           });
           delistedCount.total += cascaded.length;
         }

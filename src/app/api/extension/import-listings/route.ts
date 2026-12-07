@@ -791,6 +791,7 @@ export async function POST(request: Request) {
     );
 
     if (shouldAutoLink && bestInv) {
+      claimedScannedIdx.add(entry.idx);
       linkScannedToInv(p, bestInv, effectiveScore);
     } else if (bestInv && effectiveScore >= 0.38) {
       reviewMatches.push({
@@ -842,6 +843,220 @@ export async function POST(request: Request) {
       .in("status", ["pending", "processing", "needs_user_confirm"]);
   }
 
+  // ANTI-DOUBLE-SELL ZOMBIE LISTING DETECTOR:
+  // Check unclaimed live listings from this closet/shop scan against items ALREADY SOLD
+  // on another channel (e.g. eBay) in the past 60 days. If a sold-out item is still live
+  // on Poshmark/Mercari/Depop/Facebook, immediately queue an urgent delist job!
+  const zombieDelists: Array<{
+    sku: string;
+    title: string;
+    soldOn: string;
+    externalUrl: string | null;
+  }> = [];
+  const unclaimedScanned = prepared.filter((_, idx) => !claimedScannedIdx.has(idx));
+
+  if (unclaimedScanned.length > 0) {
+    const sixtyDaysAgoIso = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+    const { data: recentSoldOrders } = await supabase
+      .from("sales_orders")
+      .select("item_id, marketplace, external_order_id, inventory_items(id, sku, title, brand, status)")
+      .neq("marketplace", marketplace)
+      .gte("sold_at", sixtyDaysAgoIso)
+      .not("fulfillment_status", "in", "(unpaid,returned)")
+      .order("sold_at", { ascending: false })
+      .limit(400);
+
+    const soldCandidates = new Map<
+      string,
+      {
+        id: string;
+        sku: string;
+        title: string;
+        brand: string | null;
+        soldOn: string;
+        orderId: string;
+      }
+    >();
+    for (const r of recentSoldOrders ?? []) {
+      const invRaw = r.inventory_items as
+        | { id?: string; sku?: string; title?: string; brand?: string | null; status?: string }
+        | Array<{ id?: string; sku?: string; title?: string; brand?: string | null; status?: string }>
+        | null;
+      const inv = Array.isArray(invRaw) ? invRaw[0] : invRaw;
+      const iid = String(inv?.id || r.item_id || "");
+      // Only consider items whose master inventory status is genuinely "sold" (never multi-qty active!)
+      if (!iid || inv?.status !== "sold" || soldCandidates.has(iid)) continue;
+      soldCandidates.set(iid, {
+        id: iid,
+        sku: String(inv.sku || "").trim(),
+        title: String(inv.title || "").trim(),
+        brand: inv.brand ?? null,
+        soldOn: String(r.marketplace || "other"),
+        orderId: String(r.external_order_id || ""),
+      });
+    }
+
+    const soldIds = Array.from(soldCandidates.keys());
+    if (soldIds.length > 0) {
+      // Exclude any sold item that still has an active eBay listing (extra multi-qty safety)
+      const [{ data: activeEbayForSold }, { data: existingMktForSold }, { data: existingDelistJobs }] =
+        await Promise.all([
+          supabase
+            .from("marketplace_listings")
+            .select("item_id")
+            .eq("marketplace", "ebay")
+            .eq("status", "active")
+            .in("item_id", soldIds.slice(0, 300)),
+          supabase
+            .from("marketplace_listings")
+            .select("id, item_id, external_listing_id")
+            .eq("marketplace", marketplace)
+            .in("item_id", soldIds.slice(0, 300)),
+          supabase
+            .from("channel_jobs")
+            .select("item_id")
+            .eq("marketplace", marketplace)
+            .eq("action", "delist")
+            .in("status", ["pending", "processing", "completed"])
+            .in("item_id", soldIds.slice(0, 300)),
+        ]);
+
+      const stillActiveOnEbay = new Set(
+        (activeEbayForSold ?? []).map((r) => String(r.item_id || ""))
+      );
+      const alreadyHasDelist = new Set(
+        (existingDelistJobs ?? []).map((r) => String(r.item_id || ""))
+      );
+      const soldByExtId = new Map<string, string>();
+      for (const r of existingMktForSold ?? []) {
+        const ext = String(r.external_listing_id || "").trim();
+        if (ext && !/^(?:poshmark|mercari|depop|facebook)-\d+$/i.test(ext)) {
+          soldByExtId.set(ext, String(r.item_id));
+        }
+      }
+
+      const eligibleSoldList = Array.from(soldCandidates.values()).filter(
+        (s) => !stillActiveOnEbay.has(s.id)
+      );
+      const claimedSoldIds = new Set<string>();
+      const zombieExtIds = new Set<string>();
+
+      for (const p of unclaimedScanned) {
+        if (zombieDelists.length >= 15) break;
+
+        let matchedSold: (typeof eligibleSoldList)[number] | null = null;
+        const byExtId = soldByExtId.get(p.extId);
+        if (byExtId && !claimedSoldIds.has(byExtId) && !stillActiveOnEbay.has(byExtId)) {
+          matchedSold = soldCandidates.get(byExtId) || null;
+        }
+
+        if (!matchedSold) {
+          let bestScore = 0;
+          for (const s of eligibleSoldList) {
+            if (claimedSoldIds.has(s.id)) continue;
+            const invSkuLower = s.sku.toLowerCase();
+            if (
+              (p.scannedSkuLower && p.scannedSkuLower === invSkuLower) ||
+              (invSkuLower.length >= 6 &&
+                !invSkuLower.startsWith("ebay-") &&
+                (p.cleanTitle.toLowerCase().includes(invSkuLower) ||
+                  p.fullDescLower.includes(invSkuLower)))
+            ) {
+              matchedSold = s;
+              bestScore = 1.0;
+              break;
+            }
+            const t1 = scoreTitleMatch(p.cleanTitle, s.title, s.brand, {
+              allowShortPrefixBoost: marketplace === "depop",
+            });
+            const t2 = p.firstDescLine
+              ? scoreTitleMatch(p.firstDescLine, s.title, s.brand, {
+                  allowShortPrefixBoost: marketplace === "depop",
+                })
+              : 0;
+            const sc = Math.max(t1, t2);
+            if (sc > bestScore) {
+              bestScore = sc;
+              matchedSold = s;
+            }
+          }
+          if (bestScore < 0.78) {
+            matchedSold = null;
+          }
+        }
+
+        if (!matchedSold) continue;
+        claimedSoldIds.add(matchedSold.id);
+        zombieExtIds.add(p.extId);
+
+        // Upsert the live zombie listing URL so the delist worker knows the exact listing to delete
+        const { data: upsertedListing } = await supabase
+          .from("marketplace_listings")
+          .upsert(
+            {
+              item_id: matchedSold.id,
+              marketplace,
+              external_listing_id: p.extId,
+              external_url: p.externalUrl,
+              listed_price: p.scannedPrice,
+              shipping_price: 0,
+              status: "active",
+              listed_at: nowIso,
+              last_synced_at: nowIso,
+            },
+            { onConflict: "item_id,marketplace" }
+          )
+          .select("id")
+          .single();
+
+        if (!alreadyHasDelist.has(matchedSold.id)) {
+          await supabase.from("channel_jobs").insert({
+            item_id: matchedSold.id,
+            listing_id: upsertedListing?.id ?? null,
+            marketplace,
+            action: "delist",
+            execution_mode: marketplace === "etsy" ? "api" : "extension",
+            payload: {
+              sku: matchedSold.sku,
+              title: matchedSold.title,
+              externalListingId: p.extId,
+              externalUrl: p.externalUrl,
+              reason: `ALREADY_SOLD_ON_${matchedSold.soldOn.toUpperCase()}`,
+              soldOrderId: matchedSold.orderId,
+            },
+            status: "pending",
+            attempts: 0,
+          });
+          alreadyHasDelist.add(matchedSold.id);
+          zombieDelists.push({
+            sku: matchedSold.sku,
+            title: matchedSold.title,
+            soldOn: matchedSold.soldOn,
+            externalUrl: p.externalUrl,
+          });
+        }
+      }
+
+      if (zombieExtIds.size > 0) {
+        // Remove detected zombies from reviewMatches & unmatchedListings so user doesn't accidentally link them as active
+        for (let i = reviewMatches.length - 1; i >= 0; i--) {
+          if (
+            reviewMatches[i].externalListingId &&
+            zombieExtIds.has(reviewMatches[i].externalListingId!)
+          ) {
+            reviewMatches.splice(i, 1);
+          }
+        }
+        for (let i = unmatchedListings.length - 1; i >= 0; i--) {
+          if (zombieExtIds.has(unmatchedListings[i].externalListingId)) {
+            unmatchedListings.splice(i, 1);
+            unmatchedCount = Math.max(0, unmatchedCount - 1);
+          }
+        }
+      }
+    }
+  }
+
   // Report any active channel rows that STILL lack a direct listing URL after this scan
   const remainingPlaceholderItems: Array<{ sku: string; title: string; price: number }> = [];
   for (const itemId of needsDirectUrlItemIds) {
@@ -867,6 +1082,8 @@ export async function POST(request: Request) {
     autoLinked: autoLinkedSummary.slice(0, 20),
     remainingPlaceholderCount: remainingPlaceholderItems.length,
     remainingPlaceholderItems: remainingPlaceholderItems.slice(0, 15),
+    zombieDelistsQueued: zombieDelists.length,
+    zombieDelists: zombieDelists.slice(0, 15),
   });
 }
 

@@ -736,52 +736,107 @@ export async function POST(request: Request) {
       }
     }
 
-    // Anti-Double-Sell Cascade: trigger for brand-new paid sales from the past 7 days
-    // OR explicitly verified SOLD items (e.g. Depop shop SOLD badge / API status=SOLD)
-    // that matched a currently-active listing on this channel!
+    // Anti-Double-Sell Cascade: trigger for brand-new paid sales from the past 7 days,
+    // verified SOLD active-listing transitions, AND previously imported paid sales from the
+    // past 14 days on this channel that STILL have active cross-listings elsewhere!
     let delistedCount = 0;
-    if (body.cascadeDelist && newRows.length > 0) {
-      const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    if (body.cascadeDelist) {
+      const nowMs = Date.now();
+      const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+      const fourteenDaysAgoIso = new Date(nowMs - 14 * 24 * 60 * 60 * 1000).toISOString();
       const itemById = new Map(existingItems.map((it) => [it.id, it]));
       const rawByOrder = new Map(
         rawSales.map((s) => [String(s.externalOrderId || "").trim(), s])
       );
-      const verifiedCascadeRows = newRows.filter((row) => {
+
+      const cascadeQueue = new Map<
+        string,
+        { itemId: string; externalOrderId: string; sku?: string; title?: string }
+      >();
+
+      for (const row of newRows) {
         if (
           row.fulfillment_status === "unpaid" ||
           row.fulfillment_status === "returned"
         ) {
-          return false;
+          continue;
         }
         const orig = rawByOrder.get(row.external_order_id);
-        // Path A: Explicitly verified SOLD item that transitioned from Active -> Sold in our DB
-        if (orig?.verifiedSold && activeListingItemIds.has(row.item_id)) {
-          return true;
-        }
-        // Path B: Parsed sale date within the last 7 days
-        if (!orig?.soldAt || Number.isNaN(Date.parse(String(orig.soldAt)))) {
-          return false;
-        }
-        const soldMs = Date.parse(String(orig.soldAt));
-        if (Number.isNaN(soldMs) || soldMs < sevenDaysAgoMs) return false;
-        return true;
-      });
-      if (verifiedCascadeRows.length <= 5) {
-        for (const row of verifiedCascadeRows) {
-          const inv = itemById.get(row.item_id);
-          const orig = rawByOrder.get(row.external_order_id);
-          const cascaded = await cascadeDelistOtherChannelsForSoldItem({
-            itemId: row.item_id,
-            soldOnMarketplace: marketplace,
-            externalOrderId: row.external_order_id,
+        const verifiedActiveFlip = Boolean(
+          orig?.verifiedSold && activeListingItemIds.has(row.item_id)
+        );
+        const soldMs = orig?.soldAt ? Date.parse(String(orig.soldAt)) : NaN;
+        const verifiedRecentDate = !Number.isNaN(soldMs) && soldMs >= sevenDaysAgoMs;
+        if (!verifiedActiveFlip && !verifiedRecentDate) continue;
+        const inv = itemById.get(row.item_id);
+        cascadeQueue.set(row.item_id, {
+          itemId: row.item_id,
+          externalOrderId: row.external_order_id,
+          sku: inv?.sku,
+          title: orig?.title,
+        });
+      }
+
+      // Sweep previously imported paid sales on this marketplace (past 14 days) still active elsewhere
+      const { data: recentPaidChannelOrders } = await supabase
+        .from("sales_orders")
+        .select("item_id, external_order_id, inventory_items(sku, title)")
+        .eq("marketplace", marketplace)
+        .gte("sold_at", fourteenDaysAgoIso)
+        .not("fulfillment_status", "in", "(unpaid,returned)")
+        .limit(150);
+
+      const sweepCandidateIds = Array.from(
+        new Set(
+          (recentPaidChannelOrders ?? [])
+            .map((r) => String(r.item_id || ""))
+            .filter((id) => id && !cascadeQueue.has(id))
+        )
+      );
+
+      if (sweepCandidateIds.length > 0) {
+        const { data: otherActiveRows } = await supabase
+          .from("marketplace_listings")
+          .select("item_id, marketplace")
+          .in("item_id", sweepCandidateIds)
+          .neq("marketplace", marketplace)
+          .eq("status", "active");
+
+        const hasOtherActive = new Set(
+          (otherActiveRows ?? []).map((r) => String(r.item_id || "")).filter(Boolean)
+        );
+        for (const r of recentPaidChannelOrders ?? []) {
+          const iid = String(r.item_id || "");
+          if (!iid || cascadeQueue.has(iid) || !hasOtherActive.has(iid)) continue;
+          const invRaw = r.inventory_items as
+            | { sku?: string; title?: string }
+            | Array<{ sku?: string; title?: string }>
+            | null;
+          const inv = Array.isArray(invRaw) ? invRaw[0] : invRaw;
+          cascadeQueue.set(iid, {
+            itemId: iid,
+            externalOrderId: String(r.external_order_id || `${prefix}-SWEEP-${iid.slice(0, 8)}`),
             sku: inv?.sku,
-            title: orig?.title,
+            title: inv?.title,
+          });
+        }
+      }
+
+      const verifiedCascadeItems = Array.from(cascadeQueue.values());
+      if (verifiedCascadeItems.length <= 8) {
+        for (const entry of verifiedCascadeItems) {
+          const cascaded = await cascadeDelistOtherChannelsForSoldItem({
+            itemId: entry.itemId,
+            soldOnMarketplace: marketplace,
+            externalOrderId: entry.externalOrderId,
+            sku: entry.sku,
+            title: entry.title,
           });
           delistedCount += cascaded.length;
         }
       } else {
         console.error(
-          `[import-sales SAFETY BREAKER] Skipped cascadeDelist for ${verifiedCascadeRows.length} ${marketplace} items (>5 threshold).`
+          `[import-sales SAFETY BREAKER] Skipped cascadeDelist for ${verifiedCascadeItems.length} ${marketplace} items (>8 threshold).`
         );
       }
     }

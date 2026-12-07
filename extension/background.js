@@ -1569,13 +1569,16 @@ async function scanActiveTabAndImport() {
     throw new Error(data.error || `Import failed (${res.status})`);
   }
 
-  await refreshJobsCache();
-  if (data.matchedCount > 0) {
+  await refreshJobsCache(Boolean(data.zombieDelistsQueued > 0));
+  if (data.matchedCount > 0 || data.zombieDelistsQueued > 0) {
     await broadcastToCommandCenterTabs({
       type: "RCC_JOB_COMPLETED",
       marketplace,
       sku: "",
     });
+  }
+  if (data.zombieDelistsQueued > 0 && config.autoPilot) {
+    runAutoPilotTick().catch(() => {});
   }
   return { ok: true, ...data };
 }
@@ -2281,12 +2284,20 @@ async function syncMarketplaceListingsBackground(marketplace) {
     throw new Error(data.error || `${marketplace} import failed (${res.status})`);
   }
 
+  if (data.zombieDelistsQueued > 0) {
+    await refreshJobsCache(true);
+    if (config.autoPilot) {
+      runAutoPilotTick().catch(() => {});
+    }
+  }
+
   return {
     ok: true,
     marketplace,
     scannedCount: Number(data.scannedCount || listings.length),
     matchedCount: Number(data.matchedCount || 0),
     unmatchedCount: Number(data.unmatchedCount || 0),
+    zombieDelistsQueued: Number(data.zombieDelistsQueued || 0),
   };
 }
 
