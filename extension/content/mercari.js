@@ -2150,6 +2150,250 @@
           return;
         }
 
+        // Dedicated Mercari Prepaid Shipping Updater (/sell/edit/m.../)
+        if (payload.operation === "fix_mercari_shipping") {
+          const debugLog = [];
+          const mercariHelpers = {
+            waitForSelector,
+            setNativeValue,
+            sleep,
+            clickMatchingOption,
+            clickButtonByText,
+            selectNativeOption,
+          };
+
+          showRccHud({
+            title: `${isAutoPilot ? "Auto-Pilot · " : ""}Mercari Prepaid Fix (${payload.sku || "SKU"})`,
+            message: "Checking Delivery settings & switching to Buyer pays + Mercari prepaid label...",
+            tone: "info",
+          });
+
+          // Wait for /sell/edit/ form to finish rendering
+          await waitForSelector(
+            [
+              'input[data-testid="Title"]',
+              'input[data-testid="Price"]',
+              'button[data-testid="UpdateButton"]',
+              'input[name="price"]',
+            ],
+            8000
+          );
+          await sleep(1200);
+          await dismissMercariTemplatesModal(sleep, debugLog);
+
+          const bodyLower = (document.body?.innerText || "").toLowerCase();
+          if (
+            /sign in to mercari|log in to mercari/i.test(bodyLower) ||
+            window.location.pathname.includes("/login")
+          ) {
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "needs_user_confirm",
+              extra: { errorMessage: "Mercari session signed out — log in and retry." },
+            });
+            showRccHud({
+              title: "Mercari Login Required",
+              message: "Sign in to Mercari, then retry the Prepaid Label fix.",
+              tone: "error",
+            });
+            sendResponse({ ok: false, error: "Mercari login required" });
+            return;
+          }
+
+          let shippingVerified = await ensureMercariShippingSelected(
+            payload,
+            mercariHelpers,
+            debugLog,
+            false
+          );
+          if (!shippingVerified) {
+            shippingVerified = await ensureMercariShippingSelected(
+              payload,
+              mercariHelpers,
+              debugLog,
+              true
+            );
+          }
+
+          await disableMercariSmartPricing(sleep, debugLog);
+          await dismissMercariTemplatesModal(sleep, debugLog);
+
+          const isEnabledBtn = (b) =>
+            Boolean(b) &&
+            !b.disabled &&
+            b.getAttribute("aria-disabled") !== "true" &&
+            !b.closest("#rcc-companion-hud");
+
+          const findUpdateBtn = () => {
+            const byTestId =
+              document.querySelector('button[data-testid="UpdateButton"]') ||
+              document.querySelector('button[data-testid="SaveButton"]');
+            if (isEnabledBtn(byTestId)) return byTestId;
+            return (
+              Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
+                if (!isEnabledBtn(b)) return false;
+                const r = b.getBoundingClientRect();
+                if (r.width < 70 || r.height < 28) return false;
+                const t = (b.textContent || "").replace(/\s+/g, " ").trim();
+                return /^(?:update|update listing|save changes|save)$/i.test(t);
+              }) || null
+            );
+          };
+
+          const wasAlreadyPrepaid = debugLog.some((l) => /already verified/i.test(l));
+          let updateErr = "";
+          if (shippingVerified) {
+            const updateBtn = findUpdateBtn();
+            if (updateBtn) {
+              updateBtn.scrollIntoView({ block: "center" });
+              await sleep(250);
+              updateBtn.click();
+              debugLog.push(`Clicked "${(updateBtn.textContent || "Update").trim()}"`);
+              await sleep(1200);
+              await dismissMercariTemplatesModal(sleep, debugLog);
+              await clickButtonByText([/^update anyway$/i, /^confirm$/i, /^save$/i], 1400);
+
+              // Wait up to 9s for Mercari to save & navigate off /sell/edit/, show confirmation, or disable Update
+              let confirmedSaved = false;
+              for (let w = 0; w < 18; w++) {
+                await sleep(500);
+                if (!window.location.pathname.includes("/sell/edit")) {
+                  confirmedSaved = true;
+                  break;
+                }
+                const txtNow = (document.body?.innerText || "").toLowerCase();
+                if (
+                  txtNow.includes("listing updated") ||
+                  txtNow.includes("item updated") ||
+                  txtNow.includes("changes saved")
+                ) {
+                  confirmedSaved = true;
+                  break;
+                }
+                const err = detectMercariValidationError();
+                if (err) {
+                  updateErr = err;
+                  break;
+                }
+                if (w >= 4 && !findUpdateBtn()) {
+                  confirmedSaved = true;
+                  break;
+                }
+              }
+
+              if (!confirmedSaved && !updateErr) {
+                const lateErr = detectMercariValidationError();
+                if (lateErr) {
+                  updateErr = lateErr;
+                } else if (wasAlreadyPrepaid) {
+                  confirmedSaved = true;
+                } else {
+                  updateErr =
+                    "Mercari did not confirm the Update save — check for any highlighted required field and click Update.";
+                }
+              }
+
+              if (confirmedSaved && !updateErr) {
+                await chrome.runtime.sendMessage({
+                  type: "RCC_JOB_STATUS_UPDATE",
+                  jobId: job.id,
+                  status: "completed",
+                  extra: {
+                    marketplace: "mercari",
+                    mercariShippingStatus: "prepaid_verified",
+                    mercariShippingDetail: "Buyer pays · Mercari prepaid label",
+                  },
+                });
+                showRccHud({
+                  title: `Mercari Prepaid Verified! (${payload.sku || "SKU"})`,
+                  message: "Updated to Buyer pays + Mercari prepaid label & synced to Command Center.",
+                  tone: "success",
+                });
+                if (isAutoPilot) {
+                  await sleep(1600);
+                  chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" });
+                }
+                sendResponse({ ok: true, mercariShippingStatus: "prepaid_verified" });
+                return;
+              }
+            } else if (wasAlreadyPrepaid) {
+              // Already on Prepaid label with no changes needed -> Update button disabled
+              await chrome.runtime.sendMessage({
+                type: "RCC_JOB_STATUS_UPDATE",
+                jobId: job.id,
+                status: "completed",
+                extra: {
+                  marketplace: "mercari",
+                  mercariShippingStatus: "prepaid_verified",
+                  mercariShippingDetail: "Already on Buyer pays · Mercari prepaid label",
+                },
+              });
+              showRccHud({
+                title: `Already Mercari Prepaid ✓ (${payload.sku || "SKU"})`,
+                message: "Verified Buyer pays + Mercari prepaid label (no edit needed).",
+                tone: "success",
+              });
+              if (isAutoPilot) {
+                await sleep(1400);
+                chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" });
+              }
+              sendResponse({ ok: true, mercariShippingStatus: "prepaid_verified" });
+              return;
+            } else {
+              updateErr =
+                detectMercariValidationError() ||
+                "Mercari Update button stayed disabled after changing shipping — check any required field and click Update.";
+            }
+          }
+
+          const pauseReason =
+            updateErr ||
+            "Could not verify Buyer pays + Mercari prepaid label on this edit page.";
+          await chrome.runtime.sendMessage({
+            type: "RCC_JOB_STATUS_UPDATE",
+            jobId: job.id,
+            status: "needs_user_confirm",
+            extra: { errorMessage: pauseReason },
+          });
+          showRccHud({
+            title: `Check Mercari Shipping (${payload.sku || "SKU"})`,
+            message: `${pauseReason} Pick Prepaid label → Offer buyers free shipping: No → click Update, then tap Mark Prepaid below.`,
+            tone: "confirm",
+            actionLabel: "Mark Prepaid Manually",
+            onAction: async () => {
+              await chrome.runtime.sendMessage({
+                type: "RCC_JOB_STATUS_UPDATE",
+                jobId: job.id,
+                status: "completed",
+                extra: {
+                  marketplace: "mercari",
+                  mercariShippingStatus: "prepaid_verified",
+                  mercariShippingDetail: "Manually updated to Mercari prepaid label",
+                },
+              });
+              showRccHud({
+                title: "Marked Prepaid ✓",
+                message: "Synced back to Command Center.",
+                tone: "success",
+              });
+            },
+            secondaryLabel: "Copy Mercari Debug Info",
+            onSecondaryAction: async () => {
+              const txt = `Mercari v1.1.45 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              try {
+                await navigator.clipboard.writeText(txt);
+                const btn = document.getElementById("rcc-hud-secondary");
+                if (btn) btn.textContent = "Copied! Paste into chat";
+              } catch {
+                alert(txt);
+              }
+            },
+          });
+          sendResponse({ ok: true, needsConfirm: true });
+          return;
+        }
+
         // Tell background worker right away to watch this tab for live publish redirect!
         chrome.runtime.sendMessage({
           type: "RCC_WATCH_PUBLISH_SUCCESS",

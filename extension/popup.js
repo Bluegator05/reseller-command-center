@@ -83,6 +83,7 @@ function resolvePopupJobUrl(job) {
   const extId = typeof payload.externalListingId === "string" ? payload.externalListingId.trim() : "";
   const title = String(payload.mappedTitle || payload.title || job.item_title || job.item_sku || "").trim();
   const isDelist = job.action === "delist";
+  const isFixShipping = payload.operation === "fix_mercari_shipping";
   const isSynth = (s) =>
     !s ||
     /^(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}$/i.test(s) ||
@@ -111,7 +112,7 @@ function resolvePopupJobUrl(job) {
       (hasRealId ? extId.match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i) : null) ||
       (hasRealUrl ? extUrl.match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i) : null);
     if (m?.[1]) {
-      return isDelist
+      return isDelist || isFixShipping
         ? `https://www.mercari.com/sell/edit/${m[1]}/`
         : `https://www.mercari.com/us/item/${m[1]}/`;
     }
@@ -179,10 +180,11 @@ function renderJobs(jobs) {
         ? `${itemTitle} — ${job.error_message}`
         : itemTitle;
 
+    const isFixShipping = job.payload?.operation === "fix_mercari_shipping";
     row.innerHTML = `
       <div class="job-top">
-        <span class="sku">${isDelist ? "⚠ DELIST · " : ""}${job.item_sku || job.item_id.slice(0, 8)} · ${job.marketplace.toUpperCase()} ${price}</span>
-        <span class="pill ${pillCls}">${isDelist ? (job.status === "needs_user_confirm" ? "NEEDS ACTION" : "URGENT DELIST") : job.status === "needs_user_confirm" ? "DRAFT / CONFIRM" : job.status.replace(/_/g, " ")}</span>
+        <span class="sku">${isDelist ? "⚠ DELIST · " : isFixShipping ? "📦 PREPAID FIX · " : ""}${job.item_sku || job.item_id.slice(0, 8)} · ${job.marketplace.toUpperCase()} ${price}</span>
+        <span class="pill ${pillCls}">${isDelist ? (job.status === "needs_user_confirm" ? "NEEDS ACTION" : "URGENT DELIST") : isFixShipping ? (job.status === "needs_user_confirm" ? "CHECK TAB" : "FIX PREPAID") : job.status === "needs_user_confirm" ? "DRAFT / CONFIRM" : job.status.replace(/_/g, " ")}</span>
       </div>
       <div class="title"></div>
       <div class="actions"></div>
@@ -191,7 +193,7 @@ function renderJobs(jobs) {
 
     const actionsEl = row.querySelector(".actions");
 
-    if (job.status === "needs_user_confirm" || isDelist) {
+    if (job.status === "needs_user_confirm" || isDelist || isFixShipping) {
       const openBtn = document.createElement("button");
       openBtn.className = "btn";
       openBtn.style.color = "#1d4ed8";
@@ -221,7 +223,7 @@ function renderJobs(jobs) {
     actionsEl.appendChild(cancelBtn);
 
     if (job.status === "needs_user_confirm") {
-      if (isDelist) {
+      if (isDelist || isFixShipping) {
         const retryBtn = document.createElement("button");
         retryBtn.className = "btn";
         retryBtn.textContent = "Retry";
@@ -240,14 +242,21 @@ function renderJobs(jobs) {
 
       const confirmBtn = document.createElement("button");
       confirmBtn.className = "btn btn-confirm";
-      confirmBtn.textContent = isDelist ? "Mark Delisted" : "Confirm Published";
+      confirmBtn.textContent = isDelist
+        ? "Mark Delisted"
+        : isFixShipping
+          ? "Mark Prepaid ✓"
+          : "Confirm Published";
       confirmBtn.addEventListener("click", async () => {
         confirmBtn.disabled = true;
         await chrome.runtime.sendMessage({
           type: "RCC_JOB_STATUS_UPDATE",
           jobId: job.id,
           status: "completed",
-          extra: { marketplace: job.marketplace },
+          extra: {
+            marketplace: job.marketplace,
+            ...(isFixShipping ? { mercariShippingStatus: "prepaid_verified" } : {}),
+          },
         });
         await loadState();
       });
@@ -257,9 +266,11 @@ function renderJobs(jobs) {
       runBtn.className = "btn btn-primary";
       runBtn.textContent = isDelist
         ? `Delist ${job.marketplace}`
-        : job.marketplace === "facebook"
-          ? "Auto-Fill & Review"
-          : `Auto-Fill ${job.marketplace}`;
+        : isFixShipping
+          ? "Fix Prepaid"
+          : job.marketplace === "facebook"
+            ? "Auto-Fill & Review"
+            : `Auto-Fill ${job.marketplace}`;
       runBtn.addEventListener("click", async () => {
         runBtn.disabled = true;
         runBtn.textContent = "Opening tab...";
@@ -421,6 +432,38 @@ if (btnSyncAllMkts) {
     } finally {
       btnSyncAllMkts.disabled = false;
       btnSyncAllMkts.textContent = "Sync eBay, Posh, Mercari & Depop Now";
+    }
+  });
+}
+
+const btnAuditMercariShipping = document.getElementById("btn-audit-mercari-shipping");
+if (btnAuditMercariShipping) {
+  btnAuditMercariShipping.addEventListener("click", async () => {
+    btnAuditMercariShipping.disabled = true;
+    btnAuditMercariShipping.textContent = "Auditing all Mercari listings (~20s)...";
+    errorBarEl.style.display = "none";
+    scanStatusEl.style.display = "none";
+    scanReviewEl.innerHTML = "";
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "RCC_AUDIT_MERCARI_SHIPPING",
+      });
+      await loadState();
+      if (!res?.ok) {
+        errorBarEl.style.display = "block";
+        errorBarEl.textContent = res?.error || "Mercari shipping audit failed";
+        return;
+      }
+      scanStatusEl.style.display = "block";
+      scanStatusEl.innerHTML =
+        `<strong>Mercari Shipping Audit Complete (${res.auditedCount || 0} checked):</strong><br/>` +
+        `<span style="color:#b91c1c;font-weight:700;">${res.freeOrOwnCount || 0} Free / Ship-on-Own ⚠️</span> · ` +
+        `<span style="color:#0f766e;font-weight:700;">${res.prepaidCount || 0} Prepaid ✓</span>` +
+        (res.unknownCount ? ` · ${res.unknownCount} unchecked` : "") +
+        `<br/><span style="color:#475569;font-size:10px;">Open Command Center → click the <strong>Mercari Free/Own</strong> filter pill to batch-fix them!</span>`;
+    } finally {
+      btnAuditMercariShipping.disabled = false;
+      btnAuditMercariShipping.textContent = "Audit Mercari Shipping (Find Free / Ship-on-Own)";
     }
   });
 }

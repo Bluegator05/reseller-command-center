@@ -259,17 +259,20 @@ async function runAutoPilotCycle(jobs, config) {
     )
     .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
 
-  // Priority 2: Give an interactive browser a brief 4-second head start on create jobs
+  // Priority 2: Give an interactive browser a brief 4-second head start on create / shipping-fix jobs
   const createCandidate = urgentDelist
     ? null
     : [...(jobs || [])]
         .filter(
           (j) =>
             j.status === "pending" &&
-            j.action === "create" &&
-            (j.marketplace === "poshmark" ||
-              j.marketplace === "mercari" ||
-              j.marketplace === "depop") &&
+            ((j.action === "create" &&
+              (j.marketplace === "poshmark" ||
+                j.marketplace === "mercari" ||
+                j.marketplace === "depop")) ||
+              (j.marketplace === "mercari" &&
+                j.action === "update_price" &&
+                j.payload?.operation === "fix_mercari_shipping")) &&
             now - Date.parse(j.created_at || 0) >= 4000
         )
         .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
@@ -496,7 +499,7 @@ async function dispatchJobToTab(job, options = {}) {
     return { ok: true, alreadyDispatched: true };
   }
   const targetUrl =
-    job.action === "delist"
+    job.action === "delist" || job.payload?.operation === "fix_mercari_shipping"
       ? resolveDelistTargetUrl(job)
       : MARKETPLACE_CREATE_URLS[job.marketplace];
 
@@ -859,6 +862,35 @@ async function scrapeActiveListingsFromDom(marketplace) {
       const m = String(str || "").match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i);
       return m ? m[1] : null;
     };
+    const parseMercariCardShipping = (txt) => {
+      const s = String(txt || "").replace(/\s+/g, " ");
+      if (/\bfree\s+shipping\b|\bship\s+on\s+your\s+own\b|\bseller\s+pays\b/i.test(s)) {
+        return {
+          shippingMode: "free_or_own",
+          shippingPrice: 0,
+          shippingDetail: "Free shipping / Ship on your own",
+        };
+      }
+      const plusMatch = s.match(/\+\s*\$\s*(\d+(?:\.\d{2})?)/);
+      if (plusMatch) {
+        const fee = Number(plusMatch[1]);
+        if (Number.isFinite(fee) && fee > 0) {
+          return {
+            shippingMode: "prepaid_verified",
+            shippingPrice: fee,
+            shippingDetail: `Buyer pays · $${fee.toFixed(2)}`,
+          };
+        }
+      }
+      if (/\bbuyer\s+pays\b|usps\s+ground|ups\s+ground|fedex\s+ground/i.test(s)) {
+        return {
+          shippingMode: "prepaid_verified",
+          shippingPrice: 0,
+          shippingDetail: "Buyer pays · Mercari prepaid label",
+        };
+      }
+      return { shippingMode: null, shippingPrice: null, shippingDetail: null };
+    };
     const links = Array.from(
       document.querySelectorAll(
         'a[href*="/us/item/m"], a[href*="/item/m"], a[href*="/sell/edit/m"], a[href*="/mypage/listings/"]'
@@ -896,11 +928,13 @@ async function scrapeActiveListingsFromDom(marketplace) {
       if (cleanTitle.length < 3) continue;
 
       seen.add(extId);
+      const shipInfo = parseMercariCardShipping(cardText);
       results.push({
         externalListingId: extId,
         externalUrl: `https://www.mercari.com/us/item/${extId}/`,
         title: cleanTitle,
         price: extractPrice(cardText),
+        ...shipInfo,
       });
     }
     // Fallback for Mercari seller table rows that identify items via CDN thumbnail URL (photos/mXXXXXXXXXXX_1.jpg)
@@ -926,11 +960,13 @@ async function scrapeActiveListingsFromDom(marketplace) {
       if (cleanTitle.length < 3) continue;
 
       seen.add(extId);
+      const shipInfo = parseMercariCardShipping(cardText);
       results.push({
         externalListingId: extId,
         externalUrl: `https://www.mercari.com/us/item/${extId}/`,
         title: cleanTitle,
         price: extractPrice(cardText),
+        ...shipInfo,
       });
     }
   } else if (marketplace === "depop") {
@@ -2302,6 +2338,260 @@ async function syncMarketplaceListingsBackground(marketplace) {
     matchedCount: Number(data.matchedCount || 0),
     unmatchedCount: Number(data.unmatchedCount || 0),
     zombieDelistsQueued: Number(data.zombieDelistsQueued || 0),
+    mercariAudit: data.mercariAudit || null,
+  };
+}
+
+/**
+ * Audits ALL active Mercari listings to detect which ones are currently on
+ * "Free shipping / Ship on your own" vs "Buyer pays · Mercari prepaid label",
+ * then syncs the status back to Command Center's Mercari Prepaid Audit Tracker!
+ */
+async function auditMercariShippingBackground() {
+  const config = await getConfig();
+  const base = (
+    config.apiBaseUrl || "https://reseller-command-center-black.vercel.app"
+  ).replace(/\/+$/, "");
+
+  // 1. Fetch all active Mercari listings already linked in Command Center (covers all 350+ items even across pages!)
+  const byId = new Map();
+  try {
+    const knownRes = await fetch(`${base}/api/extension/import-listings?marketplace=mercari`, {
+      headers: buildBridgeHeaders(config, false),
+      credentials: "include",
+    });
+    if (knownRes.ok) {
+      const knownJson = await knownRes.json();
+      for (const item of knownJson.activeListings || []) {
+        const m =
+          String(item.externalListingId || "").match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i) ||
+          String(item.externalUrl || "").match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i);
+        if (!m) continue;
+        const extId = m[1];
+        byId.set(extId, {
+          externalListingId: extId,
+          externalUrl: `https://www.mercari.com/us/item/${extId}/`,
+          title: item.title || item.sku || extId,
+          sku: item.sku || null,
+          price: Number(item.listedPrice || 0) || 0,
+          shippingMode: null,
+          shippingPrice: null,
+          shippingDetail: null,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn("[RCC Mercari Audit] Failed to load known Mercari listings:", err);
+  }
+
+  // 2. Open a background Mercari tab to scrape active cards AND run same-origin item shipping checks
+  const created = await chrome.tabs.create({
+    url: "https://www.mercari.com/mypage/listings/active/",
+    active: false,
+  });
+
+  let auditedListings = [];
+  try {
+    await waitForTabLoad(created.id, 2500, 22000);
+
+    // Scrape any live cards visible on /mypage/listings/active/
+    const scrapedRes = await chrome.scripting.executeScript({
+      target: { tabId: created.id },
+      func: scrapeActiveListingsFromDom,
+      args: ["mercari"],
+    });
+    const scraped = scrapedRes?.[0]?.result || [];
+    for (const s of scraped) {
+      const extId = String(s.externalListingId || "").trim();
+      if (!extId) continue;
+      const prev = byId.get(extId);
+      byId.set(extId, {
+        ...(prev || {}),
+        ...s,
+        title: prev?.title || s.title,
+        sku: prev?.sku || s.sku || null,
+      });
+    }
+
+    const combined = Array.from(byId.values());
+    if (combined.length === 0) {
+      return {
+        ok: true,
+        auditedCount: 0,
+        freeOrOwnCount: 0,
+        prepaidCount: 0,
+        unknownCount: 0,
+      };
+    }
+
+    // 3. Same-origin batched fetch of /us/item/<mID>/ for every listing whose shippingMode is still unknown
+    const auditInTab = async (items) => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const parseShippingFromItemHtml = (html) => {
+        if (!html || typeof html !== "string") return null;
+        // 1. Structured JSON fields in Mercari SSR payload
+        const payerObj = html.match(/"shippingPayer"\s*:\s*\{[^}]{0,180}\}/i)?.[0] || "";
+        const payerCode = payerObj.match(/"code"\s*:\s*"([^"]+)"/i)?.[1]?.toLowerCase() || "";
+        const payerId = Number(payerObj.match(/"id"\s*:\s*(\d+)/)?.[1] || 0);
+        const payerFlat = html.match(/"shippingPayerId"\s*:\s*(\d+)/)?.[1];
+        const feeCentsMatch = html.match(/"shippingFee"\s*:\s*(\d+(?:\.\d+)?)/i);
+        const isFreeFlag = /"isFreeShipping"\s*:\s*true/i.test(html);
+        const shipClassName =
+          html.match(/"shippingClass"\s*:\s*\{[^}]{0,240}"name"\s*:\s*"([^"]+)"/i)?.[1] ||
+          html.match(/"shippingMethod"\s*:\s*\{[^}]{0,240}"name"\s*:\s*"([^"]+)"/i)?.[1] ||
+          "";
+
+        const isSellerPayer =
+          isFreeFlag ||
+          payerCode === "seller" ||
+          payerCode === "free" ||
+          payerId === 1 ||
+          payerFlat === "1" ||
+          /ship on your own|seller pays/i.test(shipClassName);
+
+        const isBuyerPayer =
+          payerCode === "buyer" ||
+          payerId === 2 ||
+          payerFlat === "2";
+
+        let dollarFee = 0;
+        if (feeCentsMatch) {
+          const rawFee = Number(feeCentsMatch[1]);
+          if (Number.isFinite(rawFee) && rawFee > 0) {
+            // Mercari stores shippingFee in cents (e.g. 599 -> $5.99) when >= 100
+            dollarFee = rawFee >= 100 ? Math.round(rawFee) / 100 : rawFee;
+          }
+        }
+
+        if (isSellerPayer) {
+          return {
+            shippingMode: "free_or_own",
+            shippingPrice: 0,
+            shippingDetail: shipClassName
+              ? `${shipClassName} (Free shipping)`
+              : "Free shipping / Ship on your own",
+          };
+        }
+        if (isBuyerPayer) {
+          return {
+            shippingMode: "prepaid_verified",
+            shippingPrice: dollarFee,
+            shippingDetail:
+              shipClassName && dollarFee > 0
+                ? `${shipClassName} · $${dollarFee.toFixed(2)}`
+                : dollarFee > 0
+                  ? `Buyer pays · $${dollarFee.toFixed(2)}`
+                  : shipClassName || "Buyer pays · Mercari prepaid label",
+          };
+        }
+
+        // 2. Fallback: visible text patterns on SSR item page
+        const plusFee = html.match(/\+\s*\$\s*(\d+(?:\.\d{2})?)\s*(?:delivery|shipping)/i);
+        if (plusFee) {
+          const f = Number(plusFee[1]);
+          if (Number.isFinite(f) && f > 0) {
+            return {
+              shippingMode: "prepaid_verified",
+              shippingPrice: f,
+              shippingDetail: `Buyer pays · $${f.toFixed(2)}`,
+            };
+          }
+        }
+        if (/"Free shipping"|>\s*Free shipping\s*</i.test(html)) {
+          return {
+            shippingMode: "free_or_own",
+            shippingPrice: 0,
+            shippingDetail: "Free shipping / Ship on your own",
+          };
+        }
+        return null;
+      };
+
+      const out = [];
+      const CONCURRENCY = 6;
+      for (let i = 0; i < items.length; i += CONCURRENCY) {
+        const batch = items.slice(i, i + CONCURRENCY);
+        const resBatch = await Promise.all(
+          batch.map(async (entry) => {
+            if (entry.shippingMode === "free_or_own" || entry.shippingMode === "prepaid_verified") {
+              return entry;
+            }
+            try {
+              const resp = await fetch(`/us/item/${entry.externalListingId}/`, {
+                credentials: "include",
+              });
+              if (!resp.ok) return entry;
+              const html = await resp.text();
+              const parsed = parseShippingFromItemHtml(html);
+              if (parsed) {
+                return { ...entry, ...parsed };
+              }
+            } catch {
+              // ignore transient fetch errors
+            }
+            return entry;
+          })
+        );
+        out.push(...resBatch);
+        if (i + CONCURRENCY < items.length) {
+          await sleep(110);
+        }
+      }
+      return out;
+    };
+
+    const enrichedRes = await chrome.scripting.executeScript({
+      target: { tabId: created.id },
+      func: auditInTab,
+      args: [combined],
+    });
+    auditedListings = enrichedRes?.[0]?.result || combined;
+  } finally {
+    if (created?.id) {
+      chrome.tabs.remove(created.id).catch(() => {});
+    }
+  }
+
+  // 4. Persist audited statuses in chunks of 150 to /api/extension/import-listings
+  let totalFreeOrOwn = 0;
+  let totalPrepaid = 0;
+  let totalUnknown = 0;
+  let totalMatched = 0;
+
+  for (let i = 0; i < auditedListings.length; i += 150) {
+    const chunk = auditedListings.slice(i, i + 150);
+    const res = await fetch(`${base}/api/extension/import-listings`, {
+      method: "POST",
+      headers: buildBridgeHeaders(config, true),
+      credentials: "include",
+      body: JSON.stringify({ marketplace: "mercari", listings: chunk }),
+    });
+    if (res.status === 401) {
+      throw new Error("Owner passcode required for Mercari shipping audit.");
+    }
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `Mercari shipping audit failed (${res.status})`);
+    }
+    totalMatched += Number(data.matchedCount || 0);
+    totalFreeOrOwn += Number(data.mercariAudit?.freeOrOwnCount || 0);
+    totalPrepaid += Number(data.mercariAudit?.prepaidCount || 0);
+    totalUnknown += Number(data.mercariAudit?.unknownCount || 0);
+  }
+
+  await broadcastToCommandCenterTabs({
+    type: "RCC_JOB_COMPLETED",
+    marketplace: "mercari",
+    sku: "",
+  });
+
+  return {
+    ok: true,
+    auditedCount: auditedListings.length,
+    matchedCount: totalMatched,
+    freeOrOwnCount: totalFreeOrOwn,
+    prepaidCount: totalPrepaid,
+    unknownCount: totalUnknown,
   };
 }
 
@@ -5199,6 +5489,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case "RCC_SCAN_ACTIVE_TAB": {
           const scanResult = await scanActiveTabAndImport();
           sendResponse(scanResult);
+          break;
+        }
+        case "RCC_AUDIT_MERCARI_SHIPPING": {
+          const auditResult = await auditMercariShippingBackground();
+          sendResponse(auditResult);
           break;
         }
         case "RCC_LINK_EXISTING_MATCH": {

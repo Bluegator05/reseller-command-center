@@ -59,6 +59,13 @@ function formatTime(iso: string | null): string {
 }
 
 function getActionLabel(job: ChannelJob): string {
+  if (
+    job.action === "update_price" &&
+    (job.payload as Record<string, unknown> | undefined)?.operation ===
+      "fix_mercari_shipping"
+  ) {
+    return "Fix Mercari Prepaid";
+  }
   switch (job.action) {
     case "update_price":
       return "Price Drop";
@@ -404,12 +411,12 @@ export function ExtensionQueuePanel({
                 {pendingDelistCount > 0 ? ` (${pendingDelistCount})` : ""}
               </button>
               <a
-                href="/rcc-companion-extension.zip?v=1.1.44"
-                download="rcc-companion-extension-v1.1.44.zip"
+                href="/rcc-companion-extension.zip?v=1.1.45"
+                download="rcc-companion-extension-v1.1.45.zip"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] transition shrink-0 whitespace-nowrap shadow-xs"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Extension v1.1.44 (.zip)
+                Download Extension v1.1.45 (.zip)
               </a>
             </div>
           </div>

@@ -12,6 +12,9 @@ interface ScannedListingInput {
   price?: number;
   sku?: string | null;
   imageUrl?: string | null;
+  shippingMode?: "prepaid_verified" | "free_or_own" | null;
+  shippingPrice?: number | null;
+  shippingDetail?: string | null;
 }
 
 interface ImportListingsBody {
@@ -602,6 +605,12 @@ export async function POST(request: Request) {
     };
   };
 
+  const mercariShippingUpdates: Array<{
+    itemId: string;
+    status: "prepaid_verified" | "free_or_own";
+    detail: string;
+  }> = [];
+
   const linkScannedToInv = (
     p: PreparedScanned,
     inv: (typeof inventory)[number],
@@ -619,13 +628,34 @@ export async function POST(request: Request) {
         ? p.externalUrl
         : existingRow?.external_url || p.externalUrl;
 
+    const rawShipPrice = Number(p.raw.shippingPrice);
+    const resolvedShipPrice =
+      Number.isFinite(rawShipPrice) && rawShipPrice >= 0 ? rawShipPrice : 0;
+
+    if (
+      marketplace === "mercari" &&
+      (p.raw.shippingMode === "prepaid_verified" || p.raw.shippingMode === "free_or_own")
+    ) {
+      mercariShippingUpdates.push({
+        itemId: inv.id,
+        status: p.raw.shippingMode,
+        detail:
+          (typeof p.raw.shippingDetail === "string" && p.raw.shippingDetail.trim()) ||
+          (p.raw.shippingMode === "free_or_own"
+            ? "Free shipping / Ship on your own"
+            : resolvedShipPrice > 0
+              ? `Buyer pays · $${resolvedShipPrice.toFixed(2)}`
+              : "Buyer pays · Mercari prepaid label"),
+      });
+    }
+
     autoLinkedRows.push({
       item_id: inv.id,
       marketplace,
       external_listing_id: p.extId,
       external_url: finalUrl,
       listed_price: price,
-      shipping_price: 0,
+      shipping_price: resolvedShipPrice,
       status: "active",
       listed_at: nowIso,
       last_synced_at: nowIso,
@@ -1071,6 +1101,65 @@ export async function POST(request: Request) {
     });
   }
 
+  // Persist audited Mercari shipping statuses (prepaid_verified vs free_or_own) onto inventory_items.item_specifics
+  let mercariFreeOrOwnCount = 0;
+  let mercariPrepaidCount = 0;
+  if (marketplace === "mercari" && mercariShippingUpdates.length > 0) {
+    const dedupMap = new Map<
+      string,
+      { itemId: string; status: "prepaid_verified" | "free_or_own"; detail: string }
+    >();
+    for (const u of mercariShippingUpdates) {
+      dedupMap.set(u.itemId, u);
+    }
+    const uniqueUpdates = Array.from(dedupMap.values());
+    for (const u of uniqueUpdates) {
+      if (u.status === "free_or_own") mercariFreeOrOwnCount += 1;
+      else mercariPrepaidCount += 1;
+    }
+
+    for (let i = 0; i < uniqueUpdates.length; i += 100) {
+      const slice = uniqueUpdates.slice(i, i + 100);
+      const { data: specRows } = await supabase
+        .from("inventory_items")
+        .select("id, item_specifics")
+        .in(
+          "id",
+          slice.map((s) => s.itemId)
+        );
+      const specById = new Map<string, Record<string, unknown>>();
+      for (const r of specRows ?? []) {
+        specById.set(
+          String(r.id),
+          r.item_specifics && typeof r.item_specifics === "object"
+            ? (r.item_specifics as Record<string, unknown>)
+            : {}
+        );
+      }
+
+      for (let j = 0; j < slice.length; j += 20) {
+        const batch = slice.slice(j, j + 20);
+        await Promise.all(
+          batch.map(async (u) => {
+            const prev = specById.get(u.itemId) || {};
+            await supabase
+              .from("inventory_items")
+              .update({
+                item_specifics: {
+                  ...prev,
+                  mercari_shipping_status: u.status,
+                  mercari_shipping_detail: u.detail,
+                  mercari_shipping_checked_at: nowIso,
+                },
+                updated_at: nowIso,
+              })
+              .eq("id", u.itemId);
+          })
+        );
+      }
+    }
+  }
+
   return NextResponse.json({
     mode: "bulk_scan",
     marketplace,
@@ -1084,6 +1173,17 @@ export async function POST(request: Request) {
     remainingPlaceholderItems: remainingPlaceholderItems.slice(0, 15),
     zombieDelistsQueued: zombieDelists.length,
     zombieDelists: zombieDelists.slice(0, 15),
+    mercariAudit:
+      marketplace === "mercari"
+        ? {
+            freeOrOwnCount: mercariFreeOrOwnCount,
+            prepaidCount: mercariPrepaidCount,
+            unknownCount: Math.max(
+              0,
+              autoLinkedRows.length - mercariFreeOrOwnCount - mercariPrepaidCount
+            ),
+          }
+        : undefined,
   });
 }
 

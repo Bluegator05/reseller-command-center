@@ -1163,7 +1163,9 @@ export async function PATCH(request: Request) {
           ? Math.min(999, Math.max(1, Math.floor(body.quantity_available)))
           : null;
 
-      if (requestedSku || requestedQty !== null) {
+      const hasMercariShippingPatch = body.mercariShippingStatus !== undefined;
+
+      if (requestedSku || requestedQty !== null || hasMercariShippingPatch) {
         const { data: prevRow } = await supabase
           .from("inventory_items")
           .select("sku, item_specifics")
@@ -1182,18 +1184,38 @@ export async function PATCH(request: Request) {
             : 1;
       }
 
-      if (requestedQty !== null) {
-        const prevSold = Math.max(0, Math.floor(Number(existingSpecs.quantity_sold || 0)));
-        const prevPurchased = Math.max(
-          0,
-          Math.floor(Number(existingSpecs.quantity_purchased || 0))
-        );
-        updates.item_specifics = {
-          ...existingSpecs,
-          quantity_available: String(requestedQty),
-          quantity_total: String(requestedQty + prevSold),
-          quantity_purchased: String(Math.max(prevPurchased, requestedQty + prevSold)),
-        };
+      if (requestedQty !== null || hasMercariShippingPatch) {
+        const nextSpecs: Record<string, unknown> = { ...existingSpecs };
+        if (requestedQty !== null) {
+          const prevSold = Math.max(0, Math.floor(Number(existingSpecs.quantity_sold || 0)));
+          const prevPurchased = Math.max(
+            0,
+            Math.floor(Number(existingSpecs.quantity_purchased || 0))
+          );
+          nextSpecs.quantity_available = String(requestedQty);
+          nextSpecs.quantity_total = String(requestedQty + prevSold);
+          nextSpecs.quantity_purchased = String(Math.max(prevPurchased, requestedQty + prevSold));
+        }
+        if (hasMercariShippingPatch) {
+          if (
+            body.mercariShippingStatus === "prepaid_verified" ||
+            body.mercariShippingStatus === "free_or_own"
+          ) {
+            nextSpecs.mercari_shipping_status = body.mercariShippingStatus;
+            nextSpecs.mercari_shipping_detail =
+              (typeof body.mercariShippingDetail === "string" &&
+                body.mercariShippingDetail.trim()) ||
+              (body.mercariShippingStatus === "prepaid_verified"
+                ? "Verified prepaid label"
+                : "Free shipping / Ship on your own");
+            nextSpecs.mercari_shipping_checked_at = new Date().toISOString();
+          } else {
+            delete nextSpecs.mercari_shipping_status;
+            delete nextSpecs.mercari_shipping_detail;
+            delete nextSpecs.mercari_shipping_checked_at;
+          }
+        }
+        updates.item_specifics = nextSpecs;
       }
 
       if (requestedSku) {

@@ -163,6 +163,8 @@ export interface ItemDetailUpdateRequest {
   forceSyncQtyToEbay?: boolean;
   forceReclaimDuplicateSku?: boolean;
   refreshPhotosFromEbay?: boolean;
+  mercariShippingStatus?: "prepaid_verified" | "free_or_own" | null;
+  mercariShippingDetail?: string | null;
 }
 
 export interface SkuConflictInfo {
@@ -285,6 +287,9 @@ export interface StaleRadarRow {
   stale_radar_exempt?: boolean;
   audit_status?: "verified" | "missing" | null;
   audit_verified_at?: string | null;
+  mercari_shipping_status?: "prepaid_verified" | "free_or_own" | null;
+  mercari_shipping_detail?: string | null;
+  mercari_shipping_checked_at?: string | null;
   quantity_available?: number;
   quantity_purchased?: number;
   bulk_buy_id?: string | null;

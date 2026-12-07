@@ -26,6 +26,7 @@ export function resolveChannelJobUrl(job: ChannelJob): {
       : "";
   const title = String(payload.mappedTitle || payload.title || job.item_title || job.item_sku || "").trim();
   const isDelist = job.action === "delist";
+  const isFixShipping = payload.operation === "fix_mercari_shipping";
   const hasRealUrl = Boolean(extUrl && /^https?:\/\//i.test(extUrl) && !isSyntheticPlaceholder(extUrl));
   const hasRealId = Boolean(extId && !isSyntheticPlaceholder(extId));
 
@@ -61,10 +62,10 @@ export function resolveChannelJobUrl(job: ChannelJob): {
       (hasRealUrl ? extUrl.match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i) : null);
     if (mcMatch?.[1]) {
       return {
-        url: isDelist
+        url: isDelist || isFixShipping
           ? `https://www.mercari.com/sell/edit/${mcMatch[1]}/`
           : `https://www.mercari.com/us/item/${mcMatch[1]}/`,
-        label: isDelist ? "Open Mercari Edit" : "Open Mercari",
+        label: isDelist || isFixShipping ? "Open Mercari Edit" : "Open Mercari",
       };
     }
     if (hasRealUrl) {

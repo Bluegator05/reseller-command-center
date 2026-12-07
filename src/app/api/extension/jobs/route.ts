@@ -280,14 +280,15 @@ interface QueueExtensionBody {
   itemId?: string;
   itemIds?: string[];
   marketplace?: MarketplaceType;
-  action?: "create" | "delist";
+  action?: "create" | "delist" | "update_price";
+  operation?: "fix_mercari_shipping";
   draft?: Partial<CrossListDraftPayload>;
   overrideCompliance?: boolean;
 }
 
 /**
  * POST /api/extension/jobs
- * Queues 1-click extension jobs for Poshmark, Mercari, or Facebook Marketplace.
+ * Queues 1-click extension jobs for Poshmark, Mercari, Depop, or Facebook Marketplace.
  */
 export async function POST(request: Request) {
   let body: QueueExtensionBody;
@@ -300,7 +301,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const marketplace = body.marketplace;
+  const isFixMercariShipping = body.operation === "fix_mercari_shipping";
+  const marketplace = isFixMercariShipping ? "mercari" : body.marketplace;
   if (!marketplace || !EXTENSION_CHANNELS.includes(marketplace)) {
     return NextResponse.json(
       { error: "marketplace must be poshmark, mercari, depop, or facebook" },
@@ -321,13 +323,106 @@ export async function POST(request: Request) {
     );
   }
 
-  const action = body.action || "create";
+  const action = isFixMercariShipping ? "update_price" : body.action || "create";
   const supabase = getSupabaseServerClient();
   const useLive = Boolean(supabase && isSupabaseConfigured());
   const queuedJobs: ChannelJob[] = [];
   let skippedAlreadyListed = 0;
   let skippedAlreadyQueued = 0;
   let skippedPolicyBlocked = 0;
+
+  // Fast path: queue Mercari shipping edit jobs ("fix_mercari_shipping") without running AI mapper/photo ranker
+  if (isFixMercariShipping && useLive && supabase) {
+    for (const itemId of targetIds) {
+      const [itemRes, mcListingRes, existingJobRes] = await Promise.all([
+        supabase
+          .from("inventory_items")
+          .select("id, sku, title, weight_oz")
+          .eq("id", itemId)
+          .maybeSingle(),
+        supabase
+          .from("marketplace_listings")
+          .select("id, external_listing_id, external_url, listed_price, status")
+          .eq("item_id", itemId)
+          .eq("marketplace", "mercari")
+          .eq("status", "active")
+          .maybeSingle(),
+        supabase
+          .from("channel_jobs")
+          .select("id")
+          .eq("item_id", itemId)
+          .eq("marketplace", "mercari")
+          .eq("action", "update_price")
+          .in("status", ["pending", "processing"])
+          .limit(1)
+          .maybeSingle(),
+      ]);
+
+      if (!itemRes.data || !mcListingRes.data) {
+        skippedAlreadyListed += 1;
+        continue;
+      }
+      if (existingJobRes.data) {
+        skippedAlreadyQueued += 1;
+        continue;
+      }
+
+      const extId = String(mcListingRes.data.external_listing_id || "").trim();
+      const extUrl = String(mcListingRes.data.external_url || "").trim();
+      const hasRealMercariId =
+        /(?:^|[^a-z0-9])m\d{9,13}(?:$|[^a-z0-9])/i.test(extId) ||
+        /(?:^|[^a-z0-9])m\d{9,13}(?:$|[^a-z0-9])/i.test(extUrl);
+      if (!hasRealMercariId) {
+        skippedAlreadyListed += 1;
+        continue;
+      }
+
+      const jobPayload = {
+        operation: "fix_mercari_shipping",
+        sku: String(itemRes.data.sku || ""),
+        mappedTitle: String(itemRes.data.title || ""),
+        externalListingId: extId || null,
+        externalUrl: extUrl || `https://www.mercari.com/us/item/${extId}/`,
+        suggestedPrice: Number(mcListingRes.data.listed_price || 0) || 0,
+        weightOz: itemRes.data.weight_oz ?? null,
+      };
+
+      const { data: created, error: insErr } = await supabase
+        .from("channel_jobs")
+        .insert({
+          item_id: itemId,
+          listing_id: mcListingRes.data.id,
+          marketplace: "mercari",
+          action: "update_price",
+          execution_mode: "extension",
+          payload: jobPayload,
+          status: "pending",
+          attempts: 0,
+        })
+        .select("*")
+        .single();
+
+      if (!insErr && created) {
+        queuedJobs.push({
+          ...(created as ChannelJob),
+          item_sku: String(itemRes.data.sku || ""),
+          item_title: String(itemRes.data.title || ""),
+        });
+      }
+    }
+
+    return NextResponse.json(
+      {
+        mode: "live",
+        queuedCount: queuedJobs.length,
+        skippedAlreadyListed,
+        skippedAlreadyQueued,
+        skippedPolicyBlocked,
+        jobs: queuedJobs,
+      },
+      { headers: CORS_HEADERS }
+    );
+  }
 
   for (const itemId of targetIds) {
     let item: InventoryItem | null = null;
@@ -705,6 +800,9 @@ export async function PATCH(request: Request) {
     externalUrl?: string;
     externalListingId?: string;
     listedPrice?: number;
+    shippingPrice?: number;
+    mercariShippingStatus?: "prepaid_verified" | "free_or_own";
+    mercariShippingDetail?: string;
     errorMessage?: string;
   };
   try {
@@ -716,7 +814,16 @@ export async function PATCH(request: Request) {
     );
   }
 
-  const { jobId, status, externalUrl, listedPrice, errorMessage } = body;
+  const {
+    jobId,
+    status,
+    externalUrl,
+    listedPrice,
+    shippingPrice,
+    mercariShippingStatus,
+    mercariShippingDetail,
+    errorMessage,
+  } = body;
   if (!jobId || !status) {
     return NextResponse.json(
       { error: "jobId and status are required" },
@@ -965,6 +1072,50 @@ export async function PATCH(request: Request) {
         .update({ status: "ended", last_synced_at: nowIso })
         .eq("item_id", job.item_id)
         .eq("marketplace", job.marketplace);
+    }
+
+    // Record Mercari prepaid verification whenever a Mercari create or fix_mercari_shipping job completes!
+    const isMercariPrepaidCompletion =
+      status === "completed" &&
+      job.marketplace === "mercari" &&
+      (job.action === "create" ||
+        job.payload?.operation === "fix_mercari_shipping" ||
+        mercariShippingStatus === "prepaid_verified");
+
+    if (isMercariPrepaidCompletion) {
+      const { data: invSpecRow } = await supabase
+        .from("inventory_items")
+        .select("item_specifics")
+        .eq("id", job.item_id)
+        .maybeSingle();
+      const prevSpecs =
+        invSpecRow?.item_specifics && typeof invSpecRow.item_specifics === "object"
+          ? (invSpecRow.item_specifics as Record<string, unknown>)
+          : {};
+      const nextStatus = mercariShippingStatus || "prepaid_verified";
+      const nextDetail =
+        (typeof mercariShippingDetail === "string" && mercariShippingDetail.trim()) ||
+        "Buyer pays · Mercari prepaid label";
+      await supabase
+        .from("inventory_items")
+        .update({
+          item_specifics: {
+            ...prevSpecs,
+            mercari_shipping_status: nextStatus,
+            mercari_shipping_detail: nextDetail,
+            mercari_shipping_checked_at: nowIso,
+          },
+          updated_at: nowIso,
+        })
+        .eq("id", job.item_id);
+
+      if (typeof shippingPrice === "number" && Number.isFinite(shippingPrice) && shippingPrice > 0) {
+        await supabase
+          .from("marketplace_listings")
+          .update({ shipping_price: roundCurrency(shippingPrice), last_synced_at: nowIso })
+          .eq("item_id", job.item_id)
+          .eq("marketplace", "mercari");
+      }
     }
 
     const { data: updated, error: updateErr } = await supabase

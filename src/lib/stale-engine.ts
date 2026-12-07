@@ -403,6 +403,19 @@ export function enrichStaleRadarRow(
       typeof specs.audit_verified_at === "string"
         ? specs.audit_verified_at
         : null,
+    mercari_shipping_status:
+      specs.mercari_shipping_status === "prepaid_verified" ||
+      specs.mercari_shipping_status === "free_or_own"
+        ? specs.mercari_shipping_status
+        : null,
+    mercari_shipping_detail:
+      typeof specs.mercari_shipping_detail === "string"
+        ? specs.mercari_shipping_detail
+        : null,
+    mercari_shipping_checked_at:
+      typeof specs.mercari_shipping_checked_at === "string"
+        ? specs.mercari_shipping_checked_at
+        : null,
     quantity_available:
       Number.isFinite(Number(specs.quantity_available)) &&
       Number(specs.quantity_available) >= 1

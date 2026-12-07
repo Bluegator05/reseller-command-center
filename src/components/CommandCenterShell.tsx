@@ -1672,6 +1672,82 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             }
             onBulkCrossListEtsy={handleBulkCrossListEtsy}
             onBulkCrossListMarketplace={handleBulkCrossListMarketplace}
+            onQueueFixMercariShipping={async (itemIds) => {
+              if (itemIds.length === 0) return;
+              const res = await fetch("/api/extension/jobs", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  itemIds,
+                  marketplace: "mercari",
+                  operation: "fix_mercari_shipping",
+                }),
+              });
+              const result = (await res.json()) as {
+                queuedCount?: number;
+                skippedAlreadyQueued?: number;
+                skippedAlreadyListed?: number;
+                error?: string;
+              };
+              if (!res.ok) {
+                pushToast(
+                  "error",
+                  "Mercari Prepaid Fix Failed",
+                  result.error || "Could not queue Mercari shipping jobs."
+                );
+                return;
+              }
+              await refreshInventory();
+              const q = result.queuedCount ?? 0;
+              pushToast(
+                q > 0 ? "success" : "info",
+                q > 0
+                  ? `Queued ${q} Mercari Prepaid Label Fix${q === 1 ? "" : "es"}`
+                  : "No New Mercari Fix Jobs Queued",
+                q > 0
+                  ? "Chrome Extension will open each Mercari edit page, switch to Prepaid label + Buyer pays, and click Update."
+                  : "Selected items were either already queued or missing a direct Mercari listing ID."
+              );
+            }}
+            onSetMercariShippingStatus={async ({ itemId, status }) => {
+              // Optimistic local state update so tracker counts & pills refresh immediately
+              setData((prev) => ({
+                ...prev,
+                items: prev.items.map((it) =>
+                  it.item_id === itemId
+                    ? {
+                        ...it,
+                        mercari_shipping_status: status,
+                        mercari_shipping_detail:
+                          status === "prepaid_verified"
+                            ? "Verified prepaid label"
+                            : status === "free_or_own"
+                              ? "Free shipping / Ship on your own"
+                              : null,
+                        mercari_shipping_checked_at: status
+                          ? new Date().toISOString()
+                          : null,
+                      }
+                    : it
+                ),
+              }));
+              const res = await fetch("/api/inventory", {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  itemId,
+                  mercariShippingStatus: status,
+                }),
+              });
+              if (!res.ok) {
+                await refreshInventory();
+                pushToast(
+                  "error",
+                  "Could Not Save Mercari Status",
+                  "Reverted change — please try again."
+                );
+              }
+            }}
             onListEverywhere={async (row) => {
               const missing = (
                 ["etsy", "poshmark", "mercari", "depop", "facebook"] as Array<
