@@ -19,6 +19,7 @@ interface ScannedSaleInput {
   refundAmount?: number | null;
   fulfillmentStatus?: OrderFulfillmentStatus | null;
   soldAt?: string | null;
+  verifiedSold?: boolean;
 }
 
 type ImportableSalesMarketplace = Exclude<MarketplaceType, "ebay">;
@@ -55,9 +56,20 @@ const STOPWORDS = new Set([
   "by",
 ]);
 
+function stripDepopSlugHash(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  const m = trimmed.match(
+    /^(.{6,}?)[-_ ]([a-f0-9]{4}|(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{4})$/i
+  );
+  if (m && !/^(19|20)\d{2}$/.test(m[2]) && !/^[2-6]xl$/i.test(m[2])) {
+    return m[1].trim();
+  }
+  return trimmed;
+}
+
 function tokenize(raw: string): Set<string> {
   return new Set(
-    String(raw || "")
+    stripDepopSlugHash(raw)
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, " ")
       .split(/\s+/)
@@ -71,8 +83,12 @@ function titleScore(a: Set<string>, b: Set<string>): number {
   for (const w of a) {
     if (b.has(w)) hit += 1;
   }
+  if (hit === 0) return 0;
   const dice = (2 * hit) / (a.size + b.size);
   const contain = hit / Math.min(a.size, b.size);
+  if (a.size >= 2 && a.size <= 6 && contain >= 0.8) {
+    return dice * 0.45 + contain * 0.55;
+  }
   return dice * 0.65 + contain * 0.35;
 }
 
@@ -191,40 +207,11 @@ export async function POST(request: Request) {
       }
     }
 
-    const candidateNewSales = rawSales.filter((raw) => {
+    const initialCandidateNewSales = rawSales.filter((raw) => {
       const extOrderId = String(raw.externalOrderId || "").trim();
       const title = String(raw.title || "").trim();
       return Boolean(extOrderId && title && !existingSales.has(extOrderId));
     });
-
-    // SAFETY CIRCUIT BREAKER for background Sale Watch (`cascadeDelist: true`):
-    // If a marketplace DOM scraper accidentally stays on an Active Listings page (e.g. Mercari /active)
-    // instead of Sold Orders, it will send dozens of "new" items with missing soldAt dates.
-    // Abort BEFORE inserting bogus sales_orders or triggering any cascade delists!
-    if (body.cascadeDelist) {
-      const undatedNewCount = candidateNewSales.filter(
-        (raw) => !raw.soldAt || Number.isNaN(Date.parse(String(raw.soldAt)))
-      ).length;
-      if (
-        candidateNewSales.length >= 6 ||
-        (candidateNewSales.length >= 3 && undatedNewCount === candidateNewSales.length)
-      ) {
-        console.error(
-          `[import-sales SAFETY BREAKER] Blocked suspicious background ${marketplace} batch: ${candidateNewSales.length} brand-new items (${undatedNewCount} without real soldAt date). Zero sales imported, zero items delisted.`
-        );
-        return NextResponse.json({
-          mode: "live",
-          marketplace,
-          importedCount: 0,
-          updatedCount: 0,
-          skippedCount: rawSales.length,
-          delistedCount: 0,
-          blockedByCircuitBreaker: true,
-          totalReceived: rawSales.length,
-          message: `Safety brake triggered: blocked ${candidateNewSales.length} unverified ${marketplace} items (${undatedNewCount} missing sale date) to prevent accidental mass delisting.`,
-        });
-      }
-    }
 
     // 2. Load existing inventory_items & marketplace_listings ONLY when new sales need matching
     //    (Never pull image_urls across the whole warehouse on idle background sale-watch scans!)
@@ -236,8 +223,9 @@ export async function POST(request: Request) {
     const skuSet = new Set<string>();
     const itemsWithImages = new Set<string>();
     const listingIdToItemId = new Map<string, string>();
+    const activeListingItemIds = new Set<string>();
 
-    if (candidateNewSales.length > 0) {
+    if (initialCandidateNewSales.length > 0) {
       for (let from = 0; from < 10000; from += 1000) {
         const { data, error } = await supabase
           .from("inventory_items")
@@ -258,7 +246,7 @@ export async function POST(request: Request) {
       for (let from = 0; from < 10000; from += 1000) {
         const { data, error } = await supabase
           .from("marketplace_listings")
-          .select("item_id, external_listing_id")
+          .select("item_id, external_listing_id, status")
           .eq("marketplace", marketplace)
           .range(from, from + 999);
         if (error) throw error;
@@ -266,8 +254,80 @@ export async function POST(request: Request) {
           if (row.external_listing_id) {
             listingIdToItemId.set(row.external_listing_id.trim(), row.item_id);
           }
+          if (row.item_id && (row.status === "active" || row.status === "draft")) {
+            activeListingItemIds.add(String(row.item_id));
+          }
         }
         if ((data ?? []).length < 1000) break;
+      }
+    }
+
+    const activeExistingItems = existingItems.filter((it) => activeListingItemIds.has(it.id));
+
+    // Helper: does an undated verifiedSold shop-grid item match a CURRENTLY ACTIVE listing on this channel?
+    const matchActiveListingForVerifiedSold = (raw: ScannedSaleInput): string | null => {
+      const extId = raw.externalListingId?.trim() || "";
+      if (extId) {
+        const byExt = listingIdToItemId.get(extId);
+        if (byExt && activeListingItemIds.has(byExt)) return byExt;
+      }
+      const tok = tokenize(raw.title || "");
+      let bestId: string | null = null;
+      let bestScore = 0;
+      for (const cand of activeExistingItems) {
+        const s = titleScore(tok, cand.titleTokens);
+        if (s > bestScore) {
+          bestScore = s;
+          bestId = cand.id;
+        }
+      }
+      return bestScore >= 0.65 ? bestId : null;
+    };
+
+    // During background Sale Watch (`cascadeDelist: true`), ignore undated historical shop-grid
+    // `verifiedSold` items that are NOT currently active in `marketplace_listings` so old sold
+    // listings on Depop never trip the safety circuit breaker or create bogus orders!
+    const ignoredHistoricalOrderIds = new Set<string>();
+    const candidateNewSales = initialCandidateNewSales.filter((raw) => {
+      const hasValidDate = Boolean(raw.soldAt && !Number.isNaN(Date.parse(String(raw.soldAt))));
+      if (body.cascadeDelist && raw.verifiedSold && !hasValidDate) {
+        const matchedActiveId = matchActiveListingForVerifiedSold(raw);
+        if (!matchedActiveId) {
+          ignoredHistoricalOrderIds.add(String(raw.externalOrderId || "").trim());
+          return false;
+        }
+      }
+      return true;
+    });
+
+    // SAFETY CIRCUIT BREAKER for background Sale Watch (`cascadeDelist: true`):
+    // If a marketplace DOM scraper accidentally stays on an Active Listings page (e.g. Mercari /active)
+    // instead of Sold Orders, it will send dozens of "new" items with missing soldAt dates.
+    // Abort BEFORE inserting bogus sales_orders or triggering any cascade delists!
+    if (body.cascadeDelist) {
+      const suspiciousUndatedCount = candidateNewSales.filter(
+        (raw) =>
+          !raw.verifiedSold &&
+          (!raw.soldAt || Number.isNaN(Date.parse(String(raw.soldAt))))
+      ).length;
+      if (
+        candidateNewSales.length >= 6 ||
+        (candidateNewSales.length >= 3 && suspiciousUndatedCount === candidateNewSales.length)
+      ) {
+        console.error(
+          `[import-sales SAFETY BREAKER] Blocked suspicious background ${marketplace} batch: ${candidateNewSales.length} brand-new items (${suspiciousUndatedCount} unverified/undated). Zero sales imported, zero items delisted.`
+        );
+        return NextResponse.json({
+          mode: "live",
+          marketplace,
+          importedCount: 0,
+          updatedCount: 0,
+          skippedCount: rawSales.length,
+          delistedCount: 0,
+          blockedByCircuitBreaker: true,
+          totalReceived: rawSales.length,
+          message: `Safety brake triggered: blocked ${candidateNewSales.length} unverified ${marketplace} items (${suspiciousUndatedCount} missing sale date) to prevent accidental mass delisting.`,
+        });
       }
     }
 
@@ -303,9 +363,11 @@ export async function POST(request: Request) {
         ? "PM"
         : marketplace === "mercari"
           ? "MC"
-          : marketplace === "etsy"
-            ? "ET"
-            : "FB";
+          : marketplace === "depop"
+            ? "DP"
+            : marketplace === "etsy"
+              ? "ET"
+              : "FB";
 
     const skuToItemId = new Map<string, string>();
     for (const cand of existingItems) {
@@ -355,6 +417,10 @@ export async function POST(request: Request) {
       const extOrderId = String(raw.externalOrderId || "").trim();
       const title = String(raw.title || "").trim();
       if (!extOrderId || !title) continue;
+      if (ignoredHistoricalOrderIds.has(extOrderId)) {
+        skippedCount += 1;
+        continue;
+      }
 
       const cleanImageUrl =
         typeof raw.imageUrl === "string" && /^https?:\/\//i.test(raw.imageUrl.trim())
@@ -449,12 +515,13 @@ export async function POST(request: Request) {
         continue;
       }
 
-      // Resolve parent inventory_items ID (exact SKU -> external listing ID -> fuzzy title)
+      // Resolve parent inventory_items ID (exact SKU -> external listing ID -> active channel title -> fuzzy title)
       let itemId: string | null =
         (raw.sku ? skuToItemId.get(raw.sku.trim().toLowerCase()) ?? null : null) ||
         (raw.externalListingId
           ? listingIdToItemId.get(raw.externalListingId.trim()) ?? null
           : null) ||
+        matchActiveListingForVerifiedSold(raw) ||
         null;
 
       if (!itemId) {
@@ -669,8 +736,9 @@ export async function POST(request: Request) {
       }
     }
 
-    // Anti-Double-Sell Cascade: ONLY for brand-new paid sales from the past 7 days
-    // WITH a verified real soldAt timestamp (never cascade-delist undated scraped rows!)
+    // Anti-Double-Sell Cascade: trigger for brand-new paid sales from the past 7 days
+    // OR explicitly verified SOLD items (e.g. Depop shop SOLD badge / API status=SOLD)
+    // that matched a currently-active listing on this channel!
     let delistedCount = 0;
     if (body.cascadeDelist && newRows.length > 0) {
       const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
@@ -686,7 +754,11 @@ export async function POST(request: Request) {
           return false;
         }
         const orig = rawByOrder.get(row.external_order_id);
-        // Must have a real parsed sale date from the marketplace page (active listings have no sale date!)
+        // Path A: Explicitly verified SOLD item that transitioned from Active -> Sold in our DB
+        if (orig?.verifiedSold && activeListingItemIds.has(row.item_id)) {
+          return true;
+        }
+        // Path B: Parsed sale date within the last 7 days
         if (!orig?.soldAt || Number.isNaN(Date.parse(String(orig.soldAt)))) {
           return false;
         }
@@ -719,9 +791,11 @@ export async function POST(request: Request) {
         ? "Poshmark"
         : marketplace === "mercari"
           ? "Mercari"
-          : marketplace === "etsy"
-            ? "Etsy"
-            : "Facebook";
+          : marketplace === "depop"
+            ? "Depop"
+            : marketplace === "etsy"
+              ? "Etsy"
+              : "Facebook";
 
     return NextResponse.json({
       mode: "live",

@@ -2500,13 +2500,19 @@ async function scrapeSoldOrdersFromDom(marketplace) {
     if (mRelMin) {
       return new Date(now.getTime() - Number(mRelMin[1]) * 60_000).toISOString();
     }
-    const mRelHr = raw.match(/\b(\d{1,2})\s*(?:hr|hour)s?\s+ago\b/i);
+    const mRelHr = raw.match(/\b(\d{1,2})\s*(?:hr|hour|h)s?\s+ago\b/i);
     if (mRelHr) {
       return new Date(now.getTime() - Number(mRelHr[1]) * 3_600_000).toISOString();
     }
-    const mRelDay = raw.match(/\b(\d{1,2})\s*days?\s+ago\b/i);
+    if (/\b(?:an?\s+hour|1\s*h)\s+ago\b/i.test(raw)) {
+      return new Date(now.getTime() - 3_600_000).toISOString();
+    }
+    const mRelDay = raw.match(/\b(\d{1,2})\s*(?:days?|d)\s+ago\b/i);
     if (mRelDay) {
       return new Date(now.getTime() - Number(mRelDay[1]) * 86_400_000).toISOString();
+    }
+    if (/\ba\s+day\s+ago\b/i.test(raw)) {
+      return new Date(now.getTime() - 86_400_000).toISOString();
     }
     if (/\b(?:just\s+now|seconds?\s+ago|a\s+moment\s+ago|today)\b/i.test(raw)) {
       return now.toISOString();
@@ -3530,6 +3536,7 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         shippingCost: 0,
         fulfillmentStatus,
         soldAt,
+        verifiedSold: true,
       });
     }
 
@@ -3537,6 +3544,237 @@ async function scrapeSoldOrdersFromDom(marketplace) {
   }
 
   return results;
+}
+
+/**
+ * Injected into the seller's Depop shop page (https://www.depop.com/<handle>/).
+ * Detects every SOLD listing via BOTH Depop's in-page Shop API (status === "SOLD")
+ * AND single-card DOM SOLD badges across scroll steps — works even when Depop's
+ * /sellinghub/sold-items/ URL redirects or changes!
+ */
+async function scrapeDepopSoldFromShopDom() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const stripDepopHash = (s) => {
+    const trimmed = String(s || "").trim();
+    const m = trimmed.match(
+      /^(.{6,}?)[-_ ]([a-f0-9]{4}|(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{4})$/i
+    );
+    if (m && !/^(19|20)\d{2}$/.test(m[2]) && !/^[2-6]xl$/i.test(m[2])) {
+      return m[1].trim();
+    }
+    return trimmed;
+  };
+
+  const extractPrice = (text) => {
+    const m = String(text || "").match(/\$\s*([0-9,]+(?:\.[0-9]{1,2})?)/);
+    return m ? Number(m[1].replace(/,/g, "")) || 0 : 0;
+  };
+
+  const parseDepopApiPrice = (p) => {
+    const candidates = [
+      p?.pricing?.discounted_price?.total_price,
+      p?.pricing?.discounted_price?.price_breakdown?.price?.amount,
+      p?.pricing?.original_price?.price_breakdown?.price?.amount,
+      p?.pricing?.original_price?.total_price,
+      p?.pricing?.originalPrice?.totalPrice,
+      p?.price?.priceAmount,
+      p?.priceAmount,
+    ];
+    for (const c of candidates) {
+      const n = Number(c);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  };
+
+  const reservedPaths = new Set([
+    "login", "signin", "signup", "search", "category", "bag", "cart", "checkout",
+    "messages", "settings", "help", "about", "sell", "selling", "sellinghub",
+    "products", "drafts", "offers", "receipt", "api", "explore", "brands", "kids",
+    "menswear", "womenswear", "sale", "gifts", "sports", "trending", "likes",
+  ]);
+  const pathMatch = window.location.pathname.match(/^\/([a-z0-9._-]{2,35})\/?$/i);
+  const shopHandle =
+    pathMatch?.[1] && !reservedPaths.has(pathMatch[1].toLowerCase())
+      ? pathMatch[1].toLowerCase()
+      : "";
+
+  const soldBySlug = new Map();
+
+  // 1. In-page Depop Shop API (carries live Cloudflare clearance — returns status === "SOLD" directly!)
+  if (shopHandle) {
+    try {
+      let shopId = null;
+      const shopRes = await fetch(
+        `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(shopHandle)}/`,
+        { credentials: "include" }
+      ).catch(() => null);
+      if (shopRes && shopRes.ok) {
+        const sj = await shopRes.json().catch(() => null);
+        shopId = sj?.id || sj?.userId || sj?.shop?.id || null;
+      }
+      const shopKey = shopId || shopHandle;
+      let offsetId = "";
+      for (let page = 0; page < 4; page++) {
+        const qs = `limit=100&lang=en${offsetId ? `&offset_id=${encodeURIComponent(offsetId)}` : ""}`;
+        const prodRes = await fetch(
+          `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(String(shopKey))}/products/?${qs}`,
+          { credentials: "include" }
+        ).catch(() => null);
+        if (!prodRes || !prodRes.ok) break;
+        const pj = await prodRes.json().catch(() => null);
+        const rawList = Array.isArray(pj?.products)
+          ? pj.products
+          : Array.isArray(pj?.items)
+            ? pj.items
+            : [];
+        if (rawList.length === 0) break;
+
+        for (const p of rawList) {
+          const st = String(p?.status || "").toUpperCase();
+          const isSold = st === "SOLD" || p?.isSold === true;
+          if (!isSold) continue;
+          const slug = String(p?.slug || "").trim().replace(/^\/+|\/+$/g, "");
+          if (!slug) continue;
+
+          const desc = String(p?.description || "").trim();
+          const firstLine = desc
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .find((s) => s.length >= 4);
+          const strippedSlug = slug.toLowerCase().startsWith(`${shopHandle}-`)
+            ? slug.slice(shopHandle.length + 1)
+            : slug;
+          const slugTitle = stripDepopHash(strippedSlug.replace(/[-_]+/g, " ")).trim();
+          const title = (firstLine || slugTitle).replace(/\s+/g, " ").trim().slice(0, 120);
+          const pic =
+            p?.preview?.["640"] ||
+            p?.preview?.["480"] ||
+            p?.pictures?.[0]?.["640"] ||
+            p?.pictures?.[0]?.[0]?.url ||
+            p?.pictures?.[0]?.url ||
+            null;
+          const dateCand = p?.dateUpdated || p?.soldAt || p?.updated_at || null;
+          const parsedDate =
+            dateCand && !Number.isNaN(Date.parse(String(dateCand)))
+              ? new Date(String(dateCand)).toISOString()
+              : null;
+
+          soldBySlug.set(slug, {
+            externalOrderId: `DEPOP-${slug}`,
+            externalListingId: slug,
+            sku: null,
+            title: title || slug,
+            imageUrl: typeof pic === "string" && pic.startsWith("http") ? pic : null,
+            quantity: 1,
+            grossSalePrice: parseDepopApiPrice(p),
+            marketplaceFees: null,
+            shippingCost: 0,
+            fulfillmentStatus: "to_ship",
+            soldAt: parsedDate,
+            verifiedSold: true,
+          });
+        }
+
+        const nextOffset = pj?.meta?.last_offset_id || pj?.meta?.cursor || "";
+        if (!nextOffset || nextOffset === offsetId || pj?.meta?.end === true) break;
+        offsetId = String(nextOffset);
+      }
+    } catch {
+      // continue to DOM scan
+    }
+  }
+
+  // 2. Single-card isolated DOM scan across scroll steps (catches SOLD overlays on shop grid!)
+  const getSingleDepopCard = (link) => {
+    const extractSlug = (a) =>
+      (a?.getAttribute("href") || "").match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i)?.[1] || "";
+    const ownSlug = extractSlug(link);
+    let card =
+      link.closest('li, article, tr, [role="row"], [data-testid*="product" i], [data-testid*="listing" i]') ||
+      link.parentElement;
+    if (card) {
+      const slugsInCard = new Set(
+        Array.from(card.querySelectorAll('a[href*="/products/"]'))
+          .map(extractSlug)
+          .filter(Boolean)
+      );
+      if (slugsInCard.size > 1) card = link.parentElement;
+    }
+    for (let up = 0; up < 4 && card && card.parentElement && card.parentElement !== document.body; up++) {
+      if (/\$\s*[0-9,]+/.test(card.innerText || "") && /\bsold\b/i.test(card.innerText || "")) break;
+      const parent = card.parentElement;
+      const slugsInParent = new Set(
+        Array.from(parent.querySelectorAll('a[href*="/products/"]'))
+          .map(extractSlug)
+          .filter(Boolean)
+      );
+      if (slugsInParent.size > 1 || (ownSlug && slugsInParent.size === 0)) break;
+      card = parent;
+    }
+    return card;
+  };
+
+  const captureSoldDom = () => {
+    const links = Array.from(document.querySelectorAll('a[href*="/products/"]'));
+    for (const link of links) {
+      const href = link.getAttribute("href") || "";
+      const m = href.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+      const slug = m?.[1]?.replace(/\/+$/, "");
+      if (!slug || /^(create|new|drafts?|edit)$/i.test(slug) || soldBySlug.has(slug)) continue;
+
+      const card = getSingleDepopCard(link);
+      const cardText = (card?.innerText || link.innerText || "").trim();
+      const isSoldCard =
+        (/\bsold\b/i.test(cardText) && !/\bunsold\b/i.test(cardText)) ||
+        Boolean(card?.querySelector('[data-testid*="sold" i], [aria-label*="sold" i]'));
+      if (!isSoldCard) continue;
+
+      const strippedSlug =
+        shopHandle && slug.toLowerCase().startsWith(`${shopHandle}-`)
+          ? slug.slice(shopHandle.length + 1)
+          : slug;
+      const slugTitle = stripDepopHash(strippedSlug.replace(/[-_]+/g, " ")).trim();
+      const img = card?.querySelector("img") || link.querySelector("img");
+      const imgSrc = img?.currentSrc || img?.getAttribute("src") || null;
+
+      soldBySlug.set(slug, {
+        externalOrderId: `DEPOP-${slug}`,
+        externalListingId: slug,
+        sku: null,
+        title: slugTitle || slug,
+        imageUrl: imgSrc && imgSrc.startsWith("http") ? imgSrc : null,
+        quantity: 1,
+        grossSalePrice: extractPrice(cardText),
+        marketplaceFees: null,
+        shippingCost: 0,
+        fulfillmentStatus: "to_ship",
+        soldAt: null,
+        verifiedSold: true,
+      });
+    }
+  };
+
+  captureSoldDom();
+  let lastH = document.body.scrollHeight;
+  let stable = 0;
+  for (let step = 0; step < 30; step++) {
+    window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
+    await sleep(850);
+    captureSoldDom();
+    const nextH = document.body.scrollHeight;
+    if (nextH === lastH) {
+      stable += 1;
+      if (stable >= 2) break;
+    } else {
+      stable = 0;
+      lastH = nextH;
+    }
+  }
+  window.scrollTo({ top: 0, behavior: "instant" });
+
+  return Array.from(soldBySlug.values());
 }
 
 async function importMarketplaceSales(marketplace, options = {}) {
@@ -3588,89 +3826,156 @@ async function importMarketplaceSales(marketplace, options = {}) {
     }
   };
 
-  if (
-    !background &&
-    marketplace === "poshmark" &&
-    activeTab?.id &&
-    activeTab.url &&
-    activeTab.url.includes("poshmark.com") &&
-    (activeTab.url.includes("/seller-hub/sales") ||
-      activeTab.url.includes("/order/sales") ||
-      activeTab.url.includes("/orders/sales") ||
-      activeTab.url.includes("/my-sales") ||
-      activeTab.url.includes("sold_out"))
-  ) {
-    targetTab = activeTab;
-  } else if (
-    !background &&
-    marketplace === "mercari" &&
-    activeTab?.id &&
-    activeTab.url &&
-    activeTab.url.includes("mercari.com/mypage/")
-  ) {
-    targetTab = activeTab;
-  } else if (
-    !background &&
-    marketplace === "depop" &&
-    activeTab?.id &&
-    activeTab.url &&
-    activeTab.url.includes("depop.com/sellinghub/sold")
-  ) {
-    targetTab = activeTab;
-  } else if (
-    !background &&
-    marketplace === "etsy" &&
-    activeTab?.id &&
-    activeTab.url &&
-    activeTab.url.includes("etsy.com/your/orders")
-  ) {
-    targetTab = activeTab;
-  } else {
-    const startUrl =
-      marketplace === "poshmark"
-        ? "https://poshmark.com/seller-hub/sales"
-        : marketplace === "mercari"
-          ? "https://www.mercari.com/mypage/listings/completed/"
-          : marketplace === "depop"
-            ? "https://www.depop.com/sellinghub/sold-items/"
-            : "https://www.etsy.com/your/orders/sold";
-    const created = await chrome.tabs.create({ url: startUrl, active: !background });
-    createdTempTab = background;
-    await new Promise((resolve) => {
-      const listener = (tabId, changeInfo) => {
-        if (tabId === created.id && changeInfo.status === "complete") {
-          chrome.tabs.onUpdated.removeListener(listener);
-          setTimeout(resolve, 2400);
-        }
-      };
-      chrome.tabs.onUpdated.addListener(listener);
-      // Safety timeout in case tab already completed
-      setTimeout(() => {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }, 16000);
-    });
-    targetTab = created;
-  }
-
-  await showSalesHudOnTab(
-    targetTab.id,
-    `RCC · Scanning ${marketplace.toUpperCase()} Sales...`,
-    "Reading sold orders from this page and syncing to Command Center.",
-    "info"
-  );
-
   let sales = [];
-  try {
-    const injected = await chrome.scripting.executeScript({
-      target: { tabId: targetTab.id },
-      func: scrapeSoldOrdersFromDom,
-      args: [marketplace],
-    });
-    sales = injected?.[0]?.result || [];
-  } finally {
-    if (createdTempTab && targetTab?.id) {
-      chrome.tabs.remove(targetTab.id).catch(() => {});
+
+  if (marketplace === "depop") {
+    // Fast & bulletproof Depop path: scan the seller's Depop shop for SOLD listings (API status=SOLD + DOM SOLD badges)
+    // AND also check /sellinghub/sold-items/ if the user is already viewing it!
+    const depopHandle =
+      extractDepopHandleFromUrl(activeTab?.url || "") || (await resolveDepopShopHandle());
+
+    if (
+      !background &&
+      activeTab?.id &&
+      activeTab.url &&
+      (activeTab.url.includes("depop.com/sellinghub/sold") ||
+        activeTab.url.includes("depop.com/selling/sold"))
+    ) {
+      targetTab = activeTab;
+      await showSalesHudOnTab(
+        targetTab.id,
+        "RCC · Scanning DEPOP Sales...",
+        "Reading sold orders from this page and syncing to Command Center.",
+        "info"
+      );
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        func: scrapeSoldOrdersFromDom,
+        args: ["depop"],
+      });
+      sales = injected?.[0]?.result || [];
+    }
+
+    // If user is already on their Depop shop page, scan SOLD items right on that tab!
+    if (
+      sales.length === 0 &&
+      !background &&
+      activeTab?.id &&
+      activeTab.url &&
+      extractDepopHandleFromUrl(activeTab.url)
+    ) {
+      targetTab = activeTab;
+      await showSalesHudOnTab(
+        targetTab.id,
+        "RCC · Scanning DEPOP Shop for Sold Items...",
+        "Checking SOLD badges & Depop Shop API to sync sales and trigger auto-delist.",
+        "info"
+      );
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        func: scrapeDepopSoldFromShopDom,
+      });
+      sales = injected?.[0]?.result || [];
+    }
+
+    // Background Sale Watch OR clicked from another tab: open Depop shop quietly and scan SOLD items!
+    if (sales.length === 0 && depopHandle) {
+      const shopUrl = `https://www.depop.com/${depopHandle}/`;
+      const created = await chrome.tabs.create({ url: shopUrl, active: !background });
+      targetTab = created;
+      createdTempTab = background;
+      try {
+        await waitForTabLoad(created.id, 2400, 18000);
+        await showSalesHudOnTab(
+          created.id,
+          "RCC · Scanning DEPOP Shop for Sold Items...",
+          "Checking SOLD badges & Depop Shop API to sync sales and trigger auto-delist.",
+          "info"
+        );
+        const injected = await chrome.scripting.executeScript({
+          target: { tabId: created.id },
+          func: scrapeDepopSoldFromShopDom,
+        });
+        sales = injected?.[0]?.result || [];
+      } finally {
+        if (createdTempTab && created?.id) {
+          chrome.tabs.remove(created.id).catch(() => {});
+        }
+      }
+    }
+  } else {
+    if (
+      !background &&
+      marketplace === "poshmark" &&
+      activeTab?.id &&
+      activeTab.url &&
+      activeTab.url.includes("poshmark.com") &&
+      (activeTab.url.includes("/seller-hub/sales") ||
+        activeTab.url.includes("/order/sales") ||
+        activeTab.url.includes("/orders/sales") ||
+        activeTab.url.includes("/my-sales") ||
+        activeTab.url.includes("sold_out"))
+    ) {
+      targetTab = activeTab;
+    } else if (
+      !background &&
+      marketplace === "mercari" &&
+      activeTab?.id &&
+      activeTab.url &&
+      activeTab.url.includes("mercari.com/mypage/")
+    ) {
+      targetTab = activeTab;
+    } else if (
+      !background &&
+      marketplace === "etsy" &&
+      activeTab?.id &&
+      activeTab.url &&
+      activeTab.url.includes("etsy.com/your/orders")
+    ) {
+      targetTab = activeTab;
+    } else {
+      const startUrl =
+        marketplace === "poshmark"
+          ? "https://poshmark.com/seller-hub/sales"
+          : marketplace === "mercari"
+            ? "https://www.mercari.com/mypage/listings/completed/"
+            : "https://www.etsy.com/your/orders/sold";
+      const created = await chrome.tabs.create({ url: startUrl, active: !background });
+      createdTempTab = background;
+      await new Promise((resolve) => {
+        const listener = (tabId, changeInfo) => {
+          if (tabId === created.id && changeInfo.status === "complete") {
+            chrome.tabs.onUpdated.removeListener(listener);
+            setTimeout(resolve, 2400);
+          }
+        };
+        chrome.tabs.onUpdated.addListener(listener);
+        setTimeout(() => {
+          chrome.tabs.onUpdated.removeListener(listener);
+          resolve();
+        }, 16000);
+      });
+      targetTab = created;
+    }
+
+    await showSalesHudOnTab(
+      targetTab.id,
+      `RCC · Scanning ${marketplace.toUpperCase()} Sales...`,
+      "Reading sold orders from this page and syncing to Command Center.",
+      "info"
+    );
+
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: targetTab.id },
+        func: scrapeSoldOrdersFromDom,
+        args: [marketplace],
+      });
+      sales = injected?.[0]?.result || [];
+    } finally {
+      if (createdTempTab && targetTab?.id) {
+        chrome.tabs.remove(targetTab.id).catch(() => {});
+      }
     }
   }
 
@@ -3680,22 +3985,24 @@ async function importMarketplaceSales(marketplace, options = {}) {
     }
     let diagSuffix = "";
     try {
-      const diagRes = await chrome.scripting.executeScript({
-        target: { tabId: targetTab.id },
-        func: () => {
-          const links = Array.from(document.querySelectorAll("a[href]"))
-            .map((a) => a.getAttribute("href") || "")
-            .filter((h) => /order|sale|listing|sold|product/i.test(h))
-            .slice(0, 4);
-          const imgs = Array.from(document.querySelectorAll("img"))
-            .map((i) => i.currentSrc || i.getAttribute("src") || "")
-            .filter((s) => s && !s.startsWith("data:"))
-            .slice(0, 2);
-          return `URL=${window.location.href} | links=${links.join(", ") || "none"} | imgs=${imgs.length}`;
-        },
-      });
-      if (diagRes?.[0]?.result) {
-        diagSuffix = ` [${diagRes[0].result}]`;
+      if (targetTab?.id) {
+        const diagRes = await chrome.scripting.executeScript({
+          target: { tabId: targetTab.id },
+          func: () => {
+            const links = Array.from(document.querySelectorAll("a[href]"))
+              .map((a) => a.getAttribute("href") || "")
+              .filter((h) => /order|sale|listing|sold|product/i.test(h))
+              .slice(0, 4);
+            const imgs = Array.from(document.querySelectorAll("img"))
+              .map((i) => i.currentSrc || i.getAttribute("src") || "")
+              .filter((s) => s && !s.startsWith("data:"))
+              .slice(0, 2);
+            return `URL=${window.location.href} | links=${links.join(", ") || "none"} | imgs=${imgs.length}`;
+          },
+        });
+        if (diagRes?.[0]?.result) {
+          diagSuffix = ` [${diagRes[0].result}]`;
+        }
       }
     } catch {
       // ignore
@@ -3706,11 +4013,11 @@ async function importMarketplaceSales(marketplace, options = {}) {
         : marketplace === "mercari"
           ? "No Mercari sold orders detected. Make sure you are signed into Mercari (My listings → Sold → Complete) and try again."
           : marketplace === "depop"
-            ? "No Depop sold orders detected. Make sure you are signed into Depop Selling Hub (Sold items) and try again."
+            ? "No Depop sold items detected. Make sure you are signed into Depop on your shop page (e.g. depop.com/cb5starsales/) and try again."
             : "No Etsy sold orders detected. Make sure you are signed into Etsy Shop Manager (Orders & Shipping) and try again.") +
       diagSuffix;
     await showSalesHudOnTab(
-      targetTab.id,
+      targetTab?.id,
       `RCC · 0 ${marketplace.toUpperCase()} Sales Detected`,
       emptyMsg,
       "error"
@@ -3733,18 +4040,18 @@ async function importMarketplaceSales(marketplace, options = {}) {
   if (res.status === 401) {
     const authErr =
       "Owner passcode required — enter your Command Center passcode in Extension Connection Settings.";
-    await showSalesHudOnTab(targetTab.id, "RCC · Passcode Required", authErr, "error");
+    await showSalesHudOnTab(targetTab?.id, "RCC · Passcode Required", authErr, "error");
     throw new Error(authErr);
   }
   const data = await res.json();
   if (!res.ok) {
     const apiErr = data.error || `Sales import failed (${res.status})`;
-    await showSalesHudOnTab(targetTab.id, "RCC · Sales Import Failed", apiErr, "error");
+    await showSalesHudOnTab(targetTab?.id, "RCC · Sales Import Failed", apiErr, "error");
     throw new Error(apiErr);
   }
 
   await showSalesHudOnTab(
-    targetTab.id,
+    targetTab?.id,
     `RCC · ${marketplace.toUpperCase()} Sales Synced (${sales.length} scanned)`,
     data.message || `Imported ${data.importedCount || 0} new sales.`,
     "success"
@@ -3822,19 +4129,26 @@ async function runSaleWatchCycle({ background = true } = {}) {
       }
     }
 
-    // 3. Immediately poll queue & run any urgent delist jobs!
+    // 3. Immediately poll queue & dispatch any urgent delist jobs right away!
     const refreshed = await refreshJobsCache(true);
-    if (!config.autoPilot && Array.isArray(refreshed.jobs)) {
-      const pendingDelist = refreshed.jobs.find(
-        (j) =>
-          j.status === "pending" &&
-          j.action === "delist" &&
-          (j.marketplace === "poshmark" ||
-            j.marketplace === "mercari" ||
-            j.marketplace === "depop")
-      );
-      if (pendingDelist) {
-        await dispatchJobToTab(pendingDelist, { autoPilot: false });
+    const pendingDelists = Array.isArray(refreshed.jobs)
+      ? refreshed.jobs.filter(
+          (j) =>
+            j.status === "pending" &&
+            j.action === "delist" &&
+            (j.marketplace === "poshmark" ||
+              j.marketplace === "mercari" ||
+              j.marketplace === "depop" ||
+              j.marketplace === "facebook")
+        )
+      : [];
+    if (pendingDelists.length > 0) {
+      if (config.autoPilot) {
+        // Kick Auto-Pilot immediately instead of waiting for the next 2-min poll alarm!
+        runAutoPilotTick().catch(() => {});
+      } else {
+        // Interactive mode: dispatch the first urgent delist job right away (chaining handles the rest)
+        await dispatchJobToTab(pendingDelists[0], { autoPilot: false });
       }
     }
 
