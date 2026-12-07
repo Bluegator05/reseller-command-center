@@ -126,10 +126,11 @@
     return ["medium", "small", "under 1 lb", "under 12 oz"];
   }
 
-  function buildDepopDescription(payload) {
+  function buildDepopDescription(payload, fallbackSku = "") {
     const title = String(payload.mappedTitle || payload.title || "").trim();
     const rawDesc = String(payload.descriptionPlain || "").trim();
     const tags = Array.isArray(payload.tags) ? payload.tags : [];
+    const customSku = String(payload.sku || fallbackSku || "").trim();
 
     const parts = [];
     if (title) {
@@ -145,9 +146,14 @@
 
     let body = parts.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
 
-    // Append up to 5 clean hashtags if not already present
+    const needsSkuLine =
+      Boolean(customSku) &&
+      !body.toLowerCase().includes(customSku.toLowerCase());
+    const skuLine = needsSkuLine ? `SKU: ${customSku}` : "";
+
+    let hashLine = "";
     if (!/#[a-z0-9]{2,}/i.test(body) && tags.length > 0) {
-      const hashLine = tags
+      hashLine = tags
         .map((t) =>
           String(t || "")
             .toLowerCase()
@@ -158,9 +164,27 @@
         .slice(0, 5)
         .map((t) => `#${t}`)
         .join(" ");
-      if (hashLine && body.length + hashLine.length + 2 <= 1000) {
-        body = `${body}\n\n${hashLine}`;
+    }
+
+    // Reserve room for SKU line (and hashtags if they fit) BEFORE truncating body so SKU is never clipped
+    const footerParts = [skuLine, hashLine].filter(Boolean);
+    const fullFooter = footerParts.join("\n\n");
+    const skuOnlyFooter = skuLine;
+
+    if (fullFooter && body.length + fullFooter.length + 2 <= 1000) {
+      return `${body}\n\n${fullFooter}`.trim();
+    }
+
+    if (skuOnlyFooter) {
+      const maxBodyLen = Math.max(0, 1000 - skuOnlyFooter.length - 2);
+      if (body.length > maxBodyLen) {
+        body = maxBodyLen > 6 ? `${body.slice(0, maxBodyLen - 3).trim()}...` : "";
       }
+      let out = body ? `${body}\n\n${skuOnlyFooter}` : skuOnlyFooter;
+      if (hashLine && out.length + hashLine.length + 2 <= 1000) {
+        out = `${out}\n\n${hashLine}`;
+      }
+      return out.slice(0, 1000).trim();
     }
 
     if (body.length > 1000) {
@@ -1020,8 +1044,9 @@
           debugLog.push("Photos: file input not found or 0 imageUrls");
         }
 
-        // 2. Description (Depop has no separate title field — headline is first line of description)
-        const descText = buildDepopDescription(payload);
+        // 2. Description (Depop has no separate title field — headline is first line of description, Custom SKU appended cleanly)
+        const customSku = String(payload.sku || job.item_sku || "").trim();
+        const descText = buildDepopDescription(payload, customSku);
         const descEl = await waitForSelector(
           [
             'textarea[name="description"]',
@@ -1034,10 +1059,38 @@
         );
         if (descEl) {
           setNativeValue(descEl, descText);
-          debugLog.push(`Description filled (${descText.length} chars)`);
+          debugLog.push(`Description filled (${descText.length} chars${customSku ? `, SKU: ${customSku}` : ""})`);
           await sleep(300);
         } else {
           debugLog.push("Description textarea not found");
+        }
+
+        // 2.5 Native Depop SKU field (if present on /products/create — Depop supports up to 50 chars)
+        let depopNativeSkuInput = null;
+        if (customSku) {
+          const skuFound = findControlByLabel(
+            [/^(?:custom\s+|item\s+)?sku(?:\s*\(optional\))?$/i],
+            [
+              'input[name*="sku" i]',
+              'input[id*="sku" i]',
+              'input[data-testid*="sku" i]',
+              'input[placeholder*="sku" i]',
+              'input[aria-label*="sku" i]',
+            ]
+          );
+          if (skuFound?.triggerEl && skuFound.triggerEl.tagName === "INPUT" && !skuFound.triggerEl.disabled) {
+            depopNativeSkuInput = skuFound.triggerEl;
+            const depopSafeSku = customSku
+              .replace(/\//g, "-")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 50);
+            depopNativeSkuInput.scrollIntoView({ block: "center" });
+            await sleep(120);
+            setNativeValue(depopNativeSkuInput, depopSafeSku);
+            debugLog.push(`Native Depop SKU filled: "${depopSafeSku}"`);
+            await sleep(250);
+          }
         }
 
         // 3. Category: strict gender-enforced selection (never puts Women's items into Men/Menswear!)
@@ -1392,12 +1445,58 @@
         }
 
         // Check for visible validation errors if still on /products/create
-        const errEl = Array.from(
+        let errEl = Array.from(
           document.querySelectorAll('[role="alert"], [data-testid*="error" i], p[class*="error" i], span[class*="error" i]')
         ).find((el) => isVisible(el) && (el.textContent || "").trim().length >= 4);
-        const validationError =
+        let validationError =
           genderMismatchError ||
           (errEl ? (errEl.textContent || "").trim().slice(0, 140) : "");
+
+        // If Depop's native SKU field rejected special characters or a duplicate SKU, sanitize & retry once
+        // (the full exact Custom SKU is already preserved in the listing Description)
+        if (!genderMismatchError && depopNativeSkuInput && /\bsku\b/i.test(validationError)) {
+          const isDupSku = /already|unique|exist|used|duplicate/i.test(validationError);
+          let fallbackNativeSku = customSku
+            .replace(/[^a-zA-Z0-9-]+/g, "-")
+            .replace(/-+/g, "-")
+            .replace(/^-|-$/g, "");
+          if (isDupSku) {
+            const suf = `-${Date.now().toString(36).slice(-3).toUpperCase()}`;
+            fallbackNativeSku = `${fallbackNativeSku.slice(0, 50 - suf.length)}${suf}`;
+          } else {
+            fallbackNativeSku = fallbackNativeSku.slice(0, 50);
+          }
+          depopNativeSkuInput.scrollIntoView({ block: "center" });
+          await sleep(140);
+          setNativeValue(depopNativeSkuInput, fallbackNativeSku);
+          debugLog.push(`Native SKU retry with sanitized "${fallbackNativeSku}"`);
+          await sleep(400);
+          const retryPostBtn = Array.from(
+            document.querySelectorAll('button, [role="button"]')
+          ).find((el) => {
+            if (!isVisible(el) || el.disabled) return false;
+            const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+            return /^(?:post listing|post item|list item|post|publish)$/i.test(txt);
+          });
+          if (retryPostBtn) {
+            retryPostBtn.scrollIntoView({ block: "center" });
+            await sleep(160);
+            retryPostBtn.click();
+            for (let wait = 0; wait < 20; wait++) {
+              await sleep(500);
+              const pub = detectDepopPublished();
+              if (pub) {
+                await markPublishedNow(pub);
+                sendResponse({ ok: true });
+                return;
+              }
+            }
+          }
+          errEl = Array.from(
+            document.querySelectorAll('[role="alert"], [data-testid*="error" i], p[class*="error" i], span[class*="error" i]')
+          ).find((el) => isVisible(el) && (el.textContent || "").trim().length >= 4);
+          validationError = errEl ? (errEl.textContent || "").trim().slice(0, 140) : "";
+        }
 
         const confirmMsg = validationError
           ? `Depop needs a quick check before posting: ${validationError}`
