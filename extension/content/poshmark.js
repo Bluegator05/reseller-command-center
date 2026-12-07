@@ -1202,6 +1202,60 @@
           return;
         }
 
+        // Guard: detect Poshmark login redirect, CAPTCHA/bot check, or wrong page BEFORE trying to fill!
+        const curPath = (window.location.pathname || "").toLowerCase();
+        const bodySample = (document.body?.innerText || "").slice(0, 1200);
+        const hasPasswordForm = Boolean(document.querySelector('input[type="password"]'));
+        const isLoginPage =
+          curPath.includes("/login") ||
+          curPath.includes("/signup") ||
+          (hasPasswordForm && !curPath.includes("/create-listing"));
+        const isCaptchaPage =
+          /verify you are human|are you a robot|human verification|access denied|perimeterx/i.test(
+            bodySample
+          ) ||
+          Boolean(document.querySelector('#px-captcha, [id*="captcha" i], iframe[src*="captcha" i]'));
+
+        if (isLoginPage || isCaptchaPage) {
+          const reason = isLoginPage
+            ? "Poshmark login required — sign into poshmark.com in Chrome, then click Retry."
+            : "Poshmark CAPTCHA / human verification shown — complete the check in Chrome, then retry.";
+          await chrome.runtime.sendMessage({
+            type: "RCC_JOB_STATUS_UPDATE",
+            jobId: job.id,
+            status: "needs_user_confirm",
+            extra: { errorMessage: reason },
+          });
+          showRccHud({
+            title: isLoginPage ? "Poshmark Login Required" : "Poshmark Verification Required",
+            message: reason,
+            tone: "confirm",
+          });
+          sendResponse({ ok: false, error: reason });
+          return;
+        }
+
+        if (!curPath.includes("/create-listing")) {
+          // Give Vue SPA a brief moment in case it's still navigating
+          await sleep(1800);
+          if (!(window.location.pathname || "").toLowerCase().includes("/create-listing")) {
+            const pathErr = `Poshmark opened "${window.location.pathname || "/"}" instead of /create-listing — make sure you are signed into poshmark.com, then retry.`;
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "needs_user_confirm",
+              extra: { errorMessage: pathErr },
+            });
+            showRccHud({
+              title: "Poshmark Page Not Ready",
+              message: pathErr,
+              tone: "confirm",
+            });
+            sendResponse({ ok: false, error: pathErr });
+            return;
+          }
+        }
+
         showRccHud({
           title: `${isAutoPilot ? "Auto-Pilot · " : ""}Poshmark (${payload.sku || "SKU"})`,
           message: `Checking your Poshmark closet for duplicates before listing...`,
@@ -1255,14 +1309,14 @@
           tone: "info",
         });
 
-        // 1. Inject up to 16 full-res photos into Poshmark's multi-file input
+        // 1. Inject up to 16 full-res photos into Poshmark's multi-file input (wait up to 10s for Vue mount)
         const fileInput = await waitForSelector(
           [
             'input#img-file-input[type="file"]',
             'input[type="file"][multiple]',
             'input[type="file"]',
           ],
-          5000
+          10000
         );
         const uploadedCount = await injectImageBlobs(
           fileInput,

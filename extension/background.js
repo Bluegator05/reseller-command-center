@@ -475,8 +475,7 @@ async function acquireReusableWorkerTab(targetUrl, marketplace) {
 
   reusableWorkerTabIds.delete(primary.id);
   activeWorkerTabIds.add(primary.id);
-  const updated = await chrome.tabs.update(primary.id, { url: targetUrl, active: true });
-  return updated || primary;
+  return primary;
 }
 
 /**
@@ -524,7 +523,7 @@ async function dispatchJobToTab(job, options = {}) {
   if (tab?.id) activeWorkerTabIds.add(tab.id);
 
   // Wait for tab load with an 18s hard timeout so Auto-Pilot can never hang!
-  // When reusing a tab, wait for a fresh `loading -> complete` cycle (or min 1.2s) so we don't message the old page!
+  // Attach listener BEFORE navigating a reused tab so we NEVER miss the `loading -> complete` cycle!
   await new Promise((resolve) => {
     let settled = false;
     let sawLoading = !isReused;
@@ -534,7 +533,7 @@ async function dispatchJobToTab(job, options = {}) {
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       clearTimeout(timer);
-      setTimeout(resolve, 1500);
+      setTimeout(resolve, 1600);
     };
     const onUpdated = (tabId, changeInfo) => {
       if (tabId !== tab.id) return;
@@ -550,7 +549,9 @@ async function dispatchJobToTab(job, options = {}) {
     const timer = setTimeout(done, 18_000);
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
-    if (!isReused) {
+    if (isReused) {
+      chrome.tabs.update(tab.id, { url: targetUrl, active: true }).catch(() => done());
+    } else {
       chrome.tabs.get(tab.id).then((cur) => {
         if (cur?.status === "complete") done();
       }).catch(() => done());
