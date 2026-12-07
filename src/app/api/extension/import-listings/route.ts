@@ -1177,9 +1177,35 @@ export async function GET(request: Request) {
         !/^(?:create|new|drafts?|selling|sellinghub)$/i.test(x.externalListingId)
     );
 
+  // Infer the seller's Depop shop handle from stored slugs (e.g. "cb5starsales-nike-tee-a1b2" -> "cb5starsales")
+  // so background Sale Watch on any Mac Mini works immediately even with 0 Depop tabs open!
+  let inferredShopHandle: string | null = null;
+  if (marketplace === "depop" && activeListings.length > 0) {
+    const prefixCounts = new Map<string, number>();
+    for (const item of activeListings) {
+      const m = item.externalListingId.match(/^([a-z0-9._-]{2,35})-/i);
+      if (m?.[1]) {
+        const p = m[1].toLowerCase();
+        prefixCounts.set(p, (prefixCounts.get(p) || 0) + 1);
+      }
+    }
+    let topPrefix: string | null = null;
+    let topCount = 0;
+    for (const [prefix, cnt] of prefixCounts.entries()) {
+      if (cnt > topCount) {
+        topCount = cnt;
+        topPrefix = prefix;
+      }
+    }
+    if (topPrefix && (topCount >= 2 || activeListings.length === 1)) {
+      inferredShopHandle = topPrefix;
+    }
+  }
+
   return NextResponse.json({
     marketplace,
     count: activeListings.length,
+    inferredShopHandle,
     activeListings,
   });
 }

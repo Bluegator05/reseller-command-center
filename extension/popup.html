@@ -138,11 +138,20 @@
           </span>
         </label>
         <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:8px;padding-top:8px;border-top:1px solid #ecece6;">
+          <input id="cfg-autosalewatch" type="checkbox" style="margin-top:2px;" />
+          <span>
+            <strong style="display:block;font-size:11px;color:#0f766e;">24/7 Auto Sale Watch &amp; Auto-Delist (Every 10m)</strong>
+            <span style="display:block;color:#5c606b;font-size:10px;line-height:1.35;margin-top:1px;">
+              Automatically checks eBay, Poshmark, Mercari, Depop &amp; Etsy every 10 minutes in background tabs and delists sold items everywhere — zero manual clicking!
+            </span>
+          </span>
+        </label>
+        <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:8px;padding-top:8px;border-top:1px solid #ecece6;">
           <input id="cfg-autosync" type="checkbox" style="margin-top:2px;" />
           <span>
-            <strong style="display:block;font-size:11px;color:#14151a;">Auto-Sync Active Listings (eBay 1h · Posh/Mercari/Depop 3h)</strong>
+            <strong style="display:block;font-size:11px;color:#14151a;">Auto-Sync Active Listings (eBay 2h · Posh/Mercari/Depop 4h)</strong>
             <span style="display:block;color:#5c606b;font-size:10px;line-height:1.35;margin-top:1px;">
-              Refreshes eBay via API every hour and scans Poshmark, Mercari &amp; Depop quietly in background tabs every 3 hours (Facebook stays manual).
+              Refreshes eBay via API and scans Poshmark, Mercari &amp; Depop quietly in background tabs (Facebook stays manual).
             </span>
           </span>
         </label>
@@ -162,7 +171,7 @@
     <div class="card">
       <div class="card-head">
         <span>Sync Active Marketplace Listings</span>
-        <span style="color:#0f766e;font-weight:700;">v1.1.26</span>
+        <span style="color:#0f766e;font-weight:700;">v1.1.41</span>
       </div>
       <div class="card-body">
         <div id="autosync-meta" style="color:#0f766e;font-size:10.5px;font-weight:600;margin-bottom:7px;display:none;"></div>
@@ -183,11 +192,12 @@
     <div class="card">
       <div class="card-head">
         <span>Sales Sync &amp; Auto-Delist Protection</span>
-        <span style="color:#0f766e;font-weight:700;">24/7 Ready</span>
+        <span id="salewatch-badge" style="color:#0f766e;font-weight:700;">Auto Every 10m</span>
       </div>
       <div class="card-body">
+        <div id="salewatch-meta" style="display:none;margin-bottom:7px;padding:6px 8px;border-radius:6px;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;font-size:10.5px;line-height:1.35;"></div>
         <div style="color:#5c606b;font-size:11px;line-height:1.45;margin-bottom:8px;">
-          <strong>Auto-Pilot ON (Mac Mini):</strong> Checks eBay, Poshmark, Mercari, Depop &amp; Etsy every 10 min &amp; auto-delists sold items everywhere. Run anytime on demand:
+          <strong>Automatic every 10 min:</strong> Watches eBay, Poshmark, Mercari, Depop &amp; Etsy in the background &amp; auto-delists sold items everywhere. Run anytime on demand:
         </div>
         <button id="btn-check-new-sales" class="btn btn-primary" type="button" style="width:100%;margin-bottom:8px;">
           Check New Sales &amp; Auto-Delist Now

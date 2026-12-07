@@ -13,6 +13,9 @@ const bridgeFieldsEl = document.getElementById("bridge-fields");
 const supabaseFieldsEl = document.getElementById("supabase-fields");
 const autoPilotEl = document.getElementById("cfg-autopilot");
 const autoPilotBadgeEl = document.getElementById("autopilot-badge");
+const autoSaleWatchEl = document.getElementById("cfg-autosalewatch");
+const saleWatchMetaEl = document.getElementById("salewatch-meta");
+const saleWatchBadgeEl = document.getElementById("salewatch-badge");
 const autoSyncEl = document.getElementById("cfg-autosync");
 const autoSyncMetaEl = document.getElementById("autosync-meta");
 const btnSyncAllMkts = document.getElementById("btn-sync-all-mkts");
@@ -41,8 +44,21 @@ if (autoPilotEl) {
       type: "RCC_SAVE_CONFIG",
       config: {
         autoPilot: enabled,
+        autoSaleWatch: autoSaleWatchEl ? Boolean(autoSaleWatchEl.checked) : true,
         autoPilotSaveDraft: true,
         autoSyncMarketplaces: autoSyncEl ? Boolean(autoSyncEl.checked) : true,
+      },
+    });
+    await loadState();
+  });
+}
+
+if (autoSaleWatchEl) {
+  autoSaleWatchEl.addEventListener("change", async () => {
+    await chrome.runtime.sendMessage({
+      type: "RCC_SAVE_CONFIG",
+      config: {
+        autoSaleWatch: Boolean(autoSaleWatchEl.checked),
       },
     });
     await loadState();
@@ -274,6 +290,16 @@ async function loadState() {
   if (autoPilotEl) {
     autoPilotEl.checked = Boolean(res.config.autoPilot);
   }
+  const saleWatchActive = Boolean(
+    res.config.autoPilot || res.config.autoSaleWatch !== false
+  );
+  if (autoSaleWatchEl) {
+    autoSaleWatchEl.checked = saleWatchActive;
+  }
+  if (saleWatchBadgeEl) {
+    saleWatchBadgeEl.textContent = saleWatchActive ? "Auto Every 10m ON" : "Manual Only";
+    saleWatchBadgeEl.style.color = saleWatchActive ? "#0f766e" : "#9a3412";
+  }
   if (autoSyncEl) {
     autoSyncEl.checked = res.config.autoSyncMarketplaces !== false;
   }
@@ -287,6 +313,26 @@ async function loadState() {
     });
     autoSyncMetaEl.style.display = "block";
     autoSyncMetaEl.textContent = `Last sync ${t} · ${res.lastMarketplaceSync.summary || "Done"}`;
+  }
+
+  if (saleWatchMetaEl && res.lastSaleWatch?.at) {
+    const t = new Date(res.lastSaleWatch.at).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const errs = Array.isArray(res.lastSaleWatch.errors) ? res.lastSaleWatch.errors : [];
+    saleWatchMetaEl.style.display = "block";
+    if (errs.length > 0) {
+      saleWatchMetaEl.style.background = "#fffbeb";
+      saleWatchMetaEl.style.borderColor = "#fde68a";
+      saleWatchMetaEl.style.color = "#92400e";
+      saleWatchMetaEl.textContent = `Last auto-check ${t} · ${res.lastSaleWatch.message} (Warnings: ${errs.join("; ")})`;
+    } else {
+      saleWatchMetaEl.style.background = "#f0fdf4";
+      saleWatchMetaEl.style.borderColor = "#bbf7d0";
+      saleWatchMetaEl.style.color = "#166534";
+      saleWatchMetaEl.textContent = `Last auto-check ${t} · ${res.lastSaleWatch.message}`;
+    }
   }
 
   if (
@@ -331,6 +377,7 @@ document.getElementById("btn-save-cfg").addEventListener("click", async () => {
       supabaseUrl: sbUrlEl.value.trim(),
       supabaseAnonKey: sbKeyEl.value.trim(),
       autoPilot: Boolean(autoPilotEl?.checked),
+      autoSaleWatch: autoSaleWatchEl ? Boolean(autoSaleWatchEl.checked) : true,
       autoPilotSaveDraft: true,
       autoSyncMarketplaces: autoSyncEl ? Boolean(autoSyncEl.checked) : true,
     },

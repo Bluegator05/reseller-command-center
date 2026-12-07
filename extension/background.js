@@ -29,6 +29,7 @@ const DEFAULT_CONFIG = {
   autoPoll: true,
   pollIntervalMinutes: 2,
   autoPilot: false, // Turn ON on Mac Mini only; keep OFF on iMac / MacBook Air
+  autoSaleWatch: true, // Runs 24/7 every 10 min (first check 1 min after reload) to catch eBay/Posh/Mercari/Depop/Etsy sales & auto-delist!
   autoPilotSaveDraft: true, // Auto-click Save Draft on Poshmark & Mercari so drafts appear on iPhone
   autoSyncMarketplaces: true, // Auto-sync eBay (2h) + Poshmark/Mercari/Depop (4h) while Auto-Pilot is ON (FB stays manual)
   poshmarkClosetUrl: "", // Auto-detected from logged-in Poshmark session on Mac Mini
@@ -69,13 +70,16 @@ async function configureAlarm(config) {
       periodInMinutes: 10,
     });
   }
+  // 24/7 Anti-Double-Sell Sale Watcher: runs 1 min after startup/reload, then every 10 min automatically!
+  if (config.autoPilot || config.autoSaleWatch !== false) {
+    chrome.alarms.create(SALE_WATCH_ALARM_NAME, {
+      delayInMinutes: 1,
+      periodInMinutes: 10,
+    });
+  }
   // When Mac Mini Auto-Pilot is ON:
-  // - Check eBay, Poshmark, Mercari & Depop for new sales every 15 minutes
   // - Auto-sync active eBay listings every 2 hours (API) and Poshmark/Mercari/Depop every 4 hours (background tabs)
   if (config.autoPilot) {
-    chrome.alarms.create(SALE_WATCH_ALARM_NAME, {
-      periodInMinutes: 15,
-    });
     if (config.autoSyncMarketplaces !== false) {
       chrome.alarms.create(EBAY_SYNC_ALARM_NAME, {
         periodInMinutes: 120,
@@ -4021,6 +4025,7 @@ async function importMarketplaceSales(marketplace, options = {}) {
     // Pull currently active Depop slugs from Command Center so Layer 3 can directly verify
     // any active Depop listing that disappeared from the active shop grid via JSON-LD OutOfStock!
     let knownActiveDepop = [];
+    let inferredHandleFromServer = null;
     try {
       const cfg = await getConfig();
       const apiBase = (
@@ -4038,13 +4043,21 @@ async function importMarketplaceSales(marketplace, options = {}) {
         if (Array.isArray(activeJson?.activeListings)) {
           knownActiveDepop = activeJson.activeListings;
         }
+        if (typeof activeJson?.inferredShopHandle === "string" && activeJson.inferredShopHandle.trim()) {
+          inferredHandleFromServer = activeJson.inferredShopHandle.trim().toLowerCase();
+        }
       }
     } catch {
       // Layer 1 & Layer 2 still run even if active list fetch fails
     }
 
     const depopHandle =
-      extractDepopHandleFromUrl(activeTab?.url || "") || (await resolveDepopShopHandle());
+      extractDepopHandleFromUrl(activeTab?.url || "") ||
+      (await resolveDepopShopHandle()) ||
+      inferredHandleFromServer;
+    if (depopHandle && inferredHandleFromServer === depopHandle) {
+      await saveConfig({ depopShopUrl: `https://www.depop.com/${depopHandle}/` }).catch(() => {});
+    }
 
     if (
       !background &&
@@ -4372,13 +4385,27 @@ async function runSaleWatchCycle({ background = true } = {}) {
       summary.mercariNew +
       summary.depopNew +
       summary.etsyNew;
+    const finalMessage =
+      totalNew > 0 || summary.delistsTriggered > 0
+        ? `Found ${totalNew} new sale${totalNew === 1 ? "" : "s"} (eBay ${summary.ebayNew}, Posh ${summary.poshmarkNew}, Mercari ${summary.mercariNew}, Depop ${summary.depopNew}, Etsy ${summary.etsyNew}) · ${summary.delistsTriggered} auto-delist${summary.delistsTriggered === 1 ? "" : "s"} triggered!`
+        : `Checked eBay, Poshmark, Mercari, Depop & Etsy — no new sales to delist right now.`;
+
+    await chrome.storage.local
+      .set({
+        rccLastSaleWatch: {
+          at: new Date().toISOString(),
+          message: finalMessage,
+          errors: summary.errors.slice(0, 5),
+          totalNew,
+          delistsTriggered: summary.delistsTriggered,
+        },
+      })
+      .catch(() => {});
+
     return {
       ok: true,
       ...summary,
-      message:
-        totalNew > 0 || summary.delistsTriggered > 0
-          ? `Found ${totalNew} new sale${totalNew === 1 ? "" : "s"} (eBay ${summary.ebayNew}, Posh ${summary.poshmarkNew}, Mercari ${summary.mercariNew}, Depop ${summary.depopNew}, Etsy ${summary.etsyNew}) · ${summary.delistsTriggered} auto-delist${summary.delistsTriggered === 1 ? "" : "s"} triggered!`
-          : `Checked eBay, Poshmark, Mercari, Depop & Etsy — no new sales to delist right now.`,
+      message: finalMessage,
     };
   } finally {
     saleWatchBusy = false;
@@ -4442,7 +4469,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     refreshJobsCache(true);
   } else if (alarm.name === SALE_WATCH_ALARM_NAME) {
     getConfig().then((cfg) => {
-      if (cfg.autoPilot) {
+      if (cfg.autoPilot || cfg.autoSaleWatch !== false) {
         runSaleWatchCycle({ background: true });
       }
     });
@@ -4995,6 +5022,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             "rccLastPollAt",
             "rccLastError",
             "rccLastMarketplaceSync",
+            "rccLastSaleWatch",
           ]);
           sendResponse({
             ok: true,
@@ -5003,6 +5031,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             lastPollAt: stored.rccLastPollAt || null,
             lastError: stored.rccLastError || null,
             lastMarketplaceSync: stored.rccLastMarketplaceSync || null,
+            lastSaleWatch: stored.rccLastSaleWatch || null,
           });
           break;
         }
