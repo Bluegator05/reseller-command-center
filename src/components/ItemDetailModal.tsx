@@ -276,8 +276,15 @@ function ItemDetailModalInner({
   const [taxCategory, setTaxCategory] = useState(
     row.tax_category ?? "inventory_cogs"
   );
-  const [weightOz, setWeightOz] = useState(
-    row.weight_oz != null ? String(row.weight_oz) : ""
+  const [weightLbs, setWeightLbs] = useState(
+    row.weight_oz != null && Number(row.weight_oz) >= 0
+      ? String(Math.floor(Number(row.weight_oz) / 16))
+      : ""
+  );
+  const [weightOzPart, setWeightOzPart] = useState(
+    row.weight_oz != null && Number(row.weight_oz) >= 0
+      ? String(Math.round((Number(row.weight_oz) % 16) * 10) / 10)
+      : ""
   );
   const [lengthIn, setLengthIn] = useState(
     row.length_in != null ? String(row.length_in) : ""
@@ -293,16 +300,23 @@ function ItemDetailModalInner({
   const [isSaving, setIsSaving] = useState(false);
   const [mountNow] = useState(() => Date.now());
 
+  const totalWeightOz = useMemo(() => {
+    if (!weightLbs.trim() && !weightOzPart.trim()) return null;
+    const lbs = Math.max(0, Number(weightLbs) || 0);
+    const oz = Math.max(0, Number(weightOzPart) || 0);
+    return Math.round((lbs * 16 + oz) * 10) / 10;
+  }, [weightLbs, weightOzPart]);
+
   const shippingEstimate = useMemo(
     () =>
       estimateShippingRates({
-        weightOz: Number(weightOz) || 12,
+        weightOz: totalWeightOz || 12,
         lengthIn: Number(lengthIn) || 0,
         widthIn: Number(widthIn) || 0,
         heightIn: Number(heightIn) || 0,
         isMediaEligible,
       }),
-    [weightOz, lengthIn, widthIn, heightIn, isMediaEligible]
+    [totalWeightOz, lengthIn, widthIn, heightIn, isMediaEligible]
   );
 
   const liveCalc = useMemo(() => {
@@ -491,7 +505,7 @@ function ItemDetailModalInner({
         payment_method: paymentMethod || null,
         receipt_ref: receiptRef.trim() || null,
         tax_category: taxCategory,
-        weight_oz: weightOz.trim() ? Number(weightOz) : null,
+        weight_oz: totalWeightOz,
         length_in: lengthIn.trim() ? Number(lengthIn) : null,
         width_in: widthIn.trim() ? Number(widthIn) : null,
         height_in: heightIn.trim() ? Number(heightIn) : null,
@@ -1556,16 +1570,32 @@ function ItemDetailModalInner({
                 <span>Shipping Specs &amp; Reseller Notes</span>
               </div>
 
-              <div className="grid grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-[#5F666D] mb-1">
+                    Weight (lbs)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    placeholder="0"
+                    value={weightLbs}
+                    onChange={(e) => setWeightLbs(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-[#DCE1DE]"
+                  />
+                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-[#5F666D] mb-1">
                     Weight (oz)
                   </label>
                   <input
                     type="number"
+                    min="0"
                     step="0.1"
-                    value={weightOz}
-                    onChange={(e) => setWeightOz(e.target.value)}
+                    placeholder="0"
+                    value={weightOzPart}
+                    onChange={(e) => setWeightOzPart(e.target.value)}
                     className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-[#DCE1DE]"
                   />
                 </div>
