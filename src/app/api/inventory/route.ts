@@ -1195,6 +1195,84 @@ export async function PATCH(request: Request) {
         };
       }
 
+      if (requestedSku) {
+        const { data: conflictRow } = await supabase
+          .from("inventory_items")
+          .select("id, sku, title, status")
+          .eq("sku", requestedSku)
+          .neq("id", body.itemId)
+          .maybeSingle();
+
+        if (conflictRow?.id) {
+          const { count: activeListingCount } = await supabase
+            .from("marketplace_listings")
+            .select("id", { count: "exact", head: true })
+            .eq("item_id", conflictRow.id)
+            .eq("status", "active");
+
+          const liveCount = activeListingCount ?? 0;
+          const conflictStatus = String(conflictRow.status || "unknown");
+          const isDeadGhostRow =
+            liveCount === 0 &&
+            conflictStatus !== "active" &&
+            conflictStatus !== "sold" &&
+            conflictStatus !== "draft";
+
+          if (!body.forceReclaimDuplicateSku && !isDeadGhostRow) {
+            const statusLabel =
+              conflictStatus === "sold"
+                ? "Sold"
+                : conflictStatus === "active"
+                  ? "Active Inventory"
+                  : conflictStatus === "draft"
+                    ? "Draft Backlog"
+                    : conflictStatus;
+            return NextResponse.json(
+              {
+                error: `SKU "${requestedSku}" is already assigned to "${conflictRow.title}" (${statusLabel}). Pick a different SKU or click Reclaim SKU to archive the old item's SKU.`,
+                skuConflict: {
+                  itemId: conflictRow.id,
+                  sku: conflictRow.sku,
+                  title: conflictRow.title,
+                  status: conflictStatus,
+                  activeListingCount: liveCount,
+                },
+              },
+              { status: 409 }
+            );
+          }
+
+          // Safely rename the conflicting row's SKU so no historical COGS/sales data is lost
+          const shortId = String(conflictRow.id).replace(/[^a-z0-9]/gi, "").slice(0, 4).toLowerCase() || "old";
+          const suffix = `-OLD-${shortId}`;
+          let archivedSku = `${String(conflictRow.sku).slice(0, Math.max(1, 50 - suffix.length))}${suffix}`;
+          const { data: suffixCollision } = await supabase
+            .from("inventory_items")
+            .select("id")
+            .eq("sku", archivedSku)
+            .maybeSingle();
+          if (suffixCollision) {
+            const rand = Math.random().toString(36).slice(2, 6);
+            const randSuffix = `-OLD-${rand}`;
+            archivedSku = `${String(conflictRow.sku).slice(0, Math.max(1, 50 - randSuffix.length))}${randSuffix}`;
+          }
+
+          const { error: renameErr } = await supabase
+            .from("inventory_items")
+            .update({ sku: archivedSku, updated_at: new Date().toISOString() })
+            .eq("id", conflictRow.id);
+
+          if (renameErr) {
+            return NextResponse.json(
+              {
+                error: `Could not free SKU "${requestedSku}" from "${conflictRow.title}": ${renameErr.message}`,
+              },
+              { status: 400 }
+            );
+          }
+        }
+      }
+
       const { data, error } = await supabase
         .from("inventory_items")
         .update(updates)

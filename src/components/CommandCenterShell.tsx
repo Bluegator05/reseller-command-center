@@ -2274,6 +2274,13 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           });
           const payload = (await res.json()) as {
             error?: string;
+            skuConflict?: {
+              itemId: string;
+              sku: string;
+              title: string;
+              status: string;
+              activeListingCount: number;
+            };
             ebaySkuSync?: {
               attempted: boolean;
               synced: boolean;
@@ -2293,6 +2300,15 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               warning?: string;
             };
           };
+          if (res.status === 409 && payload.skuConflict) {
+            pushToast(
+              "info",
+              "SKU Already Assigned",
+              payload.error ||
+                `SKU "${payload.skuConflict.sku}" is already used by "${payload.skuConflict.title}".`
+            );
+            return { skuConflict: payload.skuConflict };
+          }
           if (!res.ok) {
             pushToast(
               "error",

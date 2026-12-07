@@ -161,6 +161,15 @@ export interface ItemDetailUpdateRequest {
   quantity_available?: number;
   forceSyncSkuToEbay?: boolean;
   forceSyncQtyToEbay?: boolean;
+  forceReclaimDuplicateSku?: boolean;
+}
+
+export interface SkuConflictInfo {
+  itemId: string;
+  sku: string;
+  title: string;
+  status: string;
+  activeListingCount: number;
 }
 
 export interface MarketplaceAccount {

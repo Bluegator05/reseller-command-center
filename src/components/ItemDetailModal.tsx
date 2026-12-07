@@ -34,6 +34,7 @@ import type {
   ItemActivityEvent,
   ItemDetailUpdateRequest,
   MarketplaceType,
+  SkuConflictInfo,
   StaleRadarRow,
 } from "@/lib/types";
 
@@ -67,6 +68,7 @@ interface ItemDetailModalProps {
   ) => Promise<{
     ebaySkuSync?: EbaySkuSyncResult;
     ebayQtySync?: EbayQtySyncResult;
+    skuConflict?: SkuConflictInfo;
   } | void>;
   onDispose?: (
     itemId: string,
@@ -199,6 +201,7 @@ function ItemDetailModalInner({
   ) => Promise<{
     ebaySkuSync?: EbaySkuSyncResult;
     ebayQtySync?: EbayQtySyncResult;
+    skuConflict?: SkuConflictInfo;
   } | void>;
   onDispose?: (
     itemId: string,
@@ -225,6 +228,10 @@ function ItemDetailModalInner({
   const [isPushingEbayQty, setIsPushingEbayQty] = useState(false);
   const [ebayQtySyncFeedback, setEbayQtySyncFeedback] =
     useState<EbayQtySyncResult | null>(null);
+  const [skuConflict, setSkuConflict] = useState<{
+    info: SkuConflictInfo;
+    source: "save" | "push";
+  } | null>(null);
   const [assignBulkBuyId, setAssignBulkBuyId] = useState(
     row.bulk_buy_id ?? ""
   );
@@ -384,17 +391,23 @@ function ItemDetailModalInner({
     };
   }, [binLocation, sku]);
 
-  const handlePushSkuToEbay = async () => {
+  const handlePushSkuToEbay = async (forceReclaimDuplicateSku = false) => {
     const cleanSku = sku.trim() || row.sku;
     setIsPushingEbaySku(true);
     setEbaySkuSyncFeedback(null);
+    setSkuConflict(null);
     try {
       const res = await onSave({
         itemId: row.item_id,
         sku: cleanSku,
         bin_location: binLocation.trim() || null,
         forceSyncSkuToEbay: true,
+        forceReclaimDuplicateSku,
       });
+      if (res?.skuConflict) {
+        setSkuConflict({ info: res.skuConflict, source: "push" });
+        return;
+      }
       if (res?.ebaySkuSync) {
         setEbaySkuSyncFeedback(res.ebaySkuSync);
       }
@@ -422,9 +435,9 @@ function ItemDetailModalInner({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveFormDetails = async (forceReclaimDuplicateSku = false) => {
     setIsSaving(true);
+    setSkuConflict(null);
     try {
       const cleanSku = sku.trim() || row.sku;
       const parsedQty = Math.min(
@@ -432,7 +445,7 @@ function ItemDetailModalInner({
         Math.max(1, Math.floor(Number(quantityAvailable) || row.quantity_available || 1))
       );
       const initialQty = Math.max(1, row.quantity_available || 1);
-      await onSave({
+      const res = await onSave({
         itemId: row.item_id,
         title: title.trim() || row.title,
         sku: cleanSku,
@@ -461,11 +474,21 @@ function ItemDetailModalInner({
         forceSyncQtyToEbay: Boolean(
           row.external_listing_id && parsedQty !== initialQty
         ),
+        forceReclaimDuplicateSku,
       });
+      if (res?.skuConflict) {
+        setSkuConflict({ info: res.skuConflict, source: "save" });
+        return;
+      }
       onClose();
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveFormDetails(false);
   };
 
   const linkedBulkBuy = useMemo(
@@ -1007,7 +1030,7 @@ function ItemDetailModalInner({
                       <button
                         type="button"
                         disabled={isPushingEbaySku || isPushingEbayQty || isSaving}
-                        onClick={handlePushSkuToEbay}
+                        onClick={() => handlePushSkuToEbay(false)}
                         title="Save this Custom SKU and push it directly to the live eBay listing"
                         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#F0FDFA] text-[#0F766E] border border-[#99F6E4] hover:bg-[#CCFBF1] disabled:opacity-50 transition cursor-pointer"
                       >
@@ -1027,10 +1050,52 @@ function ItemDetailModalInner({
                     onChange={(e) => {
                       setSku(e.target.value);
                       if (ebaySkuSyncFeedback) setEbaySkuSyncFeedback(null);
+                      if (skuConflict) setSkuConflict(null);
                     }}
                     placeholder="e.g. CAM-OLY-01"
                     className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-[#DCE1DE] bg-white text-[#171A1D] focus:outline-none focus:border-[#0F766E]"
                   />
+                  {skuConflict && (
+                    <div className="mt-1.5 p-2.5 rounded-lg bg-[#FFFBEB] border border-[#F59E0B]/40 text-[11px] text-[#92400E] space-y-1.5">
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0 mt-0.5" />
+                        <div className="leading-snug">
+                          <span className="font-semibold">SKU already in use</span> by{" "}
+                          <span className="font-semibold text-[#171A1D]">
+                            &ldquo;{skuConflict.info.title}&rdquo;
+                          </span>{" "}
+                          <span className="inline-block px-1.5 py-0.2 rounded bg-[#FEF3C7] border border-[#FDE68A] text-[10px] font-semibold uppercase">
+                            {skuConflict.info.status}
+                          </span>
+                          .
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={isSaving || isPushingEbaySku}
+                          onClick={() =>
+                            skuConflict.source === "push"
+                              ? handlePushSkuToEbay(true)
+                              : saveFormDetails(true)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#D97706] hover:bg-[#B45309] text-white text-[10px] font-semibold disabled:opacity-50 transition cursor-pointer"
+                        >
+                          {isSaving || isPushingEbaySku ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3 h-3" />
+                          )}
+                          {skuConflict.source === "push"
+                            ? "Reclaim SKU & Push to eBay"
+                            : "Reclaim SKU & Save"}
+                        </button>
+                        <span className="text-[10px] text-[#78350F]">
+                          Safely suffixes old item&apos;s SKU with <code>-OLD</code>
+                        </span>
+                      </div>
+                    </div>
+                  )}
                   {shelfMismatch && (
                     <button
                       type="button"
