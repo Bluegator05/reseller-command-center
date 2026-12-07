@@ -542,11 +542,41 @@ export async function mapItemForMarketplace(params: {
       parts: [{ text: prompt }],
     });
 
+    let resolvedDepartment =
+      parsed.department !== undefined
+        ? parsed.department
+        : heuristic.structuredCategory.department;
+
+    // Deterministic gender guard: never let Gemini put an explicit Women's item in Menswear/Men (or vice versa)
+    const explicitGenderHay = `${params.item.title} ${params.item.category_hint ?? ""} ${
+      params.item.item_specifics?.Department?.[0] ?? ""
+    } ${params.item.item_specifics?.Gender?.[0] ?? ""}`.toLowerCase();
+    const explicitWomen =
+      /\b(women|womens|woman|ladies|lady|female|wmns|wmn|misses|juniors|maternity|petite|dress|blouse|skirt|tunic|cardigan|leggings|romper|jumpsuit|bodysuit|camisole|bralette|bra|bikini|handbag|purse|heels|wedges)\b/.test(
+        explicitGenderHay
+      );
+    const explicitKids = /\b(kids|youth|toddler|baby|boys|girls|infant)\b/.test(
+      explicitGenderHay
+    );
+    const explicitMen =
+      !explicitWomen &&
+      !explicitKids &&
+      /\b(men|mens|menswear|male)\b/.test(explicitGenderHay);
+
+    if (target === "depop") {
+      if (explicitWomen) resolvedDepartment = "Womenswear";
+      else if (explicitKids) resolvedDepartment = "Kids";
+      else if (explicitMen) resolvedDepartment = "Menswear";
+    } else if (target === "poshmark" || target === "mercari") {
+      if (explicitWomen && /\bmen\b/i.test(String(resolvedDepartment || ""))) {
+        resolvedDepartment = "Women";
+      } else if (explicitMen && /\bwomen\b/i.test(String(resolvedDepartment || ""))) {
+        resolvedDepartment = "Men";
+      }
+    }
+
     const structuredCategory: StructuredCategoryMapping = {
-      department:
-        parsed.department !== undefined
-          ? parsed.department
-          : heuristic.structuredCategory.department,
+      department: resolvedDepartment,
       category: parsed.category?.trim() || heuristic.structuredCategory.category,
       subcategory:
         parsed.subcategory !== undefined

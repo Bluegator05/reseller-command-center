@@ -292,16 +292,19 @@
     return results;
   }
 
-  function matchOptionElement(opts, candidates) {
+  function matchOptionElement(opts, candidates, rejectOption = null) {
+    const allowed = typeof rejectOption === "function"
+      ? opts.filter((o) => !rejectOption(o))
+      : opts;
     for (const want of candidates) {
       const wantNorm = norm(want);
       if (!wantNorm) continue;
       // Prefer exact match, then startsWith (handles Depop condition options with subtitle like "Used - Good Minor signs of wear"), then contains
-      const exact = opts.find((o) => norm(o.textContent) === wantNorm);
+      const exact = allowed.find((o) => norm(o.textContent) === wantNorm);
       if (exact) return exact;
-      const starts = opts.find((o) => norm(o.textContent).startsWith(wantNorm));
+      const starts = allowed.find((o) => norm(o.textContent).startsWith(wantNorm));
       if (starts) return starts;
-      const contains = opts.find((o) => norm(o.textContent).includes(wantNorm));
+      const contains = allowed.find((o) => norm(o.textContent).includes(wantNorm));
       if (contains) return contains;
     }
     return null;
@@ -314,6 +317,7 @@
       candidates: rawCandidates = [],
       allowTypeFilter = false,
       skipIfFilled = false,
+      rejectOption = null,
       fieldLabel = "Field",
     } = opts;
     const { sleep, setNativeValue } = helpers;
@@ -340,7 +344,9 @@
 
     // Native <select>
     if (triggerEl.tagName === "SELECT") {
-      const options = Array.from(triggerEl.options);
+      const options = Array.from(triggerEl.options).filter((o) =>
+        typeof rejectOption === "function" ? !rejectOption(o) : true
+      );
       for (const want of candidates) {
         const wantNorm = norm(want);
         const opt =
@@ -379,15 +385,15 @@
     }
 
     // 2. Try matching from already-open menu options
-    let hit = matchOptionElement(menuOpts, candidates);
+    let hit = matchOptionElement(menuOpts, candidates, rejectOption);
 
     // 3. Only if nothing matched AND field supports search filtering (Brand / Category), type to filter
     if (!hit && allowTypeFilter && triggerEl.tagName === "INPUT" && !triggerEl.readOnly) {
-      for (const query of candidates.slice(0, 3)) {
+      for (const query of candidates.slice(0, 4)) {
         setNativeValue(triggerEl, query);
         await sleep(550);
         menuOpts = collectOpenMenuOptions(triggerEl);
-        hit = matchOptionElement(menuOpts, [query, ...candidates]);
+        hit = matchOptionElement(menuOpts, [query, ...candidates], rejectOption);
         if (hit) break;
       }
     }
@@ -413,21 +419,72 @@
   }
 
   /**
+   * Deterministically classifies target Depop gender ("women" | "men" | "kids" | "")
+   * so Women's clothes can NEVER be placed into Men / Menswear.
+   */
+  function detectTargetDepopGender(payload) {
+    const sc = payload.structuredCategory || {};
+    const deptNorm = norm(sc.department || "");
+    const catPathNorm = norm(payload.categoryPath || "");
+    const titleNorm = norm(payload.mappedTitle || payload.title || "");
+    const descHeadNorm = norm(String(payload.descriptionPlain || "").slice(0, 220));
+    const primaryHay = `${deptNorm} ${catPathNorm} ${titleNorm}`;
+    const fullHay = `${primaryHay} ${descHeadNorm}`;
+
+    const isWomenSignal = (txt) =>
+      /\b(women|womens|woman|womenswear|ladies|lady|female|wmns|wmn|misses|juniors|maternity|petite|dress|blouse|skirt|tunic|cardigan|leggings|romper|jumpsuit|bodysuit|camisole|bralette|bra|bikini|peplum|bell sleeve|wrap top|handbag|purse|tote|crossbody|clutch|heels|wedges|pumps)\b/.test(
+        txt
+      );
+    const isKidsSignal = (txt) =>
+      /\b(kid|kids|youth|toddler|baby|boys|girls|infant)\b/.test(txt);
+    const isMenSignal = (txt) =>
+      /\b(men|mens|menswear|male)\b/.test(txt);
+
+    // Explicit Women's signals always win over ambiguous AI guesses
+    if (isWomenSignal(primaryHay) || isWomenSignal(descHeadNorm)) return "women";
+    if (isKidsSignal(primaryHay)) return "kids";
+    if (isMenSignal(primaryHay)) return "men";
+    if (isKidsSignal(fullHay)) return "kids";
+    if (isMenSignal(fullHay)) return "men";
+    return "";
+  }
+
+  function isTextGenderMatch(rawText, gender) {
+    const t = norm(rawText || "");
+    const hasWomen = /\b(women|womens|womenswear)\b/.test(t);
+    const hasKids = /\b(kids|youth)\b/.test(t);
+    const hasMen = /\b(men|mens|menswear)\b/.test(t) && !hasWomen;
+    if (gender === "women") return hasWomen;
+    if (gender === "men") return hasMen;
+    if (gender === "kids") return hasKids;
+    return true;
+  }
+
+  function isOptionWrongGender(rawText, targetGender) {
+    if (!targetGender) return false;
+    const t = norm(rawText || "");
+    const hasWomen = /\b(women|womens|womenswear)\b/.test(t);
+    const hasKids = /\b(kids|youth)\b/.test(t);
+    const hasMen = /\b(men|mens|menswear)\b/.test(t) && !hasWomen;
+    if (targetGender === "women") return hasMen || hasKids;
+    if (targetGender === "men") return hasWomen || hasKids;
+    if (targetGender === "kids") return hasWomen || hasMen;
+    return false;
+  }
+
+  /**
    * Depop's AI generates "Suggested" category pills (e.g. "+ Men / T-shirts", "+ Women / T-shirts")
    * right below the Category input once photos & description are entered. Clicking the best-scoring
-   * Suggested pill sets Depop's exact internal Category ID in 1 click!
+   * Suggested pill sets Depop's exact internal Category ID in 1 click — BUT ONLY if its gender
+   * strictly matches the item (never click a "+ Men / ..." pill for a Women's item!).
    */
   async function tryClickSuggestedCategoryPill(payload, helpers, debugLog) {
     const { sleep } = helpers;
     const sc = payload.structuredCategory || {};
-    const deptNorm = norm(sc.department || "");
     const catNorm = norm(sc.category || "");
     const subcatNorm = norm(sc.subcategory || "");
     const titleNorm = norm(payload.mappedTitle || payload.title || "");
-
-    const wantMen = /\b(men|mens|menswear|male)\b/.test(`${deptNorm} ${titleNorm}`);
-    const wantWomen = /\b(women|womens|womenswear|ladies|female)\b/.test(`${deptNorm} ${titleNorm}`);
-    const wantKids = /\b(kid|kids|youth|boys|girls|toddler|baby)\b/.test(`${deptNorm} ${titleNorm}`);
+    const targetGender = detectTargetDepopGender(payload);
 
     const targetTokens = new Set(
       `${catNorm} ${subcatNorm} ${titleNorm}`
@@ -454,24 +511,33 @@
       return false;
     }
 
+    // HARD GENDER FILTER: never allow clicking a Men pill for a Women's item (or vice versa)!
+    const eligiblePills = targetGender
+      ? pills.filter((pill) => {
+          const txt = (pill.textContent || "").replace(/\s+/g, " ").trim();
+          return isTextGenderMatch(txt, targetGender) && !isOptionWrongGender(txt, targetGender);
+        })
+      : pills;
+
+    if (eligiblePills.length === 0) {
+      const seenLabels = pills
+        .map((p) => (p.textContent || "").replace(/\s+/g, " ").trim())
+        .slice(0, 4)
+        .join(" | ");
+      debugLog.push(
+        `Category: skipped Suggested pills (wanted ${targetGender}, saw [${seenLabels}])`
+      );
+      return false;
+    }
+
     let bestPill = null;
     let bestScore = -999;
 
-    pills.forEach((pill, idx) => {
+    eligiblePills.forEach((pill, idx) => {
       const txt = (pill.textContent || "").replace(/\s+/g, " ").trim();
       const pNorm = norm(txt);
-      // Slight tie-breaker favoring Depop's #1 AI suggestion
-      let score = (pills.length - idx) * 0.25;
-
-      const isPillMen = /\b(men|menswear)\b/.test(pNorm) && !/\b(women|womenswear)\b/.test(pNorm);
-      const isPillWomen = /\b(women|womenswear)\b/.test(pNorm);
-      const isPillKids = /\b(kids|youth)\b/.test(pNorm);
-
-      if (wantMen && isPillMen) score += 6;
-      if (wantMen && isPillWomen) score -= 5;
-      if (wantWomen && isPillWomen) score += 6;
-      if (wantWomen && isPillMen) score -= 5;
-      if (wantKids && isPillKids) score += 6;
+      // Slight tie-breaker favoring Depop's #1 eligible AI suggestion
+      let score = (eligiblePills.length - idx) * 0.25 + 5;
 
       for (const tok of pNorm.split(/\s+/)) {
         if (tok.length < 3) continue;
@@ -484,6 +550,12 @@
           /\b(t shirt|tshirt|tee|shirt|polo)\b/.test(titleNorm)
         ) {
           score += 2;
+        }
+        if (
+          (tok === "jumpers" || tok === "sweaters" || tok === "cardigans" || tok === "knitwear") &&
+          /\b(sweater|cardigan|knit|pullover|jumper|tunic)\b/.test(titleNorm)
+        ) {
+          score += 3;
         }
       }
 
@@ -502,6 +574,219 @@
       debugLog.push(`Category: clicked Suggested pill "${label}" (score=${bestScore.toFixed(1)})`);
       return true;
     }
+    return false;
+  }
+
+  /**
+   * Selects Depop Category via Suggested pill first (strict gender match), then falls back
+   * to Depop's Category dropdown — supporting BOTH cascading (Women -> Tops -> Sweaters)
+   * AND flat searchable comboboxes ("Women / Tops / Sweaters") while strictly blocking wrong gender!
+   */
+  async function selectDepopCategory(payload, helpers, debugLog) {
+    const { sleep, setNativeValue } = helpers;
+    const sc = payload.structuredCategory || {};
+    const targetGender = detectTargetDepopGender(payload);
+    const depopDept =
+      targetGender === "women"
+        ? "Women"
+        : targetGender === "kids"
+          ? "Kids"
+          : targetGender === "men"
+            ? "Men"
+            : /women/i.test(sc.department || "")
+              ? "Women"
+              : /kid/i.test(sc.department || "")
+                ? "Kids"
+                : /men/i.test(sc.department || "")
+                  ? "Men"
+                  : "";
+    const altDept =
+      depopDept === "Women"
+        ? "Womenswear"
+        : depopDept === "Men"
+          ? "Menswear"
+          : depopDept;
+
+    const cat = String(sc.category || "").trim();
+    const subcat = String(sc.subcategory || "").trim();
+    const titleNorm = norm(payload.mappedTitle || payload.title || "");
+
+    // 1. Try Depop's AI Suggested pills (ONLY matching targetGender!)
+    const pillClicked = await tryClickSuggestedCategoryPill(payload, helpers, debugLog);
+    if (pillClicked) return true;
+
+    // 2. Build Depop-friendly category/subcategory synonyms
+    const step2Candidates = [];
+    const step3Candidates = [];
+    const pushUnique = (arr, ...vals) => {
+      for (const v of vals) {
+        const clean = String(v || "").trim();
+        if (clean && !arr.some((x) => norm(x) === norm(clean))) arr.push(clean);
+      }
+    };
+
+    if (/\b(dress|dresses|gown|sundress|maxi|midi)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Dresses", "One-piece");
+      pushUnique(step3Candidates, "Midi", "Mini", "Maxi", "Casual", "Other");
+    }
+    if (/\b(sweater|cardigan|knit|jumper|pullover|turtleneck)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Tops", "Jumpers & sweaters", "Sweaters", "Knitwear");
+      pushUnique(step3Candidates, "Sweaters", "Cardigans", "Jumpers", "Knitwear", "Long sleeve tops", "Other");
+    }
+    if (/\b(blouse|tunic|tank|camisole|crop top|bodysuit|shirt|tee|t shirt|polo|top)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Tops", "Shirts", "T-shirts");
+      pushUnique(step3Candidates, "Blouses", "T-shirts", "Shirts", "Long sleeve tops", "Tank tops", "Other");
+    }
+    if (/\b(skirt)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Bottoms", "Skirts");
+      pushUnique(step3Candidates, "Skirts", "Midi skirts", "Mini skirts", "Other");
+    }
+    if (/\b(jeans|denim)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Bottoms", "Jeans");
+      pushUnique(step3Candidates, "Jeans", "Other");
+    }
+    if (/\b(pants|trousers|leggings|shorts|joggers)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Bottoms", "Pants", "Trousers", "Shorts");
+      pushUnique(step3Candidates, "Pants", "Trousers", "Leggings", "Shorts", "Other");
+    }
+    if (/\b(jacket|coat|blazer|parka|vest|hoodie|sweatshirt|fleece)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Outerwear", "Coats & jackets", "Tops");
+      pushUnique(step3Candidates, "Jackets", "Coats", "Blazers", "Hoodies", "Sweatshirts", "Other");
+    }
+    if (/\b(shoe|sneaker|boot|sandal|heel|loafer|flat|mule|clog|wedge)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Shoes", "Footwear");
+      pushUnique(step3Candidates, subcat, "Sneakers", "Boots", "Heels", "Sandals", "Flats", "Other");
+    }
+    if (/\b(bag|handbag|purse|tote|crossbody|clutch|backpack|wallet)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
+      pushUnique(step2Candidates, "Bags", "Accessories");
+      pushUnique(step3Candidates, subcat, "Shoulder bags", "Tote bags", "Crossbody bags", "Backpacks", "Other");
+    }
+    pushUnique(step2Candidates, cat, subcat, "Tops", "Other");
+    pushUnique(step3Candidates, subcat, cat, "Other");
+
+    const rejectWrongGender = (el) =>
+      isOptionWrongGender(el?.textContent || "", targetGender);
+
+    const catControl = findControlByLabel(
+      [/^category$/i],
+      [
+        '[data-testid*="category" i] input',
+        '[data-testid*="category" i] button',
+        'input[name*="category" i]',
+        'select[name*="category" i]',
+        'button[aria-label*="category" i]',
+        'input[placeholder*="category" i]',
+      ]
+    );
+    if (!catControl?.triggerEl) {
+      debugLog.push("Category: control not found");
+      return false;
+    }
+
+    const { triggerEl, toggleBtn } = catControl;
+    triggerEl.scrollIntoView({ block: "center" });
+    await sleep(160);
+    clickElementRobust(triggerEl);
+    await sleep(400);
+
+    let menuOpts = collectOpenMenuOptions(triggerEl);
+    if (menuOpts.length === 0 && toggleBtn) {
+      clickElementRobust(toggleBtn);
+      await sleep(400);
+      menuOpts = collectOpenMenuOptions(triggerEl);
+    }
+
+    // 3. Cascading Category Menu check (Step 1 has top-level "Men" / "Women" / "Kids" options)
+    const hasTopLevelGenderOpts =
+      depopDept &&
+      menuOpts.some((o) => /^(?:women|womenswear)$/i.test((o.textContent || "").trim())) &&
+      menuOpts.some((o) => /^(?:men|menswear)$/i.test((o.textContent || "").trim()));
+
+    if (hasTopLevelGenderOpts) {
+      const deptOpt = matchOptionElement(menuOpts, [depopDept, altDept], rejectWrongGender);
+      if (deptOpt) {
+        deptOpt.scrollIntoView({ block: "center" });
+        await sleep(120);
+        clickElementRobust(deptOpt);
+        await sleep(500);
+        debugLog.push(`Category cascade step 1: "${(deptOpt.textContent || "").trim()}"`);
+
+        // Step 2: Category under Women/Men/Kids
+        let step2Opts = collectOpenMenuOptions(triggerEl);
+        if (step2Opts.length > 0) {
+          const hit2 =
+            matchOptionElement(step2Opts, step2Candidates, rejectWrongGender) ||
+            step2Opts.find((o) => !rejectWrongGender(o));
+          if (hit2) {
+            hit2.scrollIntoView({ block: "center" });
+            await sleep(120);
+            clickElementRobust(hit2);
+            await sleep(500);
+            debugLog.push(`Category cascade step 2: "${(hit2.textContent || "").trim()}"`);
+
+            // Step 3: Optional subcategory menu if still open
+            const step3Opts = collectOpenMenuOptions(triggerEl);
+            if (step3Opts.length > 0) {
+              const hit3 =
+                matchOptionElement(step3Opts, step3Candidates, rejectWrongGender) ||
+                step3Opts.find((o) => !rejectWrongGender(o));
+              if (hit3) {
+                hit3.scrollIntoView({ block: "center" });
+                await sleep(120);
+                clickElementRobust(hit3);
+                await sleep(500);
+                debugLog.push(`Category cascade step 3: "${(hit3.textContent || "").trim()}"`);
+              }
+            }
+            return true;
+          }
+        }
+      }
+    }
+
+    // 4. Flat / searchable Category combobox — ALWAYS include depopDept in queries & reject wrong gender!
+    const flatCandidates = [];
+    if (depopDept) {
+      for (const s of [...step3Candidates.slice(0, 2), ...step2Candidates.slice(0, 3)]) {
+        pushUnique(flatCandidates, `${depopDept} / ${s}`, `${depopDept} ${s}`);
+      }
+      pushUnique(flatCandidates, depopDept, altDept);
+    } else {
+      pushUnique(flatCandidates, ...step3Candidates, ...step2Candidates);
+    }
+
+    let hit = matchOptionElement(menuOpts, flatCandidates, rejectWrongGender);
+    if (!hit && triggerEl.tagName === "INPUT" && !triggerEl.readOnly) {
+      for (const query of flatCandidates.slice(0, 5)) {
+        setNativeValue(triggerEl, query);
+        await sleep(550);
+        menuOpts = collectOpenMenuOptions(triggerEl);
+        // Require the clicked option to match targetGender if known!
+        const genderStrictReject = (o) => {
+          const txt = (o?.textContent || "").trim();
+          if (rejectWrongGender(o)) return true;
+          if (targetGender && !isTextGenderMatch(txt, targetGender) && /\//.test(txt)) return true;
+          return false;
+        };
+        hit = matchOptionElement(menuOpts, [query, ...flatCandidates], genderStrictReject);
+        if (hit) break;
+      }
+    }
+
+    if (hit) {
+      hit.scrollIntoView({ block: "center" });
+      await sleep(120);
+      clickElementRobust(hit);
+      await sleep(550);
+      debugLog.push(
+        `Category: selected "${(hit.textContent || "").replace(/\s+/g, " ").trim().slice(0, 56)}"`
+      );
+      return true;
+    }
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sleep(150);
+    debugLog.push(`Category: no ${depopDept || "matching"} option found`);
     return false;
   }
 
@@ -755,54 +1040,12 @@
           debugLog.push("Description textarea not found");
         }
 
-        // 3. Category: prefer Depop's AI "Suggested" pills first (e.g. "+ Men / T-shirts"),
-        //    then fall back to the Category combobox if no Suggested pills appeared.
+        // 3. Category: strict gender-enforced selection (never puts Women's items into Men/Menswear!)
         const sc = payload.structuredCategory || {};
-        const dept = sc.department || "";
-        const cat = sc.category || "";
-        const subcat = sc.subcategory || "";
-
-        const depopDept = /women/i.test(dept)
-          ? "Women"
-          : /kid/i.test(dept)
-            ? "Kids"
-            : /men/i.test(dept)
-              ? "Men"
-              : "";
-
-        let categorySelected = await tryClickSuggestedCategoryPill(payload, helpers, debugLog);
-
-        if (!categorySelected && (cat || dept || subcat)) {
-          const comboCandidates = [
-            depopDept && subcat ? `${depopDept} / ${subcat}` : "",
-            depopDept && cat ? `${depopDept} / ${cat}` : "",
-            subcat,
-            cat,
-            depopDept,
-            dept,
-          ].filter(Boolean);
-
-          categorySelected = await selectFromDropdownOrCombobox(
-            {
-              labelPatterns: [/^category$/i],
-              fallbackSelectors: [
-                '[data-testid*="category" i] input',
-                '[data-testid*="category" i] button',
-                'input[name*="category" i]',
-                'select[name*="category" i]',
-                'button[aria-label*="category" i]',
-                'input[placeholder*="category" i]',
-              ],
-              candidates: comboCandidates,
-              allowTypeFilter: true,
-              fieldLabel: "Category",
-            },
-            helpers,
-            debugLog
-          );
-          if (categorySelected) {
-            await sleep(700);
-          }
+        const targetGender = detectTargetDepopGender(payload);
+        let categorySelected = await selectDepopCategory(payload, helpers, debugLog);
+        if (categorySelected) {
+          await sleep(700);
         }
 
         // 4. Brand (keep Depop's AI auto-filled brand if already populated, otherwise select Brand or "Other")
@@ -1070,6 +1313,38 @@
           });
         };
 
+        // 8.9 Pre-publish Category Gender Guard: never post a Women's item under Men/Menswear (or vice versa)
+        let genderMismatchError = "";
+        if (targetGender) {
+          const readCategoryText = () => {
+            const c = findControlByLabel(
+              [/^category$/i],
+              [
+                '[data-testid*="category" i] input',
+                '[data-testid*="category" i] button',
+                'input[name*="category" i]',
+                'select[name*="category" i]',
+                'button[aria-label*="category" i]',
+                'input[placeholder*="category" i]',
+              ]
+            );
+            return c?.triggerEl ? getControlCurrentValue(c.triggerEl) : "";
+          };
+          let curCatText = readCategoryText();
+          if (curCatText && isOptionWrongGender(curCatText, targetGender)) {
+            debugLog.push(
+              `Category gender mismatch detected ("${curCatText}" vs expected ${targetGender}) — retrying Category`
+            );
+            await selectDepopCategory(payload, helpers, debugLog);
+            await sleep(500);
+            curCatText = readCategoryText();
+          }
+          if (curCatText && isOptionWrongGender(curCatText, targetGender)) {
+            genderMismatchError = `Blocked auto-post: Category "${curCatText}" does not match expected ${targetGender.toUpperCase()} department.`;
+            debugLog.push(genderMismatchError);
+          }
+        }
+
         // 9. Register URL publish watcher & attempt Post Listing
         await chrome.runtime.sendMessage({
           type: "RCC_WATCH_PUBLISH",
@@ -1083,13 +1358,15 @@
 
         window.scrollTo(0, document.body.scrollHeight);
         await sleep(700);
-        const postBtn = Array.from(
-          document.querySelectorAll('button, [role="button"]')
-        ).find((el) => {
-          if (!isVisible(el) || el.disabled) return false;
-          const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-          return /^(?:post listing|post item|list item|post|publish)$/i.test(txt);
-        });
+        const postBtn = !genderMismatchError
+          ? Array.from(
+              document.querySelectorAll('button, [role="button"]')
+            ).find((el) => {
+              if (!isVisible(el) || el.disabled) return false;
+              const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+              return /^(?:post listing|post item|list item|post|publish)$/i.test(txt);
+            })
+          : null;
 
         if (postBtn) {
           const postedLabel = (postBtn.textContent || "").replace(/\s+/g, " ").trim();
@@ -1109,14 +1386,18 @@
             }
           }
         } else {
-          debugLog.push("Post listing button not found or disabled");
+          debugLog.push(
+            genderMismatchError || "Post listing button not found or disabled"
+          );
         }
 
         // Check for visible validation errors if still on /products/create
         const errEl = Array.from(
           document.querySelectorAll('[role="alert"], [data-testid*="error" i], p[class*="error" i], span[class*="error" i]')
         ).find((el) => isVisible(el) && (el.textContent || "").trim().length >= 4);
-        const validationError = errEl ? (errEl.textContent || "").trim().slice(0, 140) : "";
+        const validationError =
+          genderMismatchError ||
+          (errEl ? (errEl.textContent || "").trim().slice(0, 140) : "");
 
         const confirmMsg = validationError
           ? `Depop needs a quick check before posting: ${validationError}`

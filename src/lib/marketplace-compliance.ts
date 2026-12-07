@@ -637,10 +637,27 @@ export function inferStructuredCategory(
     item.item_specifics?.["Size Type"]?.[0] ||
     null;
 
+  const deptSpec = String(
+    item.item_specifics?.Department?.[0] ||
+      item.item_specifics?.Gender?.[0] ||
+      ""
+  ).toLowerCase();
   const isCraft = CRAFT_SUPPLY_RE.test(hay);
-  const isWomens = /\b(women|womens|woman|ladies|dress|blouse|skirt|handbag|purse|tote|crossbody)\b/.test(hay);
-  const isMens = /\b(men|mens|man|male)\b/.test(hay) && !isWomens;
-  const isKids = /\b(kids|youth|toddler|baby|boys|girls|infant)\b/.test(hay);
+  const isWomens =
+    /\b(women|womens|woman|ladies|lady|female|wmns|wmn|misses|juniors|maternity|petite)\b/.test(
+      deptSpec
+    ) ||
+    /\b(women|womens|woman|ladies|lady|female|wmns|wmn|misses|juniors|maternity|petite|dress|blouse|skirt|tunic|cardigan|leggings|romper|jumpsuit|bodysuit|camisole|bralette|bra|bikini|peplum|bell sleeve|wrap top|handbag|purse|tote|crossbody|clutch|heels|wedges|pumps)\b/.test(
+      hay
+    );
+  const isKids =
+    /\b(kids|youth|toddler|baby|boys|girls|infant|unisex kids)\b/.test(
+      `${deptSpec} ${hay}`
+    );
+  const isMens =
+    !isWomens &&
+    !isKids &&
+    /\b(men|mens|man|male|menswear)\b/.test(`${deptSpec} ${hay}`);
 
   if (targetMarketplace === "poshmark") {
     if (isCraft) {
