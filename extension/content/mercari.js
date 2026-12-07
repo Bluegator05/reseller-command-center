@@ -300,17 +300,18 @@
         if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
         const r = el.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) return false;
-        return /^(?:delivery|shipping)$/i.test((el.textContent || "").trim());
+        const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+        return /^(?:delivery|shipping)(?:\s*(?:method|options?|& delivery|details|\*))?$/i.test(txt);
       });
       if (heading) {
         let box = heading.parentElement;
-        for (let up = 0; up < 5 && box; up++) {
+        for (let up = 0; up < 6 && box && box !== document.body; up++) {
           const txt = box.innerText || "";
           if (
-            /buyer pays|i['’]ll pay|prepaid label|ship on your own|select (?:a )?(?:shipping|carrier|delivery)|usps|ups|fedex/i.test(
+            /buyer pays|i['’]ll pay|free shipping|prepaid label|ship on your own|select (?:a )?(?:shipping|carrier|delivery)|usps|ups|fedex/i.test(
               txt
             ) &&
-            box.getBoundingClientRect().height < 900
+            box.getBoundingClientRect().height < 950
           ) {
             return box;
           }
@@ -340,6 +341,32 @@
         '[aria-checked="true"], [aria-pressed="true"], [data-state="checked"]'
       );
       return Boolean(nestedChecked);
+    };
+
+    const disableFreeShippingSwitch = async (scope) => {
+      const switches = Array.from(
+        (scope || document).querySelectorAll('input[type="checkbox"], [role="switch"]')
+      );
+      for (const sw of switches) {
+        if (sw.closest("#rcc-companion-hud") || sw.disabled) continue;
+        const parentText = (
+          sw.closest("label, div, section")?.innerText ||
+          sw.getAttribute("aria-label") ||
+          ""
+        )
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!/free\s*shipping|i['’]ll\s*pay|seller\s*pays/i.test(parentText)) continue;
+        if (isControlSelected(sw)) {
+          sw.scrollIntoView({ block: "center" });
+          await sleep(120);
+          sw.click();
+          await sleep(350);
+          debugLog.push("Shipping: turned OFF Free Shipping toggle");
+          return true;
+        }
+      }
+      return false;
     };
 
     const findSmallestOption = (patterns, scope, rejectRe) => {
@@ -395,11 +422,27 @@
       if (ownOpt && isControlSelected(ownOpt)) return true;
 
       const sellerPaysOpt = findSmallestOption(
-        [/^i['’]ll pay\b/i, /^seller pays\b/i, /^free shipping\b/i],
+        [/^i['’]ll pay\b/i, /\bi['’]ll pay\b/i, /^seller pays\b/i, /^free shipping\b/i],
         scope,
         /buyer pays/i
       );
       if (sellerPaysOpt && isControlSelected(sellerPaysOpt)) return true;
+
+      // Check any Free Shipping switch explicitly turned ON
+      const switches = Array.from(
+        (scope || document).querySelectorAll('input[type="checkbox"], [role="switch"]')
+      );
+      for (const sw of switches) {
+        if (sw.closest("#rcc-companion-hud")) continue;
+        const txt = (
+          sw.closest("label, div, section")?.innerText ||
+          sw.getAttribute("aria-label") ||
+          ""
+        ).replace(/\s+/g, " ");
+        if (/free\s*shipping|i['’]ll\s*pay|seller\s*pays/i.test(txt) && isControlSelected(sw)) {
+          return true;
+        }
+      }
 
       // Collapsed summary row check (e.g. "Delivery: Ship on your own · Free shipping")
       const scopeText = (scope?.innerText || "").replace(/\s+/g, " ");
@@ -421,19 +464,20 @@
         if (r.width === 0 || r.height === 0) return false;
         const t = (el.textContent || "").replace(/\s+/g, " ").trim();
         if (
-          /^(?:select|choose)\s+(?:a\s+)?(?:shipping\s+)?(?:carrier|shipping|delivery)$/i.test(
+          /^(?:select|choose|add)\s+(?:a\s+)?(?:shipping\s+)?(?:carrier|shipping|delivery|method)$/i.test(
             t
           )
         ) {
           return true;
         }
-        if (allowEditButton && /^(?:edit|change)$/i.test(t)) {
+        if (allowEditButton && /^(?:edit|change)(?:\s+(?:shipping|delivery))?$/i.test(t)) {
           return true;
         }
         return false;
       });
 
     let scope = findDeliveryScope();
+    await disableFreeShippingSwitch(scope);
     let sellerOwnActive = isSellerPaidOrOwnLabelActive(scope);
 
     // 1. If Mercari defaulted to "Ship on your own" or "I'll pay" in a collapsed card,
@@ -453,18 +497,20 @@
     }
 
     // 2. ALWAYS enforce "Buyer pays" + "Mercari prepaid label" (NEVER Ship on your own / I'll pay)
+    await disableFreeShippingSwitch(scope);
+
     const buyerRes = await clickOptionIfUnselected(
-      [/^buyer pays\b/i],
+      [/^buyer pays\b/i, /\bbuyer pays\b/i],
       "Buyer pays",
       scope,
-      /i['’]ll pay|seller pays/i
+      /i['’]ll pay|seller pays|ship on your own/i
     );
     if (buyerRes === "clicked") {
       scope = findDeliveryScope();
     }
 
     const prepaidRes = await clickOptionIfUnselected(
-      [/^(?:mercari\s+)?prepaid\s+label\b/i, /^mercari\s+shipping\b/i],
+      [/^(?:mercari\s+)?prepaid\s+label\b/i, /\b(?:mercari\s+)?prepaid\s+label\b/i, /^mercari\s+shipping\b/i],
       "Mercari prepaid label",
       scope,
       /ship on your own|local/i
@@ -476,10 +522,10 @@
     // Re-check "Buyer pays" in case switching to Prepaid Label revealed the Who Pays toggle
     if (buyerRes === "missing") {
       await clickOptionIfUnselected(
-        [/^buyer pays\b/i],
+        [/^buyer pays\b/i, /\bbuyer pays\b/i],
         "Buyer pays",
         scope,
-        /i['’]ll pay|seller pays/i
+        /i['’]ll pay|seller pays|ship on your own/i
       );
       scope = findDeliveryScope();
     }
@@ -489,13 +535,17 @@
     // 3. Check if Mercari ALREADY has a valid non-Priority Buyer-Pays prepaid carrier selected
     const scopeText = (scope?.innerText || "").replace(/\s+/g, " ");
     const openTrigger = findOpenOrEditTrigger(scope, false);
+    const hasPrepaidCarrierText =
+      /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|home\s*delivery|ground))/i.test(
+        scopeText
+      );
+    const hasDollarShippingPrice = /\$\s*[1-9]\d*(?:\.\d{2})?/.test(scopeText);
     const alreadyHasCarrier =
       !sellerOwnActive &&
       buyerRes !== "clicked" &&
       prepaidRes !== "clicked" &&
-      /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|home\s*delivery|ground))/i.test(
-        scopeText
-      ) &&
+      hasPrepaidCarrierText &&
+      hasDollarShippingPrice &&
       !hasCarrierError();
 
     if (!forceSelect && alreadyHasCarrier && !openTrigger) {
@@ -608,22 +658,39 @@
 
     const picked = await pickCarrier();
 
-    // 7. Final check on "Buyer pays" in case it appeared after selecting weight/carrier
+    // 7. Final check on "Buyer pays" & Free Shipping toggle in case they appeared after selecting weight/carrier
+    await disableFreeShippingSwitch(findDeliveryScope());
     await clickOptionIfUnselected(
-      [/^buyer pays\b/i],
+      [/^buyer pays\b/i, /\bbuyer pays\b/i],
       "Buyer pays",
       findDeliveryScope(),
-      /i['’]ll pay|seller pays/i
+      /i['’]ll pay|seller pays|ship on your own/i
     );
 
     // 8. Save modal if a shipping carrier modal is open
     if (picked || buyerRes === "clicked" || prepaidRes === "clicked") {
       await clickButtonByText([/^save$/i, /^confirm$/i, /^done$/i, /^select$/i], 1500);
-      await sleep(350);
+      await sleep(450);
+    }
+
+    // 9. STRICT FINAL VERIFICATION: Never return true if Ship on your own / Free shipping is STILL active!
+    const finalScope = findDeliveryScope();
+    const stillSellerOwn = isSellerPaidOrOwnLabelActive(finalScope);
+    const finalText = (finalScope?.innerText || "").replace(/\s+/g, " ");
+    const finalHasPrepaidCarrier =
+      /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|home\s*delivery|ground)|\b(?:usps|ups|fedex)\b.*\$\s*\d)/i.test(
+        finalText
+      );
+    if (stillSellerOwn) {
+      debugLog.push("Shipping: BLOCKED — still on Ship on your own / Seller pays!");
+      return false;
+    }
+    if (picked || finalHasPrepaidCarrier) {
+      debugLog.push("Shipping: Verified Buyer pays + Mercari prepaid label ✓");
       return true;
     }
 
-    debugLog.push("Shipping: carrier card not found");
+    debugLog.push("Shipping: could not verify Buyer pays + Mercari prepaid carrier");
     return false;
   }
 
@@ -1972,7 +2039,20 @@
               debugLog
             );
           }
-          await ensureMercariShippingSelected(payload, mercariHelpers, debugLog, false);
+          let shippingVerified = await ensureMercariShippingSelected(
+            payload,
+            mercariHelpers,
+            debugLog,
+            false
+          );
+          if (!shippingVerified) {
+            shippingVerified = await ensureMercariShippingSelected(
+              payload,
+              mercariHelpers,
+              debugLog,
+              true
+            );
+          }
           await disableMercariSmartPricing(sleep, debugLog);
           await dismissMercariTemplatesModal(sleep, debugLog);
 
@@ -1984,7 +2064,11 @@
               return r.width > 80 && r.height > 28 && /^list$/i.test((b.textContent || "").trim());
             });
 
-          const listBtn = findListBtn();
+          const listBtn = shippingVerified ? findListBtn() : null;
+          if (!shippingVerified) {
+            validationError =
+              "Blocked auto-publish: could not verify Buyer pays + Mercari prepaid label (prevented free/ship-on-your-own shipping loss).";
+          }
           if (listBtn) {
             listBtn.scrollIntoView({ block: "center" });
             await sleep(250);
