@@ -663,14 +663,87 @@ async function scrapeActiveListingsFromDom(marketplace) {
     }
   }
 
-  // Auto-scroll to load all lazy-loaded items on Poshmark / Mercari / FB
-  let lastCount = document.querySelectorAll(linkSelector).length;
+  // Helper for Depop: find the exact single-product card without EVER walking up into the parent grid!
+  const getSingleDepopCard = (link) => {
+    const extractSlug = (a) =>
+      (a?.getAttribute("href") || "").match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i)?.[1] || "";
+    const ownSlug = extractSlug(link);
+    let card =
+      link.closest('li, article, tr, [role="row"], [data-testid*="product" i], [data-testid*="listing" i]') ||
+      link.parentElement;
+    // Safety: if closest() already landed on a multi-product wrapper, drop back to link.parentElement
+    if (card) {
+      const slugsInCard = new Set(
+        Array.from(card.querySelectorAll('a[href*="/products/"]'))
+          .map(extractSlug)
+          .filter(Boolean)
+      );
+      if (slugsInCard.size > 1) {
+        card = link.parentElement;
+      }
+    }
+    // Walk up ONLY while the parent still contains at most this single product card and we haven't found a $ price yet
+    for (let up = 0; up < 4 && card && card.parentElement && card.parentElement !== document.body; up++) {
+      if (/\$\s*[0-9,]+/.test(card.innerText || "")) break;
+      const parent = card.parentElement;
+      const slugsInParent = new Set(
+        Array.from(parent.querySelectorAll('a[href*="/products/"]'))
+          .map(extractSlug)
+          .filter(Boolean)
+      );
+      if (slugsInParent.size > 1 || (ownSlug && slugsInParent.size === 0)) break;
+      card = parent;
+    }
+    return card;
+  };
+
+  // Accumulate Depop product links on EVERY scroll step (protects against virtualized grids!)
+  const depopScrollSnapshots = new Map();
+  const captureDepopCardsSnapshot = () => {
+    if (marketplace !== "depop") return;
+    const links = Array.from(document.querySelectorAll('a[href*="/products/"]'));
+    for (const link of links) {
+      const href = link.getAttribute("href") || "";
+      const slugMatch = href.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+      const slug = slugMatch?.[1]?.replace(/\/+$/, "");
+      if (!slug || /^(create|new|drafts?|edit)$/i.test(slug)) continue;
+
+      const card = getSingleDepopCard(link);
+      const cardText = (card?.innerText || link.innerText || "").trim();
+      const isSoldCard =
+        (/\bsold\b/i.test(cardText) && !/\bunsold\b/i.test(cardText)) ||
+        Boolean(card?.querySelector('[data-testid*="sold" i], [aria-label*="sold" i]'));
+      const img = card?.querySelector("img") || link.querySelector("img");
+      const rawAlt = (img?.getAttribute("alt") || "").trim();
+      const imgSrc = img?.currentSrc || img?.getAttribute("src") || null;
+
+      const prev = depopScrollSnapshots.get(slug);
+      depopScrollSnapshots.set(slug, {
+        slug,
+        cardText: cardText.length >= (prev?.cardText?.length || 0) ? cardText : prev.cardText,
+        isSoldCard: Boolean(isSoldCard || prev?.isSoldCard),
+        rawAlt: rawAlt.length >= (prev?.rawAlt?.length || 0) ? rawAlt : prev.rawAlt,
+        imgSrc: (imgSrc && imgSrc.startsWith("http") ? imgSrc : null) || prev?.imgSrc || null,
+      });
+    }
+  };
+
+  captureDepopCardsSnapshot();
+
+  // Auto-scroll to load all lazy-loaded items on Poshmark / Mercari / Depop / FB
+  let lastCount =
+    marketplace === "depop"
+      ? depopScrollSnapshots.size
+      : document.querySelectorAll(linkSelector).length;
   let lastHeight =
     document.body.scrollHeight +
     scrollContainers.reduce((s, el) => s + el.scrollHeight, 0);
   let stablePasses = 0;
+  const maxSteps = marketplace === "depop" ? 55 : 40;
+  const requiredStable = marketplace === "depop" ? 3 : 2;
+  const stepWaitMs = marketplace === "depop" ? 1050 : 850;
 
-  for (let step = 0; step < 40; step++) {
+  for (let step = 0; step < maxSteps; step++) {
     window.scrollTo({
       top: document.body.scrollHeight,
       behavior: "instant",
@@ -679,7 +752,7 @@ async function scrapeActiveListingsFromDom(marketplace) {
       el.scrollTop = el.scrollHeight;
     }
 
-    // Click Mercari/Poshmark "Load More" button if present
+    // Click Mercari/Poshmark/Depop "Load More" / "Show more" button if present
     const loadMoreBtn = Array.from(document.querySelectorAll("button")).find(
       (b) => {
         const txt = (b.textContent || "").trim().toLowerCase();
@@ -690,15 +763,19 @@ async function scrapeActiveListingsFromDom(marketplace) {
       loadMoreBtn.click();
     }
 
-    await sleep(850);
+    await sleep(stepWaitMs);
+    captureDepopCardsSnapshot();
 
-    const nextCount = document.querySelectorAll(linkSelector).length;
+    const nextCount =
+      marketplace === "depop"
+        ? depopScrollSnapshots.size
+        : document.querySelectorAll(linkSelector).length;
     const nextHeight =
       document.body.scrollHeight +
       scrollContainers.reduce((s, el) => s + el.scrollHeight, 0);
     if (nextCount === lastCount && nextHeight === lastHeight) {
       stablePasses += 1;
-      if (stablePasses >= 2) break;
+      if (stablePasses >= requiredStable) break;
     } else {
       stablePasses = 0;
       lastCount = nextCount;
@@ -998,21 +1075,21 @@ async function scrapeActiveListingsFromDom(marketplace) {
       }
     }
 
-    // 2. Scrape all visible DOM product links (including scrolled lazy-loaded cards)
-    const links = Array.from(document.querySelectorAll('a[href*="/products/"]'));
+    // 2. Capture any remaining DOM links + merge with scroll-step snapshots (virtualization-safe & single-card isolated!)
+    captureDepopCardsSnapshot();
 
     // Infer shopHandlePrefix from repeated slug prefix if we're on a non-profile Depop page
-    if (!shopHandlePrefix && links.length >= 3) {
+    if (!shopHandlePrefix && depopScrollSnapshots.size >= 3) {
       const prefixCounts = new Map();
-      for (const link of links) {
-        const m = (link.getAttribute("href") || "").match(/\/products\/(?:edit\/)?([a-z0-9._-]+?)-/i);
+      for (const slug of depopScrollSnapshots.keys()) {
+        const m = slug.match(/^([a-z0-9._-]+?)-/i);
         if (m?.[1]) {
           const p = m[1].toLowerCase();
           prefixCounts.set(p, (prefixCounts.get(p) || 0) + 1);
         }
       }
       for (const [prefix, cnt] of prefixCounts.entries()) {
-        if (cnt >= 3 && cnt >= Math.floor(links.length * 0.5)) {
+        if (cnt >= 3 && cnt >= Math.floor(depopScrollSnapshots.size * 0.5)) {
           shopHandlePrefix = prefix;
           break;
         }
@@ -1020,26 +1097,11 @@ async function scrapeActiveListingsFromDom(marketplace) {
     }
 
     const domItems = [];
-    for (const link of links) {
-      const href = link.getAttribute("href") || "";
-      const slugMatch = href.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
-      const slug = slugMatch?.[1]?.replace(/\/+$/, "");
-      if (!slug || /^(create|new|drafts?|edit)$/i.test(slug) || seen.has(slug)) continue;
-
-      let card =
-        link.closest('li, article, tr, [role="row"], [data-testid*="product" i], [data-testid*="listing" i]') ||
-        link.parentElement;
-      for (let up = 0; up < 3 && card && (card.innerText || "").trim().length < 8; up++) {
-        card = card.parentElement;
-      }
-      const cardText = card?.innerText || link.innerText || "";
-      const isSoldCard =
-        (/\bsold\b/i.test(cardText) && !/\bunsold\b/i.test(cardText)) ||
-        Boolean(card?.querySelector('[data-testid*="sold" i], [aria-label*="sold" i]'));
+    for (const snap of depopScrollSnapshots.values()) {
+      const { slug, cardText, isSoldCard, rawAlt, imgSrc } = snap;
+      if (!slug || seen.has(slug)) continue;
       if (isSoldCard || metaBySlug.get(slug)?.sold) continue;
 
-      const img = card?.querySelector("img") || link.querySelector("img");
-      const rawAlt = (img?.getAttribute("alt") || "").trim();
       const imgAlt =
         rawAlt.length >= 8 &&
         !/^(product\s*image|image\s+of|photo\s+of|depop\s+item|listing\s+image)/i.test(rawAlt) &&
@@ -1047,7 +1109,6 @@ async function scrapeActiveListingsFromDom(marketplace) {
         (!shopHandlePrefix || rawAlt.toLowerCase() !== shopHandlePrefix)
           ? rawAlt
           : "";
-      const imgSrc = img?.currentSrc || img?.getAttribute("src") || null;
 
       const lines = cardText
         .split("\n")
@@ -1074,7 +1135,7 @@ async function scrapeActiveListingsFromDom(marketplace) {
         title: bestTitle,
         description: meta?.description || "",
         price: meta?.price || extractPrice(cardText),
-        imageUrl: meta?.imageUrl || (imgSrc && imgSrc.startsWith("http") ? imgSrc : null),
+        imageUrl: meta?.imageUrl || imgSrc || null,
       });
     }
 
@@ -1100,19 +1161,24 @@ async function scrapeActiveListingsFromDom(marketplace) {
     }
 
     // 3. Polite same-origin JSON-LD / og:description enrichment for items missing full descriptions
-    // (gives us the exact verbatim Command Center title on every Depop listing, capped at 80 items!)
-    const needsEnrich = domItems.filter((it) => !it.description).slice(0, 80);
-    let rateLimited = false;
-    const BATCH_SIZE = 3;
-    for (let i = 0; i < needsEnrich.length && !rateLimited; i += BATCH_SIZE) {
+    // (gives us the exact verbatim Command Center title on every Depop listing, up to 200 items!)
+    const needsEnrich = domItems.filter((it) => !it.description).slice(0, 200);
+    let consecutiveRateLimits = 0;
+    const BATCH_SIZE = 2;
+    for (let i = 0; i < needsEnrich.length && consecutiveRateLimits < 2; i += BATCH_SIZE) {
       const batch = needsEnrich.slice(i, i + BATCH_SIZE);
+      let batchHitLimit = false;
       await Promise.all(
         batch.map(async (it) => {
-          if (rateLimited) return;
+          if (consecutiveRateLimits >= 2) return;
           try {
-            const resp = await fetch(it.externalUrl, { credentials: "include" });
+            let resp = await fetch(it.externalUrl, { credentials: "include" });
+            if (resp.status === 429) {
+              await sleep(1500);
+              resp = await fetch(it.externalUrl, { credentials: "include" });
+            }
             if (resp.status === 429 || resp.status === 403) {
-              rateLimited = true;
+              batchHitLimit = true;
               return;
             }
             if (!resp.ok) return;
@@ -1180,8 +1246,13 @@ async function scrapeActiveListingsFromDom(marketplace) {
           }
         })
       );
-      if (!rateLimited && i + BATCH_SIZE < needsEnrich.length) {
-        await sleep(140);
+      if (batchHitLimit) {
+        consecutiveRateLimits += 1;
+      } else {
+        consecutiveRateLimits = 0;
+      }
+      if (consecutiveRateLimits < 2 && i + BATCH_SIZE < needsEnrich.length) {
+        await sleep(200);
       }
     }
 

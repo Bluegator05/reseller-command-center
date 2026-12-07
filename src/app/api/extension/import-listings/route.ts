@@ -60,8 +60,10 @@ const STOPWORDS = new Set([
 
 function stripDepopSlugHash(raw: string): string {
   const trimmed = raw.trim();
-  const m = trimmed.match(/^(.{6,}?)[-_ ]([a-f0-9]{4})$/i);
-  if (m && !/^(19|20)\d{2}$/.test(m[2])) {
+  const m = trimmed.match(
+    /^(.{6,}?)[-_ ]([a-f0-9]{4}|(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{4})$/i
+  );
+  if (m && !/^(19|20)\d{2}$/.test(m[2]) && !/^[2-6]xl$/i.test(m[2])) {
     return m[1].trim();
   }
   return trimmed;
@@ -96,10 +98,13 @@ function scoreTitleMatch(
   // Dice similarity + containment bonus (Poshmark & Depop titles/slugs are often shorter subsets of eBay titles)
   const dice = (2 * intersection) / (setA.size + setB.size);
   const containment = intersection / Math.min(setA.size, setB.size);
-  let score =
-    options?.allowShortPrefixBoost && setA.size >= 3 && setA.size <= 6 && containment >= 0.75
-      ? dice * 0.4 + containment * 0.6
-      : dice * 0.65 + containment * 0.35;
+  const shortPrefixBoost =
+    options?.allowShortPrefixBoost &&
+    ((setA.size >= 3 && setA.size <= 6 && containment >= 0.75) ||
+      (setA.size === 2 && containment === 1.0));
+  let score = shortPrefixBoost
+    ? dice * 0.4 + containment * 0.6
+    : dice * 0.65 + containment * 0.35;
 
   if (
     invBrand &&
@@ -657,7 +662,61 @@ export async function POST(request: Request) {
     }
   });
 
-  // Pass 2: Best-first fuzzy + price + placeholder-URL backfill matching
+  // Pass 1.5: Dedicated backfill for items ALREADY active on this channel that only have a placeholder URL!
+  // Running this before general inventory Pass 2 guarantees unlisted eBay items never steal a Depop URL
+  // from an inventory item we already know is live on Depop.
+  if (needsDirectUrlItemIds.size > 0) {
+    const placeholderInventory = inventory.filter(
+      (inv) => needsDirectUrlItemIds.has(inv.id) && !usedItemIds.has(inv.id)
+    );
+    const backfillPairs: Array<{
+      idx: number;
+      p: PreparedScanned;
+      inv: (typeof inventory)[number];
+      titleScore: number;
+      effectiveScore: number;
+      exactPrice: boolean;
+    }> = [];
+
+    prepared.forEach((p, idx) => {
+      if (claimedScannedIdx.has(idx)) return;
+      for (const inv of placeholderInventory) {
+        const s = scoreCandidate(p, inv);
+        const existingRow = existingChannelByItemId.get(inv.id);
+        const refPrice = Number(existingRow?.listed_price || inv.target_price || 0);
+        const exactPrice =
+          p.scannedPrice > 0 && refPrice > 0 && Math.abs(p.scannedPrice - refPrice) <= 0.5;
+        if (
+          (s.effectiveScore >= 0.55 && s.titleScore >= 0.32) ||
+          (exactPrice && s.titleScore >= 0.28)
+        ) {
+          backfillPairs.push({
+            idx,
+            p,
+            inv,
+            titleScore: s.titleScore,
+            effectiveScore: s.effectiveScore,
+            exactPrice,
+          });
+        }
+      }
+    });
+
+    backfillPairs.sort(
+      (a, b) =>
+        b.effectiveScore - a.effectiveScore ||
+        b.titleScore - a.titleScore ||
+        Number(b.exactPrice) - Number(a.exactPrice)
+    );
+
+    for (const pair of backfillPairs) {
+      if (claimedScannedIdx.has(pair.idx) || usedItemIds.has(pair.inv.id)) continue;
+      claimedScannedIdx.add(pair.idx);
+      linkScannedToInv(pair.p, pair.inv, pair.effectiveScore);
+    }
+  }
+
+  // Pass 2: Best-first fuzzy + price matching against remaining inventory
   // Compute best candidate for each unclaimed scanned listing, then assign highest-confidence pairs first
   const scoredCandidates: Array<{
     idx: number;
@@ -728,7 +787,7 @@ export async function POST(request: Request) {
     const shouldAutoLink = Boolean(
       bestInv &&
         ((effectiveScore >= 0.65 && titleScore >= 0.42) ||
-          (isPlaceholderBackfill && effectiveScore >= 0.58 && titleScore >= 0.36))
+          (isPlaceholderBackfill && effectiveScore >= 0.55 && titleScore >= 0.32))
     );
 
     if (shouldAutoLink && bestInv) {
@@ -783,6 +842,20 @@ export async function POST(request: Request) {
       .in("status", ["pending", "processing", "needs_user_confirm"]);
   }
 
+  // Report any active channel rows that STILL lack a direct listing URL after this scan
+  const remainingPlaceholderItems: Array<{ sku: string; title: string; price: number }> = [];
+  for (const itemId of needsDirectUrlItemIds) {
+    if (usedItemIds.has(itemId)) continue;
+    const inv = invById.get(itemId);
+    if (!inv) continue;
+    const row = existingChannelByItemId.get(itemId);
+    remainingPlaceholderItems.push({
+      sku: inv.sku,
+      title: inv.title,
+      price: Number(row?.listed_price || inv.target_price || 0) || 0,
+    });
+  }
+
   return NextResponse.json({
     mode: "bulk_scan",
     marketplace,
@@ -792,6 +865,8 @@ export async function POST(request: Request) {
     unmatchedCount,
     unmatchedListings,
     autoLinked: autoLinkedSummary.slice(0, 20),
+    remainingPlaceholderCount: remainingPlaceholderItems.length,
+    remainingPlaceholderItems: remainingPlaceholderItems.slice(0, 15),
   });
 }
 

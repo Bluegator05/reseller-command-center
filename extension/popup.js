@@ -415,8 +415,28 @@ if (btnScanEl) {
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
 
+    const remainingPlaceholders = Array.isArray(res.remainingPlaceholderItems)
+      ? res.remainingPlaceholderItems
+      : [];
+    const remainingCount = Number(res.remainingPlaceholderCount || remainingPlaceholders.length || 0);
+
     scanStatusEl.style.display = "block";
-    scanStatusEl.innerHTML = `<strong>${escapeHtml(String(res.marketplace || "").toUpperCase())} Scan Complete:</strong> Found ${res.scannedCount} active · <strong>${res.matchedCount} auto-linked</strong>${review.length ? ` · ${review.length} need 1-click link` : ""}${unmatched.length ? ` · ${unmatched.length} not in Inventory yet` : ""}.`;
+    scanStatusEl.innerHTML = `<strong>${escapeHtml(String(res.marketplace || "").toUpperCase())} Scan Complete:</strong> Found ${res.scannedCount} active · <strong>${res.matchedCount} auto-linked</strong>${review.length ? ` · ${review.length} need 1-click link` : ""}${remainingCount ? ` · <span style="color:#b45309;">${remainingCount} still missing direct URL</span>` : ""}${unmatched.length ? ` · ${unmatched.length} not in Inventory yet` : ""}.`;
+
+    if (remainingPlaceholders.length > 0) {
+      const remBox = document.createElement("div");
+      remBox.style.cssText =
+        "margin-top:6px;padding:6px 8px;border-radius:6px;background:#fffbeb;border:1px solid #fde68a;font-size:10.5px;color:#92400e;";
+      const listHtml = remainingPlaceholders
+        .slice(0, 8)
+        .map(
+          (r) =>
+            `<div style="margin-top:2px;">• <strong>${escapeHtml(r.sku)}</strong> ($${Number(r.price || 0).toFixed(0)}) — ${escapeHtml(String(r.title || "").slice(0, 52))}</div>`
+        )
+        .join("");
+      remBox.innerHTML = `<strong>Still missing direct ${escapeHtml(String(res.marketplace || "").toUpperCase())} link (${remainingCount}):</strong><div style="opacity:0.85;margin-top:1px;">Not found on this shop page (may be sold/deleted on Depop, or click Link below):</div>${listHtml}`;
+      scanReviewEl.appendChild(remBox);
+    }
 
     if (review.length > 0) {
       for (const m of review) {
