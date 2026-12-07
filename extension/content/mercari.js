@@ -270,82 +270,294 @@
 
   /**
    * Ensures a valid non-Priority Mercari prepaid shipping carrier is selected
-   * AND strictly enforces "Buyer pays" + "Mercari prepaid label" (NEVER
-   * "Ship on your own" and NEVER "I'll pay" / seller-paid free shipping).
+   * AND strictly enforces "Buyer pays" ("Offer buyers free shipping?" = No) +
+   * "Mercari prepaid label" (NEVER "Ship on your own" and NEVER free/seller-paid shipping).
+   *
+   * Zero-false-positive guarantee:
+   * - Never treats document.body as a valid Delivery section.
+   * - Never lets the item's own listing Price input masquerade as a shipping rate.
+   * - Blocks auto-publish if Buyer pays + non-Priority prepaid carrier cannot be positively verified.
    */
   async function ensureMercariShippingSelected(payload, helpers, debugLog, forceSelect = false) {
-    const { setNativeValue, sleep, clickButtonByText } = helpers;
+    const { setNativeValue, sleep, selectNativeOption } = helpers;
 
     const hasCarrierError = () =>
-      /please select a shipping carrier|select a shipping|choose a shipping/i.test(
+      /please select a shipping carrier|select a shipping|choose a shipping|select a delivery/i.test(
         document.body?.innerText || ""
       );
 
+    const containsNonDeliveryFormField = (el) => {
+      if (!el || el === document.body || el === document.documentElement) return true;
+      return Boolean(
+        el.querySelector(
+          'input[data-testid="Title"], input[name="name"], textarea[data-testid="Description"], input[data-testid="Price"], input[name="price"], button[data-testid="ListButton"]'
+        )
+      );
+    };
+
+    const isVisibleEl = (el) => {
+      if (!el || el.closest?.("#rcc-companion-hud")) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return false;
+      const cs = window.getComputedStyle(el);
+      return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+    };
+
+    const SHIPPING_SECTION_RE =
+      /offer buyers free shipping|buyer pays|i['’]ll pay|seller pays|free shipping|prepaid label|ship on your own|select (?:a )?(?:shipping|carrier|delivery)|choose (?:a )?(?:shipping|carrier|delivery)|delivery method|shipping method|package weight|ship(?:s|ping)?\s+from|usps|ups|fedex/i;
+
     const findDeliveryScope = () => {
-      const dialog = Array.from(
-        document.querySelectorAll('[role="dialog"], [aria-modal="true"]')
-      ).find((d) => {
-        if (d.closest("#rcc-companion-hud")) return false;
+      // 1. Check any open Delivery / Shipping modal or drawer first
+      const modalCandidates = Array.from(
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"], div')
+      ).filter((d) => {
+        if (!isVisibleEl(d)) return false;
+        if (containsNonDeliveryFormField(d)) return false;
         const r = d.getBoundingClientRect();
-        if (r.width < 150 || r.height < 150) return false;
-        return /shipping|delivery|carrier|buyer pays|prepaid label|ship on your own/i.test(
-          d.innerText || ""
+        if (r.width < 220 || r.height < 160 || r.height > window.innerHeight + 40) return false;
+        const isRoleDialog =
+          d.getAttribute("role") === "dialog" || d.getAttribute("aria-modal") === "true";
+        if (!isRoleDialog) {
+          const cs = window.getComputedStyle(d);
+          if (cs.position !== "fixed") return false;
+          const z = Number(cs.zIndex || 0);
+          if (!Number.isFinite(z) || z < 20) return false;
+        }
+        const txt = (d.innerText || "").replace(/\s+/g, " ");
+        return /offer buyers free shipping|prepaid label|ship on your own|shipping method|delivery method|select (?:a )?(?:shipping|carrier|delivery)|choose (?:a )?(?:shipping|carrier|delivery)|package weight|usps ground|ups ground|fedex ground/i.test(
+          txt
         );
       });
-      if (dialog) return dialog;
+      if (modalCandidates.length > 0) {
+        modalCandidates.sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          return ra.width * ra.height - rb.width * rb.height;
+        });
+        return { scope: modalCandidates[0], isModal: true, found: true };
+      }
 
-      const heading = Array.from(
-        document.querySelectorAll("h1, h2, h3, h4, label, p, span, div")
-      ).find((el) => {
-        if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return false;
-        const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-        return /^(?:delivery|shipping)(?:\s*(?:method|options?|& delivery|details|\*))?$/i.test(txt);
-      });
-      if (heading) {
-        let box = heading.parentElement;
-        for (let up = 0; up < 6 && box && box !== document.body; up++) {
-          const txt = box.innerText || "";
-          if (
-            /buyer pays|i['’]ll pay|free shipping|prepaid label|ship on your own|select (?:a )?(?:shipping|carrier|delivery)|usps|ups|fedex/i.test(
-              txt
-            ) &&
-            box.getBoundingClientRect().height < 950
-          ) {
-            return box;
+      const climbToDeliveryContainer = (anchor) => {
+        let best = null;
+        let box = anchor;
+        for (let up = 0; up < 8 && box && box !== document.body; up++) {
+          if (containsNonDeliveryFormField(box)) break;
+          const r = box.getBoundingClientRect();
+          const txt = (box.innerText || "").replace(/\s+/g, " ");
+          if (r.height >= 45 && r.height < 1250 && SHIPPING_SECTION_RE.test(txt)) {
+            best = box;
           }
           box = box.parentElement;
         }
+        return best;
+      };
+
+      // 2. Direct data-testid Delivery/Shipping container
+      const testIdEl = Array.from(
+        document.querySelectorAll('[data-testid*="Delivery" i], [data-testid*="Shipping" i]')
+      ).find((el) => isVisibleEl(el) && !containsNonDeliveryFormField(el));
+      if (testIdEl) {
+        const container = climbToDeliveryContainer(testIdEl) || testIdEl;
+        if (!containsNonDeliveryFormField(container)) {
+          return { scope: container, isModal: false, found: true };
+        }
       }
-      return document.body;
+
+      // 3. Heading anchor ("Delivery", "Shipping", "Delivery method", "Shipping method", etc.)
+      //    Allow up to 4 children so headings with required "*" spans or info icons still match!
+      const heading = Array.from(
+        document.querySelectorAll("h1, h2, h3, h4, h5, label, p, span, div")
+      ).find((el) => {
+        if (!isVisibleEl(el) || el.children.length > 4) return false;
+        const r = el.getBoundingClientRect();
+        if (r.height > 80) return false;
+        const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 45) return false;
+        return /^(?:delivery|shipping)(?:\s*(?:method|options?|& delivery|details|info|information|\*))?$/i.test(
+          txt
+        );
+      });
+      if (heading) {
+        const container = climbToDeliveryContainer(heading.parentElement || heading);
+        if (container) return { scope: container, isModal: false, found: true };
+      }
+
+      // 4. Direct content phrase anchor (handles renamed headings)
+      const phraseEl = Array.from(
+        document.querySelectorAll("label, p, span, div, button, h2, h3, h4")
+      ).find((el) => {
+        if (!isVisibleEl(el) || el.children.length > 3) return false;
+        const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 130) return false;
+        return /offer buyers free shipping|\bship on your own\b|\b(?:mercari\s+)?prepaid\s+label\b|\bdelivery\s+method\b|\bshipping\s+method\b|\bselect\s+(?:a\s+)?(?:shipping|delivery|carrier)\b|\bbuyer\s+pays\b/i.test(
+          txt
+        );
+      });
+      if (phraseEl) {
+        const container = climbToDeliveryContainer(phraseEl);
+        if (container) return { scope: container, isModal: false, found: true };
+      }
+
+      return { scope: document.body, isModal: false, found: false };
+    };
+
+    const findAssociatedInput = (el) => {
+      if (!el) return null;
+      if (el.matches?.('input[type="radio"], input[type="checkbox"]')) return el;
+      const nested = el.querySelector?.('input[type="radio"], input[type="checkbox"]');
+      if (nested) return nested;
+      if (el.tagName === "LABEL" && el.htmlFor) {
+        const byFor = document.getElementById(el.htmlFor);
+        if (byFor?.matches?.('input[type="radio"], input[type="checkbox"]')) return byFor;
+      }
+      const closestLabel = el.closest?.("label");
+      const inLabel = closestLabel?.querySelector?.('input[type="radio"], input[type="checkbox"]');
+      if (inLabel) return inLabel;
+      const parentInputs = el.parentElement
+        ? Array.from(
+            el.parentElement.querySelectorAll(':scope > input[type="radio"], :scope > input[type="checkbox"]')
+          )
+        : [];
+      if (parentInputs.length === 1) return parentInputs[0];
+      return null;
     };
 
     const isControlSelected = (el) => {
       if (!el) return false;
-      const radio =
-        el.matches?.('input[type="radio"], input[type="checkbox"]')
-          ? el
-          : el.querySelector?.('input[type="radio"], input[type="checkbox"]');
-      if (radio) return Boolean(radio.checked);
+      const inp = findAssociatedInput(el);
+      if (inp) return Boolean(inp.checked);
       if (
         el.getAttribute?.("aria-checked") === "true" ||
         el.getAttribute?.("aria-pressed") === "true" ||
         el.getAttribute?.("aria-selected") === "true" ||
         el.getAttribute?.("data-selected") === "true" ||
+        el.getAttribute?.("data-checked") === "true" ||
         el.getAttribute?.("data-state") === "checked"
       ) {
         return true;
       }
       const nestedChecked = el.querySelector?.(
-        '[aria-checked="true"], [aria-pressed="true"], [data-state="checked"]'
+        '[aria-checked="true"], [aria-pressed="true"], [aria-selected="true"], [data-selected="true"], [data-checked="true"], [data-state="checked"]'
       );
       return Boolean(nestedChecked);
     };
 
-    const disableFreeShippingSwitch = async (scope) => {
+    const clickControl = async (el) => {
+      if (!el) return;
+      el.scrollIntoView({ block: "center" });
+      await sleep(120);
+      const inp = findAssociatedInput(el);
+      el.click();
+      if (inp && !inp.checked) {
+        inp.click();
+      }
+      await sleep(420);
+    };
+
+    const findSmallestOption = (patterns, scope, rejectRe, minWidth = 36) => {
+      const nodes = Array.from(
+        (scope || document).querySelectorAll(
+          'label, button, [role="radio"], [role="button"], [role="option"], div[tabindex], div, span'
+        )
+      );
+      let best = null;
+      let bestArea = Infinity;
+      for (const el of nodes) {
+        if (!isVisibleEl(el) || el.disabled) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < minWidth || r.width > 760 || r.height < 22 || r.height > 180) continue;
+        const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+        if (!t || t.length > 220) continue;
+        if (rejectRe && rejectRe.test(t)) continue;
+        if (!patterns.some((p) => p.test(t))) continue;
+        const area = r.width * r.height;
+        if (area < bestArea) {
+          bestArea = area;
+          best = el;
+        }
+      }
+      return best;
+    };
+
+    const clickScopedActionButton = async (scope, patterns, rejectRe = /draft|\blist\b/i) => {
+      const root = scope && scope !== document.body ? scope : null;
+      if (!root) return null;
+      const btns = Array.from(root.querySelectorAll('button, [role="button"], a'));
+      for (const pat of patterns) {
+        const hit = btns.find((el) => {
+          if (!isVisibleEl(el) || el.disabled) return false;
+          const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+          if (!txt || txt.length > 60) return false;
+          if (rejectRe && rejectRe.test(txt)) return false;
+          return pat.test(txt);
+        });
+        if (hit) {
+          hit.scrollIntoView({ block: "center" });
+          await sleep(140);
+          hit.click();
+          await sleep(550);
+          return (hit.textContent || "").replace(/\s+/g, " ").trim();
+        }
+      }
+      return null;
+    };
+
+    const captureDeliverySnapshot = (scopeInfo) => {
+      const target = scopeInfo?.scope || document.body;
+      const rawTxt = (target.innerText || "").replace(/\s+/g, " ").trim().slice(0, 320);
+      const controls = Array.from(
+        target.querySelectorAll(
+          'button, [role="button"], [role="radio"], [role="switch"], input[type="radio"], input[type="checkbox"], select'
+        )
+      )
+        .filter((el) => !el.closest("#rcc-companion-hud"))
+        .slice(0, 12)
+        .map((el) => {
+          const label = (
+            el.textContent ||
+            el.getAttribute("aria-label") ||
+            el.closest("label")?.textContent ||
+            el.getAttribute("name") ||
+            el.getAttribute("data-testid") ||
+            el.tagName
+          )
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 42);
+          const sel = isControlSelected(el) ? "*" : "";
+          return `${label}${sel}`;
+        })
+        .filter(Boolean);
+      return `DeliveryDOM[found=${Boolean(scopeInfo?.found)},modal=${Boolean(scopeInfo?.isModal)},tid=${
+        target.getAttribute?.("data-testid") || target.tagName
+      }]: "${rawTxt}" | controls=[${controls.join(", ")}]`;
+    };
+
+    const findOfferFreeShippingGroup = (scope) => {
+      if (!scope) return null;
+      const candidates = Array.from(scope.querySelectorAll("div, section, fieldset")).filter((el) => {
+        if (!isVisibleEl(el) || containsNonDeliveryFormField(el)) return false;
+        const r = el.getBoundingClientRect();
+        if (r.height < 36 || r.height > 340) return false;
+        const t = (el.innerText || "").replace(/\s+/g, " ");
+        return /offer\s+buyers\s+free\s+shipping|who\s+pays\s+(?:for\s+)?shipping/i.test(t);
+      });
+      if (candidates.length === 0) return null;
+      candidates.sort((a, b) => {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        return ra.width * ra.height - rb.width * rb.height;
+      });
+      return candidates[0];
+    };
+
+    const disableFreeShippingControls = async (scope) => {
+      let changed = false;
+      if (!scope) return false;
+
+      // A. Free Shipping checkbox / switch
       const switches = Array.from(
-        (scope || document).querySelectorAll('input[type="checkbox"], [role="switch"]')
+        scope.querySelectorAll('input[type="checkbox"], [role="switch"]')
       );
       for (const sw of switches) {
         if (sw.closest("#rcc-companion-hud") || sw.disabled) continue;
@@ -358,79 +570,120 @@
           .trim();
         if (!/free\s*shipping|i['’]ll\s*pay|seller\s*pays/i.test(parentText)) continue;
         if (isControlSelected(sw)) {
-          sw.scrollIntoView({ block: "center" });
-          await sleep(120);
-          sw.click();
-          await sleep(350);
+          await clickControl(sw);
           debugLog.push("Shipping: turned OFF Free Shipping toggle");
-          return true;
+          changed = true;
         }
       }
-      return false;
-    };
 
-    const findSmallestOption = (patterns, scope, rejectRe) => {
-      const nodes = Array.from(
-        (scope || document).querySelectorAll(
-          'label, button, [role="radio"], [role="button"], [role="option"], div[tabindex], div'
-        )
+      // B. Mercari's "Offer buyers free shipping?" -> Yes / No group
+      const freeGroup = findOfferFreeShippingGroup(scope);
+      if (freeGroup) {
+        const noOpt = findSmallestOption(
+          [/^no\b/i, /\bbuyer\s+pays\b/i],
+          freeGroup,
+          /\byes\b|i['’]ll pay|seller pays/i,
+          28
+        );
+        if (noOpt && !isControlSelected(noOpt)) {
+          await clickControl(noOpt);
+          debugLog.push(
+            `Shipping: clicked "${(noOpt.textContent || "No").replace(/\s+/g, " ").trim().slice(0, 30)}" for Offer buyers free shipping`
+          );
+          changed = true;
+        }
+      }
+
+      // C. Explicit "Buyer pays" radio/card
+      const buyerOpt = findSmallestOption(
+        [/^buyer pays\b/i, /\bbuyer pays\b/i],
+        scope,
+        /i['’]ll pay|seller pays|ship on your own|offer buyers free shipping/i,
+        48
       );
-      let best = null;
-      let bestArea = Infinity;
-      for (const el of nodes) {
-        if (el.closest("#rcc-companion-hud") || el.disabled) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width < 55 || r.width > 760 || r.height < 24 || r.height > 170) continue;
-        const cs = window.getComputedStyle(el);
-        if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
-        const t = (el.innerText || "").replace(/\s+/g, " ").trim();
-        if (!t || t.length > 200) continue;
-        if (rejectRe && rejectRe.test(t)) continue;
-        if (!patterns.some((p) => p.test(t))) continue;
-        const area = r.width * r.height;
-        if (area < bestArea) {
-          bestArea = area;
-          best = el;
+      if (buyerOpt && !isControlSelected(buyerOpt)) {
+        await clickControl(buyerOpt);
+        debugLog.push("Shipping: selected Buyer pays");
+        changed = true;
+      }
+
+      // D. Native <select> if Mercari renders one inside Delivery
+      const selects = Array.from(scope.querySelectorAll("select"));
+      for (const sel of selects) {
+        if (!isVisibleEl(sel) || sel.disabled) continue;
+        const opts = Array.from(sel.options || []);
+        const curText = sel.selectedOptions?.[0]?.textContent || "";
+        if (/ship on your own|free shipping|i['’]ll pay|seller pays|^yes$/i.test(curText.trim())) {
+          const goodOpt = opts.find((o) =>
+            /prepaid|buyer pays|^no$/i.test((o.textContent || "").trim())
+          );
+          if (goodOpt && typeof selectNativeOption === "function") {
+            selectNativeOption(sel, goodOpt.textContent.trim());
+            await sleep(400);
+            debugLog.push(`Shipping: switched select -> "${goodOpt.textContent.trim()}"`);
+            changed = true;
+          }
         }
       }
-      return best;
+
+      return changed;
     };
 
-    const clickOptionIfUnselected = async (patterns, label, scope, rejectRe) => {
-      const opt = findSmallestOption(patterns, scope, rejectRe);
-      if (!opt) return "missing";
-      if (isControlSelected(opt)) return "already";
-      opt.scrollIntoView({ block: "center" });
-      await sleep(120);
-      const radio = opt.querySelector?.('input[type="radio"]');
-      if (radio) {
-        radio.click();
-      } else {
-        opt.click();
-      }
-      await sleep(400);
-      debugLog.push(`Shipping: selected ${label}`);
-      return "clicked";
+    const enforcePrepaidLabelOption = async (scope) => {
+      if (!scope) return false;
+      const prepaidOpt = findSmallestOption(
+        [
+          /^(?:mercari\s+)?prepaid\s+label\b/i,
+          /\b(?:mercari\s+)?prepaid\s+label\b/i,
+          /^mercari\s+shipping\b/i,
+          /\bmercari\s+shipping\s+label\b/i,
+        ],
+        scope,
+        /ship on your own|local|pick\s*up/i,
+        55
+      );
+      if (!prepaidOpt) return false;
+      if (isControlSelected(prepaidOpt)) return false;
+      await clickControl(prepaidOpt);
+      debugLog.push("Shipping: selected Mercari prepaid label");
+      return true;
     };
 
-    const isSellerPaidOrOwnLabelActive = (scope) => {
+    const checkSellerPaidOrOwnLabel = (scope) => {
+      if (!scope) return { active: true, reason: "no scope" };
+
       const ownOpt = findSmallestOption(
         [/^ship on your own\b/i, /\bship on your own\b/i],
         scope,
-        /prepaid|buyer pays/i
+        /prepaid|buyer pays/i,
+        55
       );
-      if (ownOpt && isControlSelected(ownOpt)) return true;
+      if (ownOpt && isControlSelected(ownOpt)) {
+        return { active: true, reason: "Ship on your own radio selected" };
+      }
 
       const sellerPaysOpt = findSmallestOption(
         [/^i['’]ll pay\b/i, /\bi['’]ll pay\b/i, /^seller pays\b/i, /^free shipping\b/i],
         scope,
-        /buyer pays/i
+        /buyer pays|offer buyers free shipping/i,
+        48
       );
-      if (sellerPaysOpt && isControlSelected(sellerPaysOpt)) return true;
+      if (sellerPaysOpt && isControlSelected(sellerPaysOpt)) {
+        return { active: true, reason: "Seller pays / Free shipping selected" };
+      }
+
+      // Check "Offer buyers free shipping?" -> Yes selected
+      const freeGroup = findOfferFreeShippingGroup(scope);
+      if (freeGroup) {
+        const yesOpt = findSmallestOption([/^yes\b/i], freeGroup, /\bno\b|buyer pays/i, 24);
+        if (yesOpt && isControlSelected(yesOpt)) {
+          return { active: true, reason: "Offer buyers free shipping = Yes" };
+        }
+      }
 
       // Check any Free Shipping switch explicitly turned ON
       const switches = Array.from(
-        (scope || document).querySelectorAll('input[type="checkbox"], [role="switch"]')
+        scope.querySelectorAll('input[type="checkbox"], [role="switch"]')
       );
       for (const sw of switches) {
         if (sw.closest("#rcc-companion-hud")) continue;
@@ -440,191 +693,223 @@
           ""
         ).replace(/\s+/g, " ");
         if (/free\s*shipping|i['’]ll\s*pay|seller\s*pays/i.test(txt) && isControlSelected(sw)) {
-          return true;
+          return { active: true, reason: "Free shipping switch ON" };
         }
       }
 
-      // Collapsed summary row check (e.g. "Delivery: Ship on your own · Free shipping")
-      const scopeText = (scope?.innerText || "").replace(/\s+/g, " ");
-      const hasCollapsedOwnOrFree =
-        /\bship on your own\b/i.test(scopeText) &&
-        !/\b(?:mercari\s+)?prepaid\s+label\b/i.test(scopeText);
-      const hasCollapsedSellerPays =
-        /\b(?:i['’]ll pay|seller pays|free shipping)\b/i.test(scopeText) &&
-        !/\bbuyer pays\b/i.test(scopeText);
-      return hasCollapsedOwnOrFree || hasCollapsedSellerPays;
+      // Collapsed summary row check (ONLY valid when scope is a bounded Delivery container!)
+      if (scope !== document.body && !containsNonDeliveryFormField(scope)) {
+        const scopeText = (scope.innerText || "").replace(/\s+/g, " ");
+        const cleanedNoPrompt = scopeText.replace(/offer\s+buyers\s+free\s+shipping\??/gi, " ");
+        const hasBothModeRadios =
+          /\bship on your own\b/i.test(scopeText) &&
+          /\b(?:mercari\s+)?prepaid\s+label\b/i.test(scopeText);
+        if (/\bship on your own\b/i.test(scopeText) && !hasBothModeRadios) {
+          return { active: true, reason: "Delivery summary shows Ship on your own" };
+        }
+        if (/provide\s+your\s+own\s+label|buy\s+your\s+own\s+label|ship\s+it\s+yourself/i.test(scopeText)) {
+          return { active: true, reason: "Delivery summary requires seller's own label" };
+        }
+        if (
+          /\b(?:i['’]ll pay|seller pays|free shipping|you pay)\b/i.test(cleanedNoPrompt) &&
+          !/\bbuyer pays\b/i.test(cleanedNoPrompt)
+        ) {
+          return { active: true, reason: "Delivery summary shows Free shipping / Seller pays" };
+        }
+      }
+
+      return { active: false, reason: "" };
     };
 
-    const findOpenOrEditTrigger = (scope, allowEditButton) =>
-      Array.from(
-        (scope || document).querySelectorAll('button, [role="button"], a')
-      ).find((el) => {
-        if (el.disabled || el.closest("#rcc-companion-hud")) return false;
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return false;
-        const t = (el.textContent || "").replace(/\s+/g, " ").trim();
-        if (
-          /^(?:select|choose|add)\s+(?:a\s+)?(?:shipping\s+)?(?:carrier|shipping|delivery|method)$/i.test(
-            t
-          )
-        ) {
-          return true;
-        }
-        if (allowEditButton && /^(?:edit|change)(?:\s+(?:shipping|delivery))?$/i.test(t)) {
-          return true;
-        }
-        return false;
-      });
-
-    let scope = findDeliveryScope();
-    await disableFreeShippingSwitch(scope);
-    let sellerOwnActive = isSellerPaidOrOwnLabelActive(scope);
-
-    // 1. If Mercari defaulted to "Ship on your own" or "I'll pay" in a collapsed card,
-    //    click Edit/Change inside the Delivery section so we can switch it back!
-    if (sellerOwnActive || forceSelect) {
-      const editTrigger = findOpenOrEditTrigger(scope, scope !== document.body);
-      if (editTrigger) {
-        editTrigger.scrollIntoView({ block: "center" });
-        await sleep(150);
-        editTrigger.click();
-        await sleep(550);
-        debugLog.push(
-          `Shipping: opened "${(editTrigger.textContent || "").trim()}" to enforce Buyer pays + Prepaid`
-        );
-        scope = findDeliveryScope();
+    const verifyBuyerPaysPrepaid = (scopeInfo) => {
+      if (!scopeInfo || !scopeInfo.found || !scopeInfo.scope || scopeInfo.scope === document.body) {
+        return { ok: false, reason: "Delivery section not isolated" };
       }
-    }
+      if (scopeInfo.isModal) {
+        return { ok: false, reason: "Delivery modal is still open" };
+      }
+      if (containsNonDeliveryFormField(scopeInfo.scope)) {
+        return { ok: false, reason: "Delivery scope leaked into Price/Title form" };
+      }
+      if (hasCarrierError()) {
+        return { ok: false, reason: "Mercari shows carrier validation error" };
+      }
 
-    // 2. ALWAYS enforce "Buyer pays" + "Mercari prepaid label" (NEVER Ship on your own / I'll pay)
-    await disableFreeShippingSwitch(scope);
+      const sellerCheck = checkSellerPaidOrOwnLabel(scopeInfo.scope);
+      if (sellerCheck.active) {
+        return { ok: false, reason: sellerCheck.reason };
+      }
 
-    const buyerRes = await clickOptionIfUnselected(
-      [/^buyer pays\b/i, /\bbuyer pays\b/i],
-      "Buyer pays",
-      scope,
-      /i['’]ll pay|seller pays|ship on your own/i
-    );
-    if (buyerRes === "clicked") {
-      scope = findDeliveryScope();
-    }
+      const txt = (scopeInfo.scope.innerText || "").replace(/\s+/g, " ");
+      // If both "Prepaid label" and "Ship on your own" are visible inline, require Prepaid to be selected
+      // or a concrete non-Priority carrier + shipping price to be displayed.
+      const hasNonPriorityCarrier =
+        /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|smartpost|home\s*delivery|ground))/i.test(
+          txt
+        ) ||
+        (/\b(?:usps|ups|fedex)\b/i.test(txt) &&
+          !/priority\s*mail|\bpriority\b/i.test(txt) &&
+          /\$\s*[1-9]\d*(?:\.\d{2})?/.test(txt));
 
-    const prepaidRes = await clickOptionIfUnselected(
-      [/^(?:mercari\s+)?prepaid\s+label\b/i, /\b(?:mercari\s+)?prepaid\s+label\b/i, /^mercari\s+shipping\b/i],
-      "Mercari prepaid label",
-      scope,
-      /ship on your own|local/i
-    );
-    if (prepaidRes === "clicked") {
-      scope = findDeliveryScope();
-    }
+      const hasNonZeroDollarRate = /\$\s*[1-9]\d*(?:\.\d{2})?/.test(txt);
 
-    // Re-check "Buyer pays" in case switching to Prepaid Label revealed the Who Pays toggle
-    if (buyerRes === "missing") {
-      await clickOptionIfUnselected(
-        [/^buyer pays\b/i, /\bbuyer pays\b/i],
-        "Buyer pays",
+      if (!hasNonPriorityCarrier || !hasNonZeroDollarRate) {
+        return {
+          ok: false,
+          reason: `Missing verified non-Priority carrier/rate (carrier=${hasNonPriorityCarrier}, rate=${hasNonZeroDollarRate})`,
+        };
+      }
+
+      // If "Offer buyers free shipping?" is visible inline, ensure "Yes" is NOT selected and "No" IS selected (if radio exists)
+      const freeGroup = findOfferFreeShippingGroup(scopeInfo.scope);
+      if (freeGroup) {
+        const noOpt = findSmallestOption([/^no\b/i, /\bbuyer\s+pays\b/i], freeGroup, /\byes\b/i, 24);
+        const noInput = findAssociatedInput(noOpt);
+        if (noInput && !noInput.checked) {
+          return { ok: false, reason: "Offer buyers free shipping radio is not set to No" };
+        }
+      }
+
+      return { ok: true, reason: "verified" };
+    };
+
+    const openDeliveryEditor = async (scopeInfo) => {
+      if (!scopeInfo?.found || scopeInfo.isModal) return false;
+      const scope = scopeInfo.scope;
+
+      // 1. Explicit Edit / Change / Select shipping / Select carrier button inside Delivery scope
+      const clickedBtn = await clickScopedActionButton(
         scope,
-        /i['’]ll pay|seller pays|ship on your own/i
+        [
+          /^(?:select|choose|add)\s+(?:a\s+)?(?:shipping\s+)?(?:carrier|shipping|delivery|method|option)$/i,
+          /^(?:edit|change)(?:\s+(?:shipping|delivery|method))?$/i,
+          /^select$/i,
+        ],
+        /draft|\blist\b|address|ship from|zip/i
       );
-      scope = findDeliveryScope();
-    }
+      if (clickedBtn) {
+        debugLog.push(`Shipping: clicked "${clickedBtn}" to open Delivery editor`);
+        return true;
+      }
 
-    sellerOwnActive = isSellerPaidOrOwnLabelActive(scope);
+      // 2. Clickable Delivery summary row/card (e.g. "Ship on your own >" or "Delivery method >")
+      const row = Array.from(
+        scope.querySelectorAll('button, [role="button"], a, div[tabindex], div')
+      )
+        .filter((el) => {
+          if (!isVisibleEl(el) || el.disabled || containsNonDeliveryFormField(el)) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 110 || r.width > 760 || r.height < 30 || r.height > 150) return false;
+          const t = (el.innerText || "").replace(/\s+/g, " ").trim();
+          if (!t || t.length > 180) return false;
+          if (/ship\s+from|zip\s*code/i.test(t) && !/ship on your own|free shipping|select/i.test(t)) {
+            return false;
+          }
+          const isInteractive =
+            el.matches('button, [role="button"], a, [tabindex]') ||
+            window.getComputedStyle(el).cursor === "pointer";
+          if (!isInteractive) return false;
+          return /ship on your own|free shipping|select (?:a )?(?:shipping|delivery|carrier)|choose (?:a )?(?:shipping|delivery|carrier)|delivery method|shipping method|buyer pays|prepaid/i.test(
+            t
+          );
+        })
+        .sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          return ra.width * ra.height - rb.width * rb.height;
+        })[0];
 
-    // 3. Check if Mercari ALREADY has a valid non-Priority Buyer-Pays prepaid carrier selected
-    const scopeText = (scope?.innerText || "").replace(/\s+/g, " ");
-    const openTrigger = findOpenOrEditTrigger(scope, false);
-    const hasPrepaidCarrierText =
-      /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|home\s*delivery|ground))/i.test(
-        scopeText
-      );
-    const hasDollarShippingPrice = /\$\s*[1-9]\d*(?:\.\d{2})?/.test(scopeText);
-    const alreadyHasCarrier =
-      !sellerOwnActive &&
-      buyerRes !== "clicked" &&
-      prepaidRes !== "clicked" &&
-      hasPrepaidCarrierText &&
-      hasDollarShippingPrice &&
-      !hasCarrierError();
+      if (row) {
+        row.scrollIntoView({ block: "center" });
+        await sleep(140);
+        row.click();
+        await sleep(600);
+        debugLog.push(
+          `Shipping: clicked Delivery row "${(row.innerText || "").replace(/\s+/g, " ").trim().slice(0, 45)}"`
+        );
+        return true;
+      }
 
-    if (!forceSelect && alreadyHasCarrier && !openTrigger) {
-      debugLog.push("Shipping: Buyer pays + Prepaid carrier ✓");
-      return true;
-    }
+      return false;
+    };
 
-    // 4. Click "Select carrier" / "Select shipping" trigger if present
-    if (openTrigger) {
-      openTrigger.scrollIntoView({ block: "center" });
-      await sleep(150);
-      openTrigger.click();
-      await sleep(600);
-      debugLog.push(`Shipping: opened "${(openTrigger.textContent || "").trim()}"`);
-      scope = findDeliveryScope();
-    }
+    const fillPackageWeightIfVisible = async (scope) => {
+      if (!scope) return false;
+      const findWeightInput = (unitRe, testIdPart) => {
+        const direct = scope.querySelector(
+          `input[data-testid*="${testIdPart}" i], input[name*="${testIdPart}" i], input[placeholder*="${testIdPart}" i], input[aria-label*="${testIdPart}" i]`
+        );
+        if (direct && isVisibleEl(direct)) return direct;
+        return (
+          Array.from(scope.querySelectorAll('input[type="text"], input[type="number"], input:not([type])')).find(
+            (inp) => {
+              if (!isVisibleEl(inp) || inp.disabled) return false;
+              const meta = `${inp.getAttribute("name") || ""} ${inp.getAttribute("placeholder") || ""} ${inp.getAttribute("aria-label") || ""} ${inp.getAttribute("data-testid") || ""} ${inp.closest("label, div")?.innerText || ""}`;
+              return unitRe.test(meta);
+            }
+          ) || null
+        );
+      };
 
-    // 5. Fill package weight (lb / oz) if inputs are visible and blank/zero
-    const lbInput =
-      scope.querySelector(
-        'input[data-testid*="Pound"], input[name*="pound" i], input[placeholder*="lb" i], input[aria-label*="pound" i]'
-      ) ||
-      document.querySelector(
-        'input[data-testid*="Pound"], input[name*="pound" i], input[placeholder*="lb" i], input[aria-label*="pound" i]'
-      );
-    const ozInput =
-      scope.querySelector(
-        'input[data-testid*="Ounce"], input[name*="ounce" i], input[placeholder*="oz" i], input[aria-label*="ounce" i]'
-      ) ||
-      document.querySelector(
-        'input[data-testid*="Ounce"], input[name*="ounce" i], input[placeholder*="oz" i], input[aria-label*="ounce" i]'
-      );
-    if (lbInput || ozInput) {
+      const lbInput = findWeightInput(/\b(?:lb|lbs|pound|pounds)\b/i, "Pound");
+      const ozInput = findWeightInput(/\b(?:oz|ounce|ounces)\b/i, "Ounce");
+      if (!lbInput && !ozInput) return false;
+
       const curLb = Number(lbInput?.value || 0);
       const curOz = Number(ozInput?.value || 0);
-      if (curLb === 0 && curOz === 0) {
-        const totalOz = Math.max(4, Math.round(Number(payload.weightOz) || 12));
-        const lbs = Math.floor(totalOz / 16);
-        const oz = lbs > 0 ? totalOz % 16 : totalOz;
+      const curTotalOz = (Number.isFinite(curLb) ? curLb : 0) * 16 + (Number.isFinite(curOz) ? curOz : 0);
+      const hasExplicitWeight = Number(payload.weightOz) > 0;
+      const targetTotalOz = hasExplicitWeight
+        ? Math.max(4, Math.ceil(Number(payload.weightOz)))
+        : 12;
+
+      if (curTotalOz === 0 || (hasExplicitWeight && Math.abs(curTotalOz - targetTotalOz) >= 4)) {
+        const lbs = Math.floor(targetTotalOz / 16);
+        const oz = lbs > 0 ? targetTotalOz % 16 : targetTotalOz;
         if (lbInput) setNativeValue(lbInput, String(lbs));
         if (ozInput) setNativeValue(ozInput, String(oz));
         await sleep(450);
         debugLog.push(`Shipping: set weight ${lbs}lb ${oz}oz`);
-        await clickButtonByText([/^calculate$/i, /^next$/i, /^continue$/i], 1200);
-        await sleep(500);
-        scope = findDeliveryScope();
+        const nextClicked = await clickScopedActionButton(scope, [
+          /^calculate$/i,
+          /^next$/i,
+          /^continue$/i,
+          /^view\s+shipping/i,
+          /^select\s+carrier$/i,
+          /^choose\s+carrier$/i,
+        ]);
+        if (nextClicked) {
+          debugLog.push(`Shipping: clicked "${nextClicked}" after weight`);
+        }
+        return true;
       }
-    }
+      return false;
+    };
 
-    // 6. Pick the best non-Priority prepaid carrier card/radio (NO Priority Mail, NO Ship on your own)
-    const carrierPatterns = [
-      /usps\s*ground\s*advantage/i,
-      /ups\s*(?:ground\s*saver|surepost)/i,
-      /fedex\s*ground\s*economy/i,
-      /ups\s*ground/i,
-      /fedex\s*(?:home|ground)/i,
-      /\b(?:usps|ups|fedex)\b.*\$\s*\d/i,
-    ];
-
-    const pickCarrier = async () => {
+    const pickNonPriorityCarrier = async (scope) => {
+      if (!scope) return false;
+      const carrierPatterns = [
+        /usps\s*ground\s*advantage/i,
+        /ups\s*(?:ground\s*saver|surepost)/i,
+        /fedex\s*(?:ground\s*economy|smartpost)/i,
+        /ups\s*ground/i,
+        /fedex\s*(?:home\s*delivery|ground)/i,
+        /\b(?:usps|ups|fedex)\b.*\$\s*[1-9]/i,
+      ];
       const nodes = Array.from(
-        (scope || document).querySelectorAll(
-          'label, [role="radio"], [role="option"], button, div[tabindex], div'
-        )
+        scope.querySelectorAll('label, [role="radio"], [role="option"], button, div[tabindex], div')
       );
       for (const pat of carrierPatterns) {
         let best = null;
         let bestArea = Infinity;
         for (const el of nodes) {
-          if (el.closest("#rcc-companion-hud") || el.disabled) continue;
+          if (!isVisibleEl(el) || el.disabled || containsNonDeliveryFormField(el)) continue;
           const r = el.getBoundingClientRect();
-          if (r.width < 120 || r.width > 760 || r.height < 34 || r.height > 180) continue;
-          const cs = window.getComputedStyle(el);
-          if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+          if (r.width < 110 || r.width > 760 || r.height < 30 || r.height > 190) continue;
           const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
-          if (!txt || txt.length > 220) continue;
-          // Strictly forbid USPS Priority Mail, Ship on your own, and Free/Seller-paid shipping!
+          if (!txt || txt.length > 240) continue;
           if (
-            /priority\s*mail|\bpriority\b|ship on your own|i['’]ll pay|seller pays/i.test(
+            /priority\s*mail|\bpriority\b|ship on your own|i['’]ll pay|seller pays|free shipping|local|pick\s*up|\$0(?:\.00)?\b/i.test(
               txt
             )
           ) {
@@ -638,17 +923,9 @@
           }
         }
         if (best) {
-          best.scrollIntoView({ block: "center" });
-          await sleep(150);
-          const radio = best.querySelector('input[type="radio"]');
-          if (radio) {
-            radio.click();
-          } else {
-            best.click();
-          }
-          await sleep(350);
+          await clickControl(best);
           debugLog.push(
-            `Shipping: selected carrier "${(best.innerText || "").replace(/\s+/g, " ").trim().slice(0, 50)}"`
+            `Shipping: selected carrier "${(best.innerText || "").replace(/\s+/g, " ").trim().slice(0, 55)}"`
           );
           return true;
         }
@@ -656,41 +933,129 @@
       return false;
     };
 
-    const picked = await pickCarrier();
-
-    // 7. Final check on "Buyer pays" & Free Shipping toggle in case they appeared after selecting weight/carrier
-    await disableFreeShippingSwitch(findDeliveryScope());
-    await clickOptionIfUnselected(
-      [/^buyer pays\b/i, /\bbuyer pays\b/i],
-      "Buyer pays",
-      findDeliveryScope(),
-      /i['’]ll pay|seller pays|ship on your own/i
-    );
-
-    // 8. Save modal if a shipping carrier modal is open
-    if (picked || buyerRes === "clicked" || prepaidRes === "clicked") {
-      await clickButtonByText([/^save$/i, /^confirm$/i, /^done$/i, /^select$/i], 1500);
-      await sleep(450);
+    // Fast-path: ONLY skip if Delivery is ALREADY strictly verified as Buyer pays + Prepaid non-Priority carrier!
+    let scopeInfo = findDeliveryScope();
+    if (!forceSelect) {
+      const initialCheck = verifyBuyerPaysPrepaid(scopeInfo);
+      if (initialCheck.ok) {
+        debugLog.push("Shipping: Buyer pays + Prepaid carrier already verified ✓");
+        return true;
+      }
     }
 
-    // 9. STRICT FINAL VERIFICATION: Never return true if Ship on your own / Free shipping is STILL active!
-    const finalScope = findDeliveryScope();
-    const stillSellerOwn = isSellerPaidOrOwnLabelActive(finalScope);
-    const finalText = (finalScope?.innerText || "").replace(/\s+/g, " ");
-    const finalHasPrepaidCarrier =
-      /(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|home\s*delivery|ground)|\b(?:usps|ups|fedex)\b.*\$\s*\d)/i.test(
-        finalText
+    // Multi-pass convergence loop (handles collapsed card -> modal -> Step 1 Free Shipping/Prepaid/Weight -> Step 2 Carrier -> Save)
+    for (let pass = 0; pass < 3; pass++) {
+      scopeInfo = findDeliveryScope();
+
+      // If Delivery section is not isolated yet, scroll down toward Delivery/Price area and re-check
+      if (!scopeInfo.found) {
+        const priceEl = document.querySelector('input[data-testid="Price"], input[name="price"]');
+        if (priceEl) {
+          priceEl.scrollIntoView({ block: "center" });
+          await sleep(350);
+          scopeInfo = findDeliveryScope();
+        }
+      }
+
+      if (!scopeInfo.found) {
+        debugLog.push(`Shipping: pass ${pass + 1} could not isolate Delivery section`);
+        break;
+      }
+
+      const scope = scopeInfo.scope;
+      const sellerCheck = checkSellerPaidOrOwnLabel(scope);
+      const hasInlineControls = Boolean(
+        findOfferFreeShippingGroup(scope) ||
+          findSmallestOption(
+            [/\b(?:mercari\s+)?prepaid\s+label\b/i, /\bbuyer pays\b/i],
+            scope,
+            /ship on your own/i,
+            48
+          ) ||
+          scope.querySelector('input[type="radio"]')
       );
-    if (stillSellerOwn) {
-      debugLog.push("Shipping: BLOCKED — still on Ship on your own / Seller pays!");
-      return false;
+
+      // Step 1: Open collapsed Delivery card / modal if needed
+      if (!scopeInfo.isModal && (sellerCheck.active || forceSelect || !hasInlineControls)) {
+        const opened = await openDeliveryEditor(scopeInfo);
+        if (opened) {
+          scopeInfo = findDeliveryScope();
+        }
+      }
+
+      const activeScope = scopeInfo.scope;
+
+      // Step 2: Turn OFF Free Shipping / select "No" on "Offer buyers free shipping?" / click "Buyer pays"
+      await disableFreeShippingControls(activeScope);
+
+      // Step 3: Select "Mercari prepaid label" / "Prepaid label" (NEVER Ship on your own)
+      const clickedPrepaid = await enforcePrepaidLabelOption(activeScope);
+      if (clickedPrepaid) {
+        scopeInfo = findDeliveryScope();
+        // Mercari often defaults "Offer buyers free shipping?" to Yes right after choosing Prepaid label!
+        await disableFreeShippingControls(scopeInfo.scope);
+      }
+
+      // Step 4: Fill weight (lb / oz) & advance wizard if shown
+      await fillPackageWeightIfVisible(scopeInfo.scope);
+      scopeInfo = findDeliveryScope();
+
+      // If there's a "Select carrier" / "Select shipping" / "Next" / "Continue" button inside the Delivery scope, click it
+      const stepBtn = await clickScopedActionButton(scopeInfo.scope, [
+        /^(?:select|choose)\s+(?:a\s+)?(?:shipping\s+)?carrier$/i,
+        /^view\s+shipping\s+options$/i,
+        /^next$/i,
+        /^continue$/i,
+      ]);
+      if (stepBtn) {
+        debugLog.push(`Shipping: advanced via "${stepBtn}"`);
+        scopeInfo = findDeliveryScope();
+      }
+
+      // Step 5: Pick non-Priority Mercari prepaid carrier
+      const pickedCarrier = await pickNonPriorityCarrier(scopeInfo.scope);
+
+      // Step 6: Re-enforce "No" / "Buyer pays" after carrier selection (in case it sits below carriers)
+      await disableFreeShippingControls(findDeliveryScope().scope);
+
+      // Step 7: Save / Confirm inside the Delivery modal/section (NEVER clicking outer Save draft / List)
+      scopeInfo = findDeliveryScope();
+      if (scopeInfo.isModal || pickedCarrier || clickedPrepaid) {
+        const savedLabel = await clickScopedActionButton(scopeInfo.scope, [
+          /^save$/i,
+          /^save\s+(?:shipping|delivery)$/i,
+          /^confirm$/i,
+          /^done$/i,
+          /^apply$/i,
+          /^update$/i,
+          /^select$/i,
+        ]);
+        if (savedLabel) {
+          debugLog.push(`Shipping: clicked "${savedLabel}"`);
+          await sleep(500);
+        }
+      }
+
+      // Step 8: Strict verification after this pass
+      const postScope = findDeliveryScope();
+      const verified = verifyBuyerPaysPrepaid(postScope);
+      if (verified.ok) {
+        debugLog.push("Shipping: Verified Buyer pays + Mercari prepaid label ✓");
+        return true;
+      }
+      debugLog.push(`Shipping: pass ${pass + 1} not verified yet (${verified.reason})`);
     }
-    if (picked || finalHasPrepaidCarrier) {
+
+    // Final strict check + DOM snapshot so if Mercari changed a button label we see it immediately
+    const finalScope = findDeliveryScope();
+    const finalCheck = verifyBuyerPaysPrepaid(finalScope);
+    if (finalCheck.ok) {
       debugLog.push("Shipping: Verified Buyer pays + Mercari prepaid label ✓");
       return true;
     }
 
-    debugLog.push("Shipping: could not verify Buyer pays + Mercari prepaid carrier");
+    debugLog.push(`Shipping: BLOCKED (${finalCheck.reason})`);
+    debugLog.push(captureDeliverySnapshot(finalScope));
     return false;
   }
 
@@ -1979,7 +2344,12 @@
 
         // 5.5 Shipping Carrier (ensure non-Priority Buyer-Pays prepaid carrier is selected)
         await dismissMercariTemplatesModal(sleep, debugLog);
-        await ensureMercariShippingSelected(payload, mercariHelpers, debugLog, false);
+        let shippingVerified = await ensureMercariShippingSelected(
+          payload,
+          mercariHelpers,
+          debugLog,
+          false
+        );
 
         // 6. Whole-dollar Price ($5+) + Disable Mercari Smart Pricing
         const priceInput = await waitForSelector(
@@ -2002,13 +2372,14 @@
           `${uploadedCount} photos`,
           conditionMatched ? `Condition ✓ (${targetCond})` : `Condition: pick "${targetCond}"`,
           sizeMatched ? null : `Size: pick size`,
+          shippingVerified ? "Shipping ✓ (Buyer pays · Prepaid)" : "Shipping: verify Prepaid + Buyer pays",
           `$${Math.max(5, Math.round(Number(payload.suggestedPrice || 0)))}`,
         ]
           .filter(Boolean)
           .join(" · ");
 
         if (debugLog.length > 0) {
-          console.log("[RCC Mercari v1.1.8]", debugLog.join(" | "));
+          console.log("[RCC Mercari v1.1.42]", debugLog.join(" | "));
         }
 
         // 7. Auto-Publish: If Condition was selected, wait for photos to settle & click the purple "List" button!
@@ -2016,7 +2387,7 @@
         if (conditionMatched) {
           showRccHud({
             title: `Publishing to Mercari (${payload.sku || "SKU"})`,
-            message: `${fieldSummary}. Waiting for photos to finish uploading, then clicking List...`,
+            message: `${fieldSummary}. Waiting for photos to finish uploading, then verifying shipping & clicking List...`,
             tone: "info",
           });
 
@@ -2039,7 +2410,7 @@
               debugLog
             );
           }
-          let shippingVerified = await ensureMercariShippingSelected(
+          shippingVerified = await ensureMercariShippingSelected(
             payload,
             mercariHelpers,
             debugLog,
@@ -2113,15 +2484,20 @@
               }
               if (/shipping|carrier|delivery/i.test(validationError)) {
                 debugLog.push(`Auto-fix shipping after error: ${validationError}`);
-                await ensureMercariShippingSelected(payload, mercariHelpers, debugLog, true);
-                fixedSomething = true;
+                shippingVerified = await ensureMercariShippingSelected(
+                  payload,
+                  mercariHelpers,
+                  debugLog,
+                  true
+                );
+                if (shippingVerified) fixedSomething = true;
               }
               if (/floor price/i.test(validationError)) {
                 debugLog.push(`Auto-fix smart pricing after error: ${validationError}`);
                 await disableMercariSmartPricing(sleep, debugLog);
                 fixedSomething = true;
               }
-              if (!fixedSomething) break;
+              if (!fixedSomething || !shippingVerified) break;
 
               await sleep(400);
               await dismissMercariTemplatesModal(sleep, debugLog);
@@ -2205,8 +2581,9 @@
           }
         }
 
-        // 8. Mac Mini Auto-Pilot fallback: Save draft if Condition/List couldn't auto-submit
-        if (shouldSaveDraft) {
+        // 8. Mac Mini Auto-Pilot fallback: Save draft ONLY when shipping IS verified
+        //    (never silently save/close a tab stuck on Ship on your own / Free shipping!)
+        if (shouldSaveDraft && shippingVerified) {
           showRccHud({
             title: `Auto-Pilot · Saving Mercari Draft (${payload.sku || "SKU"})`,
             message: `${fieldSummary}. Saving as Draft for quick review...`,
@@ -2243,7 +2620,7 @@
         }
 
         // 9. Interactive fallback HUD (auto-links as soon as user clicks List!)
-        if (isAutoPilot) {
+        if (isAutoPilot || !shippingVerified) {
           await chrome.runtime.sendMessage({
             type: "RCC_JOB_STATUS_UPDATE",
             jobId: job.id,
@@ -2257,12 +2634,16 @@
           });
         }
         showRccHud({
-          title: validationError
-            ? `Mercari Needs Quick Fix (${payload.sku || "SKU"})`
-            : `Mercari Almost Ready (${payload.sku || "SKU"})`,
-          message: validationError
-            ? `Mercari flagged: "${validationError}". Fix that field & click List — Command Center will auto-sync once posted!`
-            : `Auto-filled · ${fieldSummary}. Pick any missing field & click List — Command Center will auto-sync once posted!`,
+          title: !shippingVerified
+            ? `Shipping Blocked · Verify Prepaid Label (${payload.sku || "SKU"})`
+            : validationError
+              ? `Mercari Needs Quick Fix (${payload.sku || "SKU"})`
+              : `Mercari Almost Ready (${payload.sku || "SKU"})`,
+          message: !shippingVerified
+            ? `Auto-publish paused so this item won't list as Ship on your own / Free shipping. Pick Prepaid label → Offer buyers free shipping: No → Ground carrier, then click List (or tap Copy Mercari Debug Info).`
+            : validationError
+              ? `Mercari flagged: "${validationError}". Fix that field & click List — Command Center will auto-sync once posted!`
+              : `Auto-filled · ${fieldSummary}. Pick any missing field & click List — Command Center will auto-sync once posted!`,
           tone: "confirm",
           actionLabel: "Mark Listed Manually",
           onAction: async () => {
@@ -2282,11 +2663,13 @@
             });
           },
           secondaryLabel:
-            !conditionMatched || validationError ? "Copy Mercari Debug Info" : null,
+            !shippingVerified || !conditionMatched || validationError
+              ? "Copy Mercari Debug Info"
+              : null,
           onSecondaryAction:
-            !conditionMatched || validationError
+            !shippingVerified || !conditionMatched || validationError
               ? async () => {
-                  const txt = `Mercari v1.1.1 Debug (${targetCond}):\n${debugLog.join("\n")}${
+                  const txt = `Mercari v1.1.42 Debug (${targetCond}):\n${debugLog.join("\n")}${
                     validationError ? `\nValidation: ${validationError}` : ""
                   }`;
                   try {
