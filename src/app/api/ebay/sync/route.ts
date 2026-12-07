@@ -3,6 +3,7 @@ import { simulateDemoEbaySync } from "@/lib/demo-store";
 import {
   fetchActiveEbayOffersWithMeta,
   fetchActivePromotedRates,
+  fetchEbayItemDetails,
   fetchEbayListingTrafficStats,
   isEbayConfigured,
   type NormalizedEbayOffer,
@@ -19,6 +20,19 @@ function chunkArray<T>(items: T[], size: number): T[][] {
     chunks.push(items.slice(i, i + size));
   }
   return chunks;
+}
+
+/**
+ * Extracts a resolution-independent photo key so eBay's GalleryURL
+ * (`.../images/g/ABC123/s-l140.jpg`) matches full-res PictureURL
+ * (`.../images/g/ABC123/s-l1600.jpg`).
+ */
+function extractCanonicalPhotoKey(url: string | null | undefined): string {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  const ebayToken = raw.match(/\/images\/g\/([^/]+)\//i)?.[1];
+  if (ebayToken) return `ebay:${ebayToken}`;
+  return raw.split("?")[0].toLowerCase();
 }
 
 /**
@@ -65,7 +79,7 @@ export async function POST() {
       id: string;
       sku: string;
       status: string;
-      imageCount: number;
+      imageUrls: string[];
       itemSpecifics: Record<string, unknown>;
     };
 
@@ -112,12 +126,14 @@ export async function POST() {
     }) => {
       const id = String(row.id);
       const sku = String(row.sku || "");
-      const imgs = Array.isArray(row.image_urls) ? row.image_urls : [];
+      const imgs = Array.isArray(row.image_urls)
+        ? row.image_urls.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+        : [];
       const meta: ExistingItemMeta = {
         id,
         sku,
         status: String(row.status || "active"),
-        imageCount: imgs.length,
+        imageUrls: imgs,
         itemSpecifics:
           (row.item_specifics as Record<string, unknown> | null) ?? {},
       };
@@ -169,7 +185,7 @@ export async function POST() {
     const existingOffers: Array<{
       id: string;
       existingSku: string;
-      existingImageCount: number;
+      existingImageUrls: string[];
       existingSpecs: Record<string, unknown>;
       offer: NormalizedEbayOffer;
     }> = [];
@@ -189,12 +205,21 @@ export async function POST() {
         existingOffers.push({
           id: existing.id,
           existingSku: existing.sku,
-          existingImageCount: existing.imageCount,
+          existingImageUrls: existing.imageUrls,
           existingSpecs: existing.itemSpecifics,
           offer,
         });
       } else {
         newOffers.push(offer);
+      }
+    }
+
+    // Detect duplicate hero photos shared across 2+ active listings (e.g. from Sell Similar or draft collision)
+    const existingHeroFreq = new Map<string, number>();
+    for (const entry of existingOffers) {
+      const heroKey = extractCanonicalPhotoKey(entry.existingImageUrls[0]);
+      if (heroKey) {
+        existingHeroFreq.set(heroKey, (existingHeroFreq.get(heroKey) || 0) + 1);
       }
     }
 
@@ -259,9 +284,12 @@ export async function POST() {
     }
 
     // 3. Update existing items in parallel chunks of 20 (preserving user COGS/bins/notes/floor/audit flags & syncing Seller Hub SKU renames)
+    let photoDriftRefreshes = 0;
+    const MAX_PHOTO_DRIFT_REFRESHES = 20;
+
     for (const batch of chunkArray(existingOffers, 20)) {
       await Promise.all(
-        batch.map(async ({ id, existingSku, existingImageCount, existingSpecs, offer }) => {
+        batch.map(async ({ id, existingSku, existingImageUrls, existingSpecs, offer }) => {
           const patch: Record<string, unknown> = {
             title: offer.title,
             condition: offer.condition,
@@ -288,9 +316,55 @@ export async function POST() {
             }
           }
 
-          if (offer.imageUrls.length >= existingImageCount && offer.imageUrls.length > 0) {
+          const existingImageCount = existingImageUrls.length;
+          const existingHeroKey = extractCanonicalPhotoKey(existingImageUrls[0]);
+          const liveHeroKey = extractCanonicalPhotoKey(offer.imageUrls[0]);
+          const existingKeys = new Set(
+            existingImageUrls.map((u) => extractCanonicalPhotoKey(u)).filter(Boolean)
+          );
+          const storedUsesEbayCdn = existingImageUrls.some((u) =>
+            /ebayimg\.com\/images\/g\//i.test(u)
+          );
+          const hasDuplicateHeroAcrossItems = Boolean(
+            existingHeroKey && (existingHeroFreq.get(existingHeroKey) || 0) > 1
+          );
+          const ebayHeroDrifted = Boolean(
+            liveHeroKey &&
+              storedUsesEbayCdn &&
+              existingImageCount > 0 &&
+              !existingKeys.has(liveHeroKey)
+          );
+
+          let clearPhotoRankOrder = false;
+
+          if (hasDuplicateHeroAcrossItems || ebayHeroDrifted) {
+            // Live eBay photo disagrees with stored photos (or another active item shares this exact hero photo)
+            let freshImages = offer.imageUrls;
+            if (
+              offer.externalListingId &&
+              photoDriftRefreshes < MAX_PHOTO_DRIFT_REFRESHES
+            ) {
+              photoDriftRefreshes += 1;
+              try {
+                const details = await fetchEbayItemDetails(offer.externalListingId);
+                if (details && details.imageUrls.length > 0) {
+                  freshImages = details.imageUrls;
+                }
+              } catch {
+                // fallback to offer.imageUrls
+              }
+            }
+            if (freshImages.length > 0) {
+              patch.image_urls = freshImages;
+              clearPhotoRankOrder = true;
+            }
+          } else if (
+            offer.imageUrls.length >= existingImageCount &&
+            offer.imageUrls.length > 0
+          ) {
             patch.image_urls = offer.imageUrls;
           }
+
           if (offer.descriptionHtml) patch.description_html = offer.descriptionHtml;
           if (offer.descriptionPlain) patch.description_plain = offer.descriptionPlain;
           if (offer.brand) patch.brand = offer.brand;
@@ -304,17 +378,22 @@ export async function POST() {
           const hasIncomingSpecs = Object.keys(offer.itemSpecifics).length > 0;
           if (
             hasIncomingSpecs ||
+            clearPhotoRankOrder ||
             existingSpecs.quantity_available !== qtyStr ||
             existingSpecs.quantity_total !== qtyTotalStr ||
             existingSpecs.quantity_sold !== qtySoldStr
           ) {
-            patch.item_specifics = {
+            const nextSpecs: Record<string, unknown> = {
               ...existingSpecs,
               ...offer.itemSpecifics,
               quantity_available: qtyStr,
               quantity_total: qtyTotalStr,
               quantity_sold: qtySoldStr,
             };
+            if (clearPhotoRankOrder) {
+              delete nextSpecs.photo_rank_order;
+            }
+            patch.item_specifics = nextSpecs;
           }
 
           const { error: updErr } = await supabase!

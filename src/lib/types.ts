@@ -162,6 +162,7 @@ export interface ItemDetailUpdateRequest {
   forceSyncSkuToEbay?: boolean;
   forceSyncQtyToEbay?: boolean;
   forceReclaimDuplicateSku?: boolean;
+  refreshPhotosFromEbay?: boolean;
 }
 
 export interface SkuConflictInfo {

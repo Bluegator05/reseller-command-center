@@ -9,6 +9,7 @@ import {
   updateDemoInventoryItem,
 } from "@/lib/demo-store";
 import {
+  fetchEbayItemDetails,
   isEbayConfigured,
   updateEbayListingQuantity,
   updateEbayListingSku,
@@ -1414,11 +1415,92 @@ export async function PATCH(request: Request) {
         }
       }
 
+      let ebayPhotoSync:
+        | {
+            attempted: boolean;
+            synced: boolean;
+            photoCount?: number;
+            imageUrls?: string[];
+            listingId?: string;
+            warning?: string;
+          }
+        | undefined;
+      let finalItem = data;
+
+      if (body.refreshPhotosFromEbay) {
+        if (!isEbayConfigured()) {
+          ebayPhotoSync = {
+            attempted: true,
+            synced: false,
+            warning: "eBay API is not connected in Command Center.",
+          };
+        } else {
+          const { data: ebayRows } = await supabase
+            .from("marketplace_listings")
+            .select("external_listing_id, status")
+            .eq("item_id", body.itemId)
+            .eq("marketplace", "ebay")
+            .order("last_synced_at", { ascending: false })
+            .limit(5);
+          const preferred =
+            (ebayRows ?? []).find((r) => r.status === "active" && r.external_listing_id) ||
+            (ebayRows ?? []).find((r) => Boolean(r.external_listing_id));
+          const listingId = preferred?.external_listing_id
+            ? String(preferred.external_listing_id).trim()
+            : "";
+
+          if (!listingId) {
+            ebayPhotoSync = {
+              attempted: true,
+              synced: false,
+              warning: "No linked eBay listing ID found for this item.",
+            };
+          } else {
+            const details = await fetchEbayItemDetails(listingId);
+            if (!details || details.imageUrls.length === 0) {
+              ebayPhotoSync = {
+                attempted: true,
+                synced: false,
+                listingId,
+                warning: "eBay did not return any live photos for this listing.",
+              };
+            } else {
+              const currSpecs =
+                finalItem?.item_specifics && typeof finalItem.item_specifics === "object"
+                  ? { ...(finalItem.item_specifics as Record<string, unknown>) }
+                  : {};
+              delete currSpecs.photo_rank_order;
+              const { data: photoUpdated } = await supabase
+                .from("inventory_items")
+                .update({
+                  image_urls: details.imageUrls,
+                  item_specifics: currSpecs,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("id", body.itemId)
+                .select("*")
+                .single();
+              if (photoUpdated) {
+                finalItem = photoUpdated;
+              }
+              ebayPhotoSync = {
+                attempted: true,
+                synced: true,
+                photoCount: details.imageUrls.length,
+                imageUrls: details.imageUrls,
+                listingId,
+              };
+            }
+          }
+        }
+      }
+
       return NextResponse.json({
         mode: "live",
-        item: data,
+        item: finalItem,
         ebaySkuSync,
         ebayQtySync,
+        ebayPhotoSync,
       });
     }
 

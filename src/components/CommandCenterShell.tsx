@@ -2299,6 +2299,14 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               liveEbaySold?: number | null;
               warning?: string;
             };
+            ebayPhotoSync?: {
+              attempted: boolean;
+              synced: boolean;
+              photoCount?: number;
+              imageUrls?: string[];
+              listingId?: string;
+              warning?: string;
+            };
           };
           if (res.status === 409 && payload.skuConflict) {
             pushToast(
@@ -2330,14 +2338,22 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           } else if (payload.ebayQtySync?.attempted && payload.ebayQtySync.warning) {
             warnParts.push(`Qty: ${payload.ebayQtySync.warning}`);
           }
+          if (payload.ebayPhotoSync?.synced) {
+            syncedParts.push(`${payload.ebayPhotoSync.photoCount ?? 1} eBay Photos`);
+          } else if (payload.ebayPhotoSync?.attempted && payload.ebayPhotoSync.warning) {
+            warnParts.push(`Photos: ${payload.ebayPhotoSync.warning}`);
+          }
 
           if (syncedParts.length > 0 && warnParts.length === 0) {
             const lid =
-              payload.ebayQtySync?.listingId || payload.ebaySkuSync?.listingId || "";
+              payload.ebayPhotoSync?.listingId ||
+              payload.ebayQtySync?.listingId ||
+              payload.ebaySkuSync?.listingId ||
+              "";
             pushToast(
               "success",
               `Verified on eBay · ${syncedParts.join(" + ")}`,
-              `Saved details and verified ${syncedParts.join(" and ")} on live eBay listing${lid ? ` #${lid}` : ""}.`
+              `Updated and synced ${syncedParts.join(" and ")} from live eBay listing${lid ? ` #${lid}` : ""}.`
             );
           } else if (warnParts.length > 0) {
             pushToast(
@@ -2355,6 +2371,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           return {
             ebaySkuSync: payload.ebaySkuSync,
             ebayQtySync: payload.ebayQtySync,
+            ebayPhotoSync: payload.ebayPhotoSync,
           };
         }}
       />

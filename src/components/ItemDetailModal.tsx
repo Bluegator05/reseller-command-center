@@ -58,6 +58,15 @@ interface EbayQtySyncResult {
   warning?: string;
 }
 
+interface EbayPhotoSyncResult {
+  attempted: boolean;
+  synced: boolean;
+  photoCount?: number;
+  imageUrls?: string[];
+  listingId?: string;
+  warning?: string;
+}
+
 interface ItemDetailModalProps {
   row: StaleRadarRow | null;
   bulkBuys?: BulkBuyRecord[];
@@ -68,6 +77,7 @@ interface ItemDetailModalProps {
   ) => Promise<{
     ebaySkuSync?: EbaySkuSyncResult;
     ebayQtySync?: EbayQtySyncResult;
+    ebayPhotoSync?: EbayPhotoSyncResult;
     skuConflict?: SkuConflictInfo;
   } | void>;
   onDispose?: (
@@ -201,6 +211,7 @@ function ItemDetailModalInner({
   ) => Promise<{
     ebaySkuSync?: EbaySkuSyncResult;
     ebayQtySync?: EbayQtySyncResult;
+    ebayPhotoSync?: EbayPhotoSyncResult;
     skuConflict?: SkuConflictInfo;
   } | void>;
   onDispose?: (
@@ -228,6 +239,8 @@ function ItemDetailModalInner({
   const [isPushingEbayQty, setIsPushingEbayQty] = useState(false);
   const [ebayQtySyncFeedback, setEbayQtySyncFeedback] =
     useState<EbayQtySyncResult | null>(null);
+  const [isRefreshingPhotos, setIsRefreshingPhotos] = useState(false);
+  const [overrideThumb, setOverrideThumb] = useState<string | null>(null);
   const [skuConflict, setSkuConflict] = useState<{
     info: SkuConflictInfo;
     source: "save" | "push";
@@ -435,6 +448,21 @@ function ItemDetailModalInner({
     }
   };
 
+  const handleRefreshPhotosFromEbay = async () => {
+    setIsRefreshingPhotos(true);
+    try {
+      const res = await onSave({
+        itemId: row.item_id,
+        refreshPhotosFromEbay: true,
+      });
+      if (res?.ebayPhotoSync?.synced && res.ebayPhotoSync.imageUrls?.[0]) {
+        setOverrideThumb(res.ebayPhotoSync.imageUrls[0]);
+      }
+    } finally {
+      setIsRefreshingPhotos(false);
+    }
+  };
+
   const saveFormDetails = async (forceReclaimDuplicateSku = false) => {
     setIsSaving(true);
     setSkuConflict(null);
@@ -615,7 +643,7 @@ function ItemDetailModalInner({
     }
   };
 
-  const thumb = row.image_urls[0];
+  const thumb = overrideThumb || row.image_urls[0];
   const ebaySoldCompsUrl = `https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(
     title
   )}&LH_Sold=1&LH_Complete=1`;
@@ -880,16 +908,38 @@ function ItemDetailModalInner({
         >
           {/* Left Column: Photo, Live Channel Links, Real-Time Profit & Tax Calculator */}
           <div className="p-5 bg-[#FAFBF9] space-y-4">
-            <div className="w-full aspect-square max-h-[210px] rounded-xl bg-white border border-[#E5E8E6] p-3 flex items-center justify-center overflow-hidden">
-              {thumb ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={thumb}
-                  alt={row.title}
-                  className="w-full h-full object-contain"
-                />
-              ) : (
-                <Package className="w-12 h-12 text-[#C9D0CC]" />
+            <div className="space-y-2">
+              <div className="w-full aspect-square max-h-[210px] rounded-xl bg-white border border-[#E5E8E6] p-3 flex items-center justify-center overflow-hidden">
+                {thumb ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={thumb}
+                    alt={row.title}
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <Package className="w-12 h-12 text-[#C9D0CC]" />
+                )}
+              </div>
+              {row.external_listing_id && (
+                <button
+                  type="button"
+                  disabled={isRefreshingPhotos || isSaving}
+                  onClick={handleRefreshPhotosFromEbay}
+                  title="Pull all live full-resolution photos directly from this eBay listing"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#DCE1DE] bg-white hover:border-[#0F766E] hover:text-[#0F766E] text-[11px] font-semibold text-[#5F666D] disabled:opacity-50 transition cursor-pointer"
+                >
+                  {isRefreshingPhotos ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isRefreshingPhotos
+                      ? "Refreshing Photos from eBay..."
+                      : "Refresh Photos from eBay"}
+                  </span>
+                </button>
               )}
             </div>
 
