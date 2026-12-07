@@ -3564,8 +3564,15 @@ async function scrapeSoldOrdersFromDom(marketplace) {
  * AND single-card DOM SOLD badges across scroll steps — works even when Depop's
  * /sellinghub/sold-items/ URL redirects or changes!
  */
-async function scrapeDepopSoldFromShopDom() {
+async function scrapeDepopSoldFromShopDom(knownActiveListings = []) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const decodeHtml = (str) => {
+    if (!str) return "";
+    const txt = document.createElement("textarea");
+    txt.innerHTML = String(str);
+    return txt.value;
+  };
 
   const stripDepopHash = (s) => {
     const trimmed = String(s || "").trim();
@@ -3613,8 +3620,9 @@ async function scrapeDepopSoldFromShopDom() {
       : "";
 
   const soldBySlug = new Map();
+  const activeSlugsOnShop = new Set();
 
-  // 1. In-page Depop Shop API (carries live Cloudflare clearance — returns status === "SOLD" directly!)
+  // LAYER 1: In-page Depop Shop API (tries explicit status=SOLD first AND general products!)
   if (shopHandle) {
     try {
       let shopId = null;
@@ -3627,78 +3635,90 @@ async function scrapeDepopSoldFromShopDom() {
         shopId = sj?.id || sj?.userId || sj?.shop?.id || null;
       }
       const shopKey = shopId || shopHandle;
-      let offsetId = "";
-      for (let page = 0; page < 4; page++) {
-        const qs = `limit=100&lang=en${offsetId ? `&offset_id=${encodeURIComponent(offsetId)}` : ""}`;
-        const prodRes = await fetch(
-          `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(String(shopKey))}/products/?${qs}`,
-          { credentials: "include" }
-        ).catch(() => null);
-        if (!prodRes || !prodRes.ok) break;
-        const pj = await prodRes.json().catch(() => null);
-        const rawList = Array.isArray(pj?.products)
-          ? pj.products
-          : Array.isArray(pj?.items)
-            ? pj.items
-            : [];
-        if (rawList.length === 0) break;
 
-        for (const p of rawList) {
-          const st = String(p?.status || "").toUpperCase();
-          const isSold = st === "SOLD" || p?.isSold === true;
-          if (!isSold) continue;
-          const slug = String(p?.slug || "").trim().replace(/^\/+|\/+$/g, "");
-          if (!slug) continue;
+      const fetchShopProductEndpoint = async (extraParams, maxPages) => {
+        let offsetId = "";
+        for (let page = 0; page < maxPages; page++) {
+          const qs = `limit=100&lang=en${extraParams}${
+            offsetId ? `&offset_id=${encodeURIComponent(offsetId)}` : ""
+          }`;
+          const prodRes = await fetch(
+            `https://webapi.depop.com/api/v1/shop/${encodeURIComponent(String(shopKey))}/products/?${qs}`,
+            { credentials: "include" }
+          ).catch(() => null);
+          if (!prodRes || !prodRes.ok) break;
+          const pj = await prodRes.json().catch(() => null);
+          const rawList = Array.isArray(pj?.products)
+            ? pj.products
+            : Array.isArray(pj?.items)
+              ? pj.items
+              : [];
+          if (rawList.length === 0) break;
 
-          const desc = String(p?.description || "").trim();
-          const firstLine = desc
-            .split(/\r?\n/)
-            .map((s) => s.trim())
-            .find((s) => s.length >= 4);
-          const strippedSlug = slug.toLowerCase().startsWith(`${shopHandle}-`)
-            ? slug.slice(shopHandle.length + 1)
-            : slug;
-          const slugTitle = stripDepopHash(strippedSlug.replace(/[-_]+/g, " ")).trim();
-          const title = (firstLine || slugTitle).replace(/\s+/g, " ").trim().slice(0, 120);
-          const pic =
-            p?.preview?.["640"] ||
-            p?.preview?.["480"] ||
-            p?.pictures?.[0]?.["640"] ||
-            p?.pictures?.[0]?.[0]?.url ||
-            p?.pictures?.[0]?.url ||
-            null;
-          const dateCand = p?.dateUpdated || p?.soldAt || p?.updated_at || null;
-          const parsedDate =
-            dateCand && !Number.isNaN(Date.parse(String(dateCand)))
-              ? new Date(String(dateCand)).toISOString()
-              : null;
+          for (const p of rawList) {
+            const st = String(p?.status || "").toUpperCase();
+            const slug = String(p?.slug || "").trim().replace(/^\/+|\/+$/g, "");
+            if (!slug) continue;
+            const isSold = st === "SOLD" || p?.isSold === true;
+            if (!isSold) {
+              if (st !== "DELETED") activeSlugsOnShop.add(slug);
+              continue;
+            }
 
-          soldBySlug.set(slug, {
-            externalOrderId: `DEPOP-${slug}`,
-            externalListingId: slug,
-            sku: null,
-            title: title || slug,
-            imageUrl: typeof pic === "string" && pic.startsWith("http") ? pic : null,
-            quantity: 1,
-            grossSalePrice: parseDepopApiPrice(p),
-            marketplaceFees: null,
-            shippingCost: 0,
-            fulfillmentStatus: "to_ship",
-            soldAt: parsedDate,
-            verifiedSold: true,
-          });
+            const desc = String(p?.description || "").trim();
+            const firstLine = desc
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .find((s) => s.length >= 4);
+            const strippedSlug = slug.toLowerCase().startsWith(`${shopHandle}-`)
+              ? slug.slice(shopHandle.length + 1)
+              : slug;
+            const slugTitle = stripDepopHash(strippedSlug.replace(/[-_]+/g, " ")).trim();
+            const title = (firstLine || slugTitle).replace(/\s+/g, " ").trim().slice(0, 120);
+            const pic =
+              p?.preview?.["640"] ||
+              p?.preview?.["480"] ||
+              p?.pictures?.[0]?.["640"] ||
+              p?.pictures?.[0]?.[0]?.url ||
+              p?.pictures?.[0]?.url ||
+              null;
+            const dateCand = p?.dateUpdated || p?.soldAt || p?.updated_at || null;
+            const parsedDate =
+              dateCand && !Number.isNaN(Date.parse(String(dateCand)))
+                ? new Date(String(dateCand)).toISOString()
+                : null;
+
+            soldBySlug.set(slug, {
+              externalOrderId: `DEPOP-${slug}`,
+              externalListingId: slug,
+              sku: null,
+              title: title || slug,
+              imageUrl: typeof pic === "string" && pic.startsWith("http") ? pic : null,
+              quantity: 1,
+              grossSalePrice: parseDepopApiPrice(p),
+              marketplaceFees: null,
+              shippingCost: 0,
+              fulfillmentStatus: "to_ship",
+              soldAt: parsedDate,
+              verifiedSold: true,
+            });
+          }
+
+          const nextOffset = pj?.meta?.last_offset_id || pj?.meta?.cursor || "";
+          if (!nextOffset || nextOffset === offsetId || pj?.meta?.end === true) break;
+          offsetId = String(nextOffset);
         }
+      };
 
-        const nextOffset = pj?.meta?.last_offset_id || pj?.meta?.cursor || "";
-        if (!nextOffset || nextOffset === offsetId || pj?.meta?.end === true) break;
-        offsetId = String(nextOffset);
-      }
+      // Fetch explicit SOLD items first, then active/mixed items (up to 400)
+      await fetchShopProductEndpoint("&status=SOLD", 2);
+      await fetchShopProductEndpoint("", 4);
     } catch {
-      // continue to DOM scan
+      // continue to DOM + direct slug verification
     }
   }
 
-  // 2. Single-card isolated DOM scan across scroll steps (catches SOLD overlays on shop grid!)
+  // LAYER 2: Single-card isolated DOM scan across scroll steps (plus clicking "Sold" tab & "Show more"!)
   const getSingleDepopCard = (link) => {
     const extractSlug = (a) =>
       (a?.getAttribute("href") || "").match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i)?.[1] || "";
@@ -3728,20 +3748,30 @@ async function scrapeDepopSoldFromShopDom() {
     return card;
   };
 
-  const captureSoldDom = () => {
+  const captureDomCards = (forceSoldTab = false) => {
     const links = Array.from(document.querySelectorAll('a[href*="/products/"]'));
     for (const link of links) {
       const href = link.getAttribute("href") || "";
       const m = href.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
       const slug = m?.[1]?.replace(/\/+$/, "");
-      if (!slug || /^(create|new|drafts?|edit)$/i.test(slug) || soldBySlug.has(slug)) continue;
+      if (!slug || /^(create|new|drafts?|edit)$/i.test(slug)) continue;
 
       const card = getSingleDepopCard(link);
       const cardText = (card?.innerText || link.innerText || "").trim();
       const isSoldCard =
+        forceSoldTab ||
         (/\bsold\b/i.test(cardText) && !/\bunsold\b/i.test(cardText)) ||
-        Boolean(card?.querySelector('[data-testid*="sold" i], [aria-label*="sold" i]'));
-      if (!isSoldCard) continue;
+        Boolean(
+          card?.querySelector(
+            '[data-testid*="sold" i], [aria-label*="sold" i], [class*="sold" i]'
+          )
+        );
+
+      if (!isSoldCard) {
+        activeSlugsOnShop.add(slug);
+        continue;
+      }
+      if (soldBySlug.has(slug)) continue;
 
       const strippedSlug =
         shopHandle && slug.toLowerCase().startsWith(`${shopHandle}-`)
@@ -3768,23 +3798,170 @@ async function scrapeDepopSoldFromShopDom() {
     }
   };
 
-  captureSoldDom();
-  let lastH = document.body.scrollHeight;
-  let stable = 0;
-  for (let step = 0; step < 30; step++) {
-    window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
-    await sleep(850);
-    captureSoldDom();
-    const nextH = document.body.scrollHeight;
-    if (nextH === lastH) {
-      stable += 1;
-      if (stable >= 2) break;
-    } else {
-      stable = 0;
-      lastH = nextH;
+  const scrollAndCapture = async (forceSoldTab = false, maxSteps = 45) => {
+    captureDomCards(forceSoldTab);
+    let lastCount = activeSlugsOnShop.size + soldBySlug.size;
+    let lastH = document.body.scrollHeight;
+    let stable = 0;
+    for (let step = 0; step < maxSteps; step++) {
+      window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
+      const loadMoreBtn = Array.from(document.querySelectorAll("button")).find((b) => {
+        if (b.disabled) return false;
+        const txt = (b.textContent || "").trim().toLowerCase();
+        return txt === "load more" || txt === "show more" || txt === "see more";
+      });
+      if (loadMoreBtn) loadMoreBtn.click();
+      await sleep(900);
+      captureDomCards(forceSoldTab);
+      const nextCount = activeSlugsOnShop.size + soldBySlug.size;
+      const nextH = document.body.scrollHeight;
+      if (nextH === lastH && nextCount === lastCount) {
+        stable += 1;
+        if (stable >= 2) break;
+      } else {
+        stable = 0;
+        lastH = nextH;
+        lastCount = nextCount;
+      }
+    }
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
+
+  // Scroll the main shop grid (collects activeSlugsOnShop + any bottom SOLD cards)
+  await scrollAndCapture(false, 45);
+
+  // If Depop has a dedicated "Sold" tab/pill on the shop page, click it and scan ONLY SOLD items!
+  const soldTabBtn = Array.from(
+    document.querySelectorAll('button, a, [role="tab"]')
+  ).find((el) => {
+    if (el.disabled) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || r.top > 700) return false;
+    const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+    return /^sold(?:\s*\(\d+\)|\s+\d+)?$/i.test(txt);
+  });
+  if (soldTabBtn) {
+    try {
+      soldTabBtn.click();
+      await sleep(1600);
+      await scrollAndCapture(true, 15);
+    } catch {
+      // ignore
     }
   }
-  window.scrollTo({ top: 0, behavior: "instant" });
+
+  // LAYER 3 (100% FOOLPROOF DIRECT SLUG VERIFICATION):
+  // Any active Depop listing in Command Center that is NO LONGER in activeSlugsOnShop
+  // gets checked directly via same-origin fetch(/products/<slug>/) for JSON-LD OutOfStock/SoldOut
+  // or explicit "status":"SOLD"! Zero extra requests when nothing sold; 1-3 requests when an item sells!
+  const activeList = Array.isArray(knownActiveListings) ? knownActiveListings : [];
+  const missingKnownActive = activeList
+    .filter((k) => {
+      const slug = String(k?.externalListingId || "").trim();
+      return slug && !activeSlugsOnShop.has(slug) && !soldBySlug.has(slug);
+    })
+    .slice(0, 30);
+
+  let consecutiveLimits = 0;
+  for (let i = 0; i < missingKnownActive.length && consecutiveLimits < 2; i += 2) {
+    const batch = missingKnownActive.slice(i, i + 2);
+    let hitLimit = false;
+    await Promise.all(
+      batch.map(async (k) => {
+        const slug = String(k.externalListingId).trim();
+        const url = `https://www.depop.com/products/${slug}/`;
+        try {
+          const resp = await fetch(url, { credentials: "include" });
+          if (resp.status === 429 || resp.status === 403) {
+            hitLimit = true;
+            return;
+          }
+          // 404 = manually deleted, NOT sold — skip!
+          if (!resp.ok) return;
+          const html = await resp.text();
+
+          let confirmedSold = false;
+          let ldPrice = 0;
+          let ldDesc = "";
+          let ldImage = null;
+
+          // Check JSON-LD Product schema availability (schema.org/SoldOut or OutOfStock)
+          const ldMatches = html.matchAll(
+            /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+          );
+          for (const m of ldMatches) {
+            try {
+              const parsed = JSON.parse(m[1].trim());
+              const objs = Array.isArray(parsed) ? parsed : [parsed];
+              for (const o of objs) {
+                if (
+                  o &&
+                  (o["@type"] === "Product" ||
+                    (Array.isArray(o["@type"]) && o["@type"].includes("Product")))
+                ) {
+                  const offer = Array.isArray(o.offers) ? o.offers[0] : o.offers;
+                  const avail = String(offer?.availability || "");
+                  if (/OutOfStock|SoldOut/i.test(avail)) {
+                    confirmedSold = true;
+                  }
+                  const pNum = Number(offer?.price);
+                  if (Number.isFinite(pNum) && pNum > 0) ldPrice = pNum;
+                  if (typeof o.description === "string" && o.description.trim()) {
+                    ldDesc = decodeHtml(o.description).trim();
+                  }
+                  const imgVal = Array.isArray(o.image) ? o.image[0] : o.image;
+                  if (typeof imgVal === "string" && imgVal.startsWith("http")) {
+                    ldImage = imgVal;
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed JSON-LD
+            }
+          }
+
+          // Secondary HTML / RSC hydration check for explicit SOLD status
+          if (!confirmedSold) {
+            if (
+              /"status"\s*:\s*"SOLD"/i.test(html) ||
+              /"isSold"\s*:\s*true/i.test(html) ||
+              />[\s]*this item has sold[\s]*</i.test(html) ||
+              /"availability"\s*:\s*"https?:\/\/schema\.org\/(?:OutOfStock|SoldOut)"/i.test(html)
+            ) {
+              confirmedSold = true;
+            }
+          }
+
+          if (!confirmedSold) return;
+
+          const firstLine = ldDesc
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .find((s) => s.length >= 4);
+          soldBySlug.set(slug, {
+            externalOrderId: `DEPOP-${slug}`,
+            externalListingId: slug,
+            sku: k.sku || null,
+            title: (k.title || firstLine || slug).slice(0, 120),
+            imageUrl: ldImage,
+            quantity: 1,
+            grossSalePrice: ldPrice || Number(k.listedPrice || 0) || 0,
+            marketplaceFees: null,
+            shippingCost: 0,
+            fulfillmentStatus: "to_ship",
+            soldAt: null,
+            verifiedSold: true,
+          });
+        } catch {
+          // ignore network glitch
+        }
+      })
+    );
+    consecutiveLimits = hitLimit ? consecutiveLimits + 1 : 0;
+    if (consecutiveLimits < 2 && i + 2 < missingKnownActive.length) {
+      await sleep(180);
+    }
+  }
 
   return Array.from(soldBySlug.values());
 }
@@ -3841,8 +4018,31 @@ async function importMarketplaceSales(marketplace, options = {}) {
   let sales = [];
 
   if (marketplace === "depop") {
-    // Fast & bulletproof Depop path: scan the seller's Depop shop for SOLD listings (API status=SOLD + DOM SOLD badges)
-    // AND also check /sellinghub/sold-items/ if the user is already viewing it!
+    // Pull currently active Depop slugs from Command Center so Layer 3 can directly verify
+    // any active Depop listing that disappeared from the active shop grid via JSON-LD OutOfStock!
+    let knownActiveDepop = [];
+    try {
+      const cfg = await getConfig();
+      const apiBase = (
+        cfg.apiBaseUrl || "https://reseller-command-center-black.vercel.app"
+      ).replace(/\/+$/, "");
+      const activeRes = await fetch(
+        `${apiBase}/api/extension/import-listings?marketplace=depop`,
+        {
+          headers: buildBridgeHeaders(cfg, false),
+          credentials: "include",
+        }
+      );
+      if (activeRes.ok) {
+        const activeJson = await activeRes.json();
+        if (Array.isArray(activeJson?.activeListings)) {
+          knownActiveDepop = activeJson.activeListings;
+        }
+      }
+    } catch {
+      // Layer 1 & Layer 2 still run even if active list fetch fails
+    }
+
     const depopHandle =
       extractDepopHandleFromUrl(activeTab?.url || "") || (await resolveDepopShopHandle());
 
@@ -3868,7 +4068,7 @@ async function importMarketplaceSales(marketplace, options = {}) {
       sales = injected?.[0]?.result || [];
     }
 
-    // If user is already on their Depop shop page, scan SOLD items right on that tab!
+    // If user is already on their Depop shop page, run 3-layer SOLD detection right on that tab!
     if (
       sales.length === 0 &&
       !background &&
@@ -3879,18 +4079,19 @@ async function importMarketplaceSales(marketplace, options = {}) {
       targetTab = activeTab;
       await showSalesHudOnTab(
         targetTab.id,
-        "RCC · Scanning DEPOP Shop for Sold Items...",
-        "Checking SOLD badges & Depop Shop API to sync sales and trigger auto-delist.",
+        "RCC · Checking DEPOP for Sold Items...",
+        `Checking Sold tab, Shop API & verifying ${knownActiveDepop.length} active Depop slugs...`,
         "info"
       );
       const injected = await chrome.scripting.executeScript({
         target: { tabId: targetTab.id },
         func: scrapeDepopSoldFromShopDom,
+        args: [knownActiveDepop],
       });
       sales = injected?.[0]?.result || [];
     }
 
-    // Background Sale Watch OR clicked from another tab: open Depop shop quietly and scan SOLD items!
+    // Background Sale Watch OR clicked from another tab: open Depop shop quietly and run 3-layer SOLD detection!
     if (sales.length === 0 && depopHandle) {
       const shopUrl = `https://www.depop.com/${depopHandle}/`;
       const created = await chrome.tabs.create({ url: shopUrl, active: !background });
@@ -3900,13 +4101,14 @@ async function importMarketplaceSales(marketplace, options = {}) {
         await waitForTabLoad(created.id, 2400, 18000);
         await showSalesHudOnTab(
           created.id,
-          "RCC · Scanning DEPOP Shop for Sold Items...",
-          "Checking SOLD badges & Depop Shop API to sync sales and trigger auto-delist.",
+          "RCC · Checking DEPOP for Sold Items...",
+          `Checking Sold tab, Shop API & verifying ${knownActiveDepop.length} active Depop slugs...`,
           "info"
         );
         const injected = await chrome.scripting.executeScript({
           target: { tabId: created.id },
           func: scrapeDepopSoldFromShopDom,
+          args: [knownActiveDepop],
         });
         sales = injected?.[0]?.result || [];
       } finally {

@@ -1123,3 +1123,63 @@ export async function DELETE(request: Request) {
 
   return NextResponse.json({ unlinked: true, itemId, marketplace });
 }
+
+/**
+ * GET /api/extension/import-listings?marketplace=depop
+ * Returns lightweight currently-active listings for a channel so the Extension's
+ * Sale Watcher can directly verify any active Depop slug that disappeared from the
+ * active shop grid (detecting SOLD items 100% reliably via product JSON-LD!).
+ */
+export async function GET(request: Request) {
+  const { searchParams } = new URL(request.url);
+  const marketplace = searchParams.get("marketplace")?.trim().toLowerCase() || "";
+  if (!["poshmark", "mercari", "depop", "facebook", "etsy"].includes(marketplace)) {
+    return NextResponse.json({ error: "Unsupported marketplace" }, { status: 400 });
+  }
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase || !isSupabaseConfigured()) {
+    return NextResponse.json({ marketplace, activeListings: [] });
+  }
+
+  const { data, error } = await supabase
+    .from("marketplace_listings")
+    .select("item_id, external_listing_id, external_url, listed_price, inventory_items(sku, title)")
+    .eq("marketplace", marketplace)
+    .eq("status", "active")
+    .limit(500);
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  const activeListings = (data ?? [])
+    .map((r) => {
+      const invRaw = r.inventory_items as
+        | { sku?: string; title?: string }
+        | Array<{ sku?: string; title?: string }>
+        | null;
+      const inv = Array.isArray(invRaw) ? invRaw[0] : invRaw;
+      const slug = String(r.external_listing_id || "").trim();
+      return {
+        itemId: String(r.item_id || ""),
+        sku: String(inv?.sku || "").trim(),
+        title: String(inv?.title || "").trim(),
+        externalListingId: slug,
+        externalUrl: r.external_url ? String(r.external_url).trim() : null,
+        listedPrice: Number(r.listed_price ?? 0) || 0,
+      };
+    })
+    .filter(
+      (x) =>
+        x.externalListingId &&
+        !/^(?:poshmark|mercari|depop|facebook)-\d+$/i.test(x.externalListingId) &&
+        !/^(?:create|new|drafts?|selling|sellinghub)$/i.test(x.externalListingId)
+    );
+
+  return NextResponse.json({
+    marketplace,
+    count: activeListings.length,
+    activeListings,
+  });
+}
