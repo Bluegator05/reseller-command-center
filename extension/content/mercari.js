@@ -748,68 +748,117 @@
               }
             }
           } else {
-            const yesTrigger =
-              findSmallestOption(
-                [/^yes(?:\s*\(recommended\))?$/i, /^yes\b/i],
-                freeGroup,
-                /offer buyers free shipping|\bno\b/i,
-                24
-              ) ||
-              freeGroup.querySelector(
-                '[role="combobox"], [aria-haspopup], button, [role="button"], input:not([type="hidden"])'
-              );
-            const findNearbyNoMenuOption = (anchorEl) => {
+            const comboTrigger = freeGroup.querySelector(
+              '[role="combobox"], [aria-haspopup], [role="button"], button'
+            );
+            const inputTrigger = freeGroup.querySelector(
+              'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"])'
+            );
+            const yesTrigger = findSmallestOption(
+              [/^yes(?:\s*\(recommended\))?$/i, /^yes\b/i],
+              freeGroup,
+              /offer buyers free shipping|\bno\b/i,
+              24
+            );
+
+            const findOpenNoOption = (anchorEl) => {
               const anchorRect = anchorEl.getBoundingClientRect();
-              return Array.from(
-                document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div, span, p')
-              )
-                .filter((el) => {
-                  if (!isVisibleEl(el) || el.closest("#rcc-companion-hud")) return false;
-                  if (el === anchorEl || el.contains(anchorEl) || anchorEl.contains(el)) return false;
-                  if (el.closest('[data-testid="EditShippingClassModal"]')) return false;
-                  const r = el.getBoundingClientRect();
-                  if (r.width < 24 || r.width > 700 || r.height < 16 || r.height > 90) return false;
-                  // Must be inside a listbox/menu OR vertically near the Offer Free Shipping dropdown (never up in Brand!)
-                  const inMenu = Boolean(el.closest('[role="listbox"], [role="menu"], ul'));
-                  const dy = Math.abs(r.top - anchorRect.bottom);
-                  const dyTop = Math.abs(r.bottom - anchorRect.top);
-                  if (!inMenu && Math.min(dy, dyTop) > 260) return false;
-                  const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-                  if (!t || t.length > 40) return false;
-                  if (/brand|not\s+sure|shoebox|offer buyers free shipping|\byes\b/i.test(t)) {
-                    return false;
-                  }
-                  return /^(?:no(?:\s*[\(,]\s*buyer\s+pays\)?)?|buyer\s+pays)$/i.test(t);
-                })
-                .sort((a, b) => {
+              const isGoodNoText = (t) => {
+                if (!t || t.length > 90) return false;
+                if (/brand|not\s+sure|shoebox|offer buyers free shipping|\byes\b/i.test(t)) {
+                  return false;
+                }
+                return /^no(?:\b|$)/i.test(t) || /\bbuyer\s+pays\b/i.test(t);
+              };
+
+              // 1. Prefer explicit popup listbox / menu options (MUI / Radix / ARIA portals anywhere in document.body!)
+              const portalOptions = Array.from(
+                document.querySelectorAll(
+                  '[role="listbox"] [role="option"], [role="menu"] [role="menuitem"], [role="option"], [role="menuitem"], ul[role="listbox"] li, [data-testid*="option" i]'
+                )
+              ).filter((el) => {
+                if (!isVisibleEl(el) || el.closest("#rcc-companion-hud")) return false;
+                if (el === anchorEl || el.contains(anchorEl)) return false;
+                const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+                return isGoodNoText(t);
+              });
+              if (portalOptions.length > 0) {
+                portalOptions.sort((a, b) => {
                   const ra = a.getBoundingClientRect();
                   const rb = b.getBoundingClientRect();
                   return ra.width * ra.height - rb.width * rb.height;
-                })[0];
-            };
-            if (yesTrigger && isVisibleEl(yesTrigger)) {
-              const triggersToTry = [yesTrigger];
-              if (
-                yesTrigger.parentElement &&
-                yesTrigger.parentElement !== freeGroup &&
-                isVisibleEl(yesTrigger.parentElement)
-              ) {
-                triggersToTry.push(yesTrigger.parentElement);
+                });
+                return portalOptions[0];
               }
+
+              // 2. Fallback: visible nearby dropdown item (within 360px vertically of the combobox, never up in Brand!)
+              return (
+                Array.from(document.querySelectorAll("li, button, div, span, p"))
+                  .filter((el) => {
+                    if (!isVisibleEl(el) || el.closest("#rcc-companion-hud")) return false;
+                    if (el === anchorEl || el.contains(anchorEl) || anchorEl.contains(el)) return false;
+                    if (el.closest('[data-testid="EditShippingClassModal"]')) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 24 || r.width > 700 || r.height < 16 || r.height > 110) return false;
+                    const dy = Math.abs(r.top - anchorRect.bottom);
+                    const dyTop = Math.abs(r.bottom - anchorRect.top);
+                    if (Math.min(dy, dyTop) > 360) return false;
+                    const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+                    return isGoodNoText(t);
+                  })
+                  .sort((a, b) => {
+                    const ra = a.getBoundingClientRect();
+                    const rb = b.getBoundingClientRect();
+                    return ra.width * ra.height - rb.width * rb.height;
+                  })[0] || null
+              );
+            };
+
+            const triggersToTry = [];
+            for (const cand of [
+              comboTrigger,
+              inputTrigger,
+              yesTrigger,
+              yesTrigger?.parentElement !== freeGroup ? yesTrigger?.parentElement : null,
+            ]) {
+              if (cand && isVisibleEl(cand) && !triggersToTry.includes(cand)) {
+                triggersToTry.push(cand);
+              }
+            }
+
+            if (triggersToTry.length > 0) {
               let pickedMenuNo = null;
               for (const trig of triggersToTry) {
                 trig.scrollIntoView({ block: "center" });
                 await sleep(120);
+                if (typeof trig.focus === "function") trig.focus();
+                trig.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
                 trig.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+                trig.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
                 trig.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
                 trig.click();
                 await sleep(450);
-                pickedMenuNo = findNearbyNoMenuOption(trig);
+                pickedMenuNo = findOpenNoOption(trig);
+                if (pickedMenuNo) break;
+
+                // Some MUI/Radix comboboxes open reliably via Space / ArrowDown when focused
+                trig.dispatchEvent(
+                  new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", bubbles: true, cancelable: true })
+                );
+                await sleep(350);
+                pickedMenuNo = findOpenNoOption(trig);
                 if (pickedMenuNo) break;
               }
+
               if (pickedMenuNo) {
                 pickedMenuNo.dispatchEvent(
+                  new PointerEvent("pointerdown", { bubbles: true, cancelable: true })
+                );
+                pickedMenuNo.dispatchEvent(
                   new MouseEvent("mousedown", { bubbles: true, cancelable: true })
+                );
+                pickedMenuNo.dispatchEvent(
+                  new PointerEvent("pointerup", { bubbles: true, cancelable: true })
                 );
                 pickedMenuNo.dispatchEvent(
                   new MouseEvent("mouseup", { bubbles: true, cancelable: true })
@@ -821,7 +870,16 @@
                 );
                 changed = true;
               } else {
-                debugLog.push("Shipping: clicked Yes (Recommended) trigger but no nearby No option appeared");
+                const openOpts = Array.from(
+                  document.querySelectorAll('[role="option"], [role="menuitem"], [role="listbox"] li')
+                )
+                  .filter((el) => isVisibleEl(el))
+                  .map((el) => (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim())
+                  .filter(Boolean)
+                  .slice(0, 8);
+                debugLog.push(
+                  `Shipping: clicked Yes (Recommended) trigger but no No option matched (visibleOptions=[${openOpts.join(" | ")}])`
+                );
               }
             }
           }
@@ -3020,7 +3078,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.49 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.50 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
