@@ -16,6 +16,7 @@ import {
   Ruler,
   Scale,
   Search,
+  Shirt,
   Sparkles,
   Trash2,
   Upload,
@@ -23,11 +24,13 @@ import {
   Zap,
 } from "lucide-react";
 import type { ListingStudioDraftResponse } from "@/app/api/ai/listing-studio/route";
+import type { StudioAiRulesConfig } from "@/lib/ai-rules";
 import type {
   StudioConditionChoice,
   SuggestedEbayCategory,
 } from "@/lib/ebay";
 import type { MarketplaceType } from "@/lib/types";
+import { GhostMannequinModal } from "./GhostMannequinModal";
 import { LiveProfitPreview } from "./LiveProfitPreview";
 
 export type BatchLocationKind = "Shelf" | "Garage" | "Closet" | "Rack" | "Clothes";
@@ -95,6 +98,7 @@ interface BatchListingStudioProps {
   itemNum: string;
   onChangeItemNum: (val: string) => void;
   isLiveMode?: boolean;
+  aiRules?: StudioAiRulesConfig;
   onPublished: (result: {
     sku: string;
     ebayUrl?: string | null;
@@ -272,6 +276,7 @@ export function BatchListingStudio({
   itemNum,
   onChangeItemNum,
   isLiveMode = false,
+  aiRules,
   onPublished,
 }: BatchListingStudioProps) {
   const trayInputRef = useRef<HTMLInputElement | null>(null);
@@ -298,6 +303,14 @@ export function BatchListingStudio({
   const [items, setItems] = useState<BatchDraftItem[]>([]);
   const [reviewItemId, setReviewItemId] = useState<string | null>(null);
   const [isRunningBatchAi, setIsRunningBatchAi] = useState(false);
+  const [ghostModal, setGhostModal] = useState<{
+    itemId: string;
+    originalDataUrl: string;
+    generatedDataUrl: string | null;
+    isLoading: boolean;
+    errorMessage: string | null;
+    modelUsed: string | null;
+  } | null>(null);
   const [isBulkPublishing, setIsBulkPublishing] = useState(false);
   const [batchBanner, setBatchBanner] = useState<string | null>(null);
   const [batchError, setBatchError] = useState<string | null>(null);
@@ -537,6 +550,7 @@ export function BatchListingStudio({
           flaws: item.flaws,
           cogs: Number(item.cogs) || null,
           includeMeasurementsInDescription: includeMeasurementsInDesc,
+          aiRules: aiRules || null,
         }),
       });
       const data = (await res.json()) as ListingStudioDraftResponse & {
@@ -581,6 +595,62 @@ export function BatchListingStudio({
           err instanceof Error ? err.message : "AI generation failed",
       }));
       return false;
+    }
+  };
+
+  // Run AI Ghost Mannequin studio cover generation on the active Cover #1 photo
+  const handleRunBatchGhostMannequin = async (item: BatchDraftItem) => {
+    const cover = item.photos[0];
+    if (!cover) return;
+    setGhostModal({
+      itemId: item.id,
+      originalDataUrl: cover.dataUrl,
+      generatedDataUrl: null,
+      isLoading: true,
+      errorMessage: null,
+      modelUsed: null,
+    });
+    try {
+      const res = await fetch("/api/ai/ghost-mannequin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageDataUrl: cover.dataUrl,
+          itemHint: item.title || item.hint || "",
+        }),
+      });
+      const data = (await res.json()) as {
+        dataUrl?: string;
+        modelUsed?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.dataUrl) {
+        throw new Error(data.error || "Could not generate Ghost Mannequin photo");
+      }
+      setGhostModal((prev) =>
+        prev && prev.itemId === item.id
+          ? {
+              ...prev,
+              generatedDataUrl: data.dataUrl || null,
+              modelUsed: data.modelUsed || null,
+              isLoading: false,
+              errorMessage: null,
+            }
+          : prev
+      );
+    } catch (err) {
+      setGhostModal((prev) =>
+        prev && prev.itemId === item.id
+          ? {
+              ...prev,
+              isLoading: false,
+              errorMessage:
+                err instanceof Error
+                  ? err.message
+                  : "Ghost Mannequin generation failed",
+            }
+          : prev
+      );
     }
   };
 
@@ -1044,10 +1114,23 @@ export function BatchListingStudio({
         <section className="bg-white border border-[#E4E4DD] rounded-xl p-4 sm:p-5 space-y-4">
           {/* Photos strip */}
           <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <span className="text-[11px] font-bold uppercase tracking-wide text-[#444B52]">
-                Photos ({item.photos.length}) — Click any photo to set as Cover #1
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wide text-[#444B52]">
+                  Photos ({item.photos.length}) — Click any photo to set as Cover #1
+                </span>
+                {item.photos.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleRunBatchGhostMannequin(item)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#C7D2FE] bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[11px] font-semibold text-[#4338CA] transition cursor-pointer"
+                    title="Generate an opt-in 3D Ghost Mannequin studio cover from Cover #1 (side-by-side preview; original kept as #2)"
+                  >
+                    <Shirt className="w-3 h-3" />
+                    <span>Ghost Mannequin Cover</span>
+                  </button>
+                )}
+              </div>
               <span className="text-[11px] font-mono text-[#5C606B]">
                 Bin: {item.binLocation}
               </span>
@@ -1554,6 +1637,42 @@ export function BatchListingStudio({
             </button>
           </div>
         </section>
+
+        {ghostModal && ghostModal.itemId === item.id && (
+          <GhostMannequinModal
+            originalDataUrl={ghostModal.originalDataUrl}
+            generatedDataUrl={ghostModal.generatedDataUrl}
+            isLoading={ghostModal.isLoading}
+            errorMessage={ghostModal.errorMessage}
+            modelUsed={ghostModal.modelUsed}
+            onKeepAsCover={(dataUrl) => {
+              updateItem(item.id, (cur) => ({
+                ...cur,
+                photos: [
+                  {
+                    id: `ghost-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    name: `ghost-cover-${cur.photos[0]?.name || "photo.jpg"}`,
+                    dataUrl,
+                    hostedUrl: null,
+                  },
+                  ...cur.photos,
+                ].slice(0, MAX_PHOTOS_PER_ITEM),
+              }));
+              setGhostModal(null);
+            }}
+            onReplacePhoto={(dataUrl) => {
+              updateItem(item.id, (cur) => ({
+                ...cur,
+                photos: cur.photos.map((p, idx) =>
+                  idx === 0 ? { ...p, dataUrl, hostedUrl: null } : p
+                ),
+              }));
+              setGhostModal(null);
+            }}
+            onRegenerate={() => handleRunBatchGhostMannequin(item)}
+            onClose={() => setGhostModal(null)}
+          />
+        )}
       </div>
     );
   }

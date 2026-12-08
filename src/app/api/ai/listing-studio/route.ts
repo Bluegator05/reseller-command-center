@@ -9,6 +9,10 @@ import {
 } from "@/lib/ebay";
 import { generateGeminiJson, getGeminiApiKey } from "@/lib/gemini-client";
 import { roundCurrency } from "@/lib/stale-engine";
+import {
+  buildAiRulesPromptSection,
+  type StudioAiRulesConfig,
+} from "@/lib/ai-rules";
 
 export const maxDuration = 45;
 
@@ -65,6 +69,7 @@ interface StudioRequestBody {
   notes?: string;
   lowestPrice?: number | null;
   cogs?: number | null;
+  aiRules?: StudioAiRulesConfig | null;
 }
 
 function buildCleanDescriptionHtml(params: {
@@ -189,13 +194,17 @@ export async function POST(request: Request) {
 
   if (apiKey) {
     try {
+      const aiRulesSection = buildAiRulesPromptSection(
+        body.aiRules,
+        [body.whatIsIt, body.notes].filter(Boolean).join(" ")
+      );
       const prompt = `You are a top-rated full-time eBay & multi-channel reseller copywriter creating a ready-to-publish eBay listing.
 Inspect ALL provided photos carefully — read every visible brand logo, model number, size tag, material tag, barcode, packaging detail, visible flaw, DIGITAL SHIPPING/KITCHEN SCALE DISPLAY, TAPE MEASURE / RULER / YARDSTICK READING, and HANDWRITTEN/PRINTED MEASUREMENT CARD.
 NEVER invent a brand, model number, scale reading, measurement, or feature that is not visible in the photos or stated in the seller facts below.
 
 SELLER FACTS:
 ${userFacts || "(None provided — rely on photos)"}
-
+${aiRulesSection}
 Return ONLY valid JSON with these exact keys:
 {
   "title": "High-converting eBay Cassini SEO title: target 72-80 characters (STRICTLY <= 80 chars), Title Case. Front-load highest-intent buyer keywords in order: Brand + Department/Gender + Product/Style + Model # (if visible) + Key Material/Feature + Color + Size + High-Intent Occasion/Condition (e.g. NWT, Party, Prom, Cocktail, Casual, Vintage, Y2K). Use '&' instead of 'and' when helpful. ZERO filler ('Cute', 'Nice', 'Awesome', 'LOOK!', 'L@@K', 'WOW'), ZERO emojis, ZERO punctuation spam ('***', '!!!'), ZERO duplicate words.",
@@ -599,6 +608,90 @@ Return ONLY valid JSON: { "additionalSpecifics": [{ "name": "...", "value": "...
       console.warn("[/api/ai/listing-studio] Taxonomy pre-check warning:", taxErr);
     }
   }
+
+  // Smarter Item Specifics post-processing:
+  // 1) Block hallucinated Size Type = "Maternity" or "Juniors" unless actually supported
+  //    by title, description, seller notes, or an odd women's numeric size (1, 3, 5, 7, 9, 11, 13, 15).
+  const fullListingContext = [title, descriptionPlain, userFacts]
+    .filter(Boolean)
+    .join(" ");
+  const sizeSpecValue = (
+    validatedSpecs.find((s) => s.name.trim().toLowerCase() === "size")?.value || ""
+  ).trim();
+  const isOddWomensNumericSize = /^(1|3|5|7|9|11|13|15)$/.test(sizeSpecValue);
+  const deptSpecValue = (
+    validatedSpecs.find((s) => s.name.trim().toLowerCase() === "department")?.value || ""
+  ).trim();
+  const isLikelyWomens =
+    !deptSpecValue || /\bwomen|female|ladies|unisex/i.test(deptSpecValue);
+
+  validatedSpecs = validatedSpecs.map((spec) => {
+    if (spec.name.trim().toLowerCase() !== "size type") return spec;
+    const val = spec.value.trim();
+    if (
+      /^maternity$/i.test(val) &&
+      !/\b(maternity|pregnant|pregnancy|nursing)\b/i.test(fullListingContext)
+    ) {
+      return { ...spec, value: "Regular" };
+    }
+    if (
+      /^juniors?$/i.test(val) &&
+      !/\bjuniors?\b/i.test(fullListingContext) &&
+      !(isOddWomensNumericSize && isLikelyWomens)
+    ) {
+      return { ...spec, value: "Regular" };
+    }
+    return spec;
+  });
+
+  // 2) Prioritize required placeholders + cross-listing critical fields under eBay's 30-specific cap
+  //    so optional specifics never crowd out Brand, Size, Color, Department, Waist, Inseam, etc.
+  const CRITICAL_SPEC_NAMES = new Set([
+    "brand",
+    "size",
+    "us shoe size",
+    "color",
+    "department",
+    "gender",
+    "type",
+    "style",
+    "size type",
+    "material",
+    "waist size",
+    "inseam",
+    "chest size",
+    "vintage",
+    "model",
+    "mpn",
+    "occasion",
+    "pattern",
+    "sleeve length",
+    "closure",
+    "fabric type",
+    "upper material",
+    "language",
+    "format",
+  ]);
+  const dedupedSpecs: Array<{ name: string; value: string }> = [];
+  const seenFinal = new Set<string>();
+  for (const s of validatedSpecs) {
+    const key = s.name.trim().toLowerCase();
+    if (!key || seenFinal.has(key)) continue;
+    seenFinal.add(key);
+    dedupedSpecs.push(s);
+  }
+  const emptyRequiredSpecs = dedupedSpecs.filter((s) => !s.value.trim());
+  const criticalFilledSpecs = dedupedSpecs.filter(
+    (s) => s.value.trim() && CRITICAL_SPEC_NAMES.has(s.name.trim().toLowerCase())
+  );
+  const optionalFilledSpecs = dedupedSpecs.filter(
+    (s) => s.value.trim() && !CRITICAL_SPEC_NAMES.has(s.name.trim().toLowerCase())
+  );
+  validatedSpecs = [
+    ...emptyRequiredSpecs,
+    ...criticalFilledSpecs,
+    ...optionalFilledSpecs,
+  ].slice(0, 30);
 
   const safeConditionDescription =
     resolvedCondition === "new_sealed" || resolvedCondition === "new_with_tags"

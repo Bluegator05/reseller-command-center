@@ -22,6 +22,8 @@ import {
   Ruler,
   Scale,
   Search,
+  Shirt,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -31,6 +33,11 @@ import {
   Zap,
 } from "lucide-react";
 import type { ListingStudioDraftResponse } from "@/app/api/ai/listing-studio/route";
+import {
+  loadStudioAiRules,
+  saveStudioAiRules,
+  type StudioAiRulesConfig,
+} from "@/lib/ai-rules";
 import type {
   EbayUnpublishedDraftOffer,
   StudioConditionChoice,
@@ -39,7 +46,9 @@ import type {
 import { printThermalSkuLabels } from "@/lib/thermal-label";
 import type { InventoryItem, MarketplaceType } from "@/lib/types";
 import { removeBackgroundSmart } from "@/lib/white-bg-ai";
+import { AiRulesModal } from "./AiRulesModal";
 import { BatchListingStudio } from "./BatchListingStudio";
+import { GhostMannequinModal } from "./GhostMannequinModal";
 import { LiveProfitPreview } from "./LiveProfitPreview";
 import {
   PhotoCropModal,
@@ -560,6 +569,18 @@ export function ListingStudioPanel({
   const [cogsInput, setCogsInput] = useState("");
   const [whatIsIt, setWhatIsIt] = useState("");
   const [studioMode, setStudioMode] = useState<"single" | "batch">("single");
+  const [aiRules, setAiRules] = useState<StudioAiRulesConfig>(() =>
+    loadStudioAiRules()
+  );
+  const [showAiRulesModal, setShowAiRulesModal] = useState(false);
+  const [ghostModal, setGhostModal] = useState<{
+    photoId: string;
+    originalDataUrl: string;
+    generatedDataUrl: string | null;
+    isLoading: boolean;
+    errorMessage: string | null;
+    modelUsed: string | null;
+  } | null>(null);
   const [sellOn, setSellOn] = useState<"ebay" | "facebook" | "both">("ebay");
   const [crossListPoshmark, setCrossListPoshmark] = useState(true);
   const [crossListMercari, setCrossListMercari] = useState(true);
@@ -1340,6 +1361,7 @@ export function ListingStudioPanel({
           notes,
           lowestPrice: Number(lowestPrice) || null,
           cogs: Number(cogsInput) || null,
+          aiRules,
         }),
       });
 
@@ -1369,6 +1391,61 @@ export function ListingStudioPanel({
     } finally {
       setIsGenerating(false);
       setStatusBanner(null);
+    }
+  };
+
+  const handleRunGhostMannequin = async (photo: StudioPhoto) => {
+    const sourceUrl = photo.processedDataUrl || photo.originalDataUrl;
+    if (!sourceUrl) return;
+    setGhostModal({
+      photoId: photo.id,
+      originalDataUrl: sourceUrl,
+      generatedDataUrl: null,
+      isLoading: true,
+      errorMessage: null,
+      modelUsed: null,
+    });
+    try {
+      const res = await fetch("/api/ai/ghost-mannequin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageDataUrl: sourceUrl,
+          itemHint: editTitle.trim() || whatIsIt.trim() || "",
+        }),
+      });
+      const data = (await res.json()) as {
+        dataUrl?: string;
+        modelUsed?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.dataUrl) {
+        throw new Error(data.error || "Could not generate Ghost Mannequin photo");
+      }
+      setGhostModal((prev) =>
+        prev && prev.photoId === photo.id
+          ? {
+              ...prev,
+              generatedDataUrl: data.dataUrl || null,
+              modelUsed: data.modelUsed || null,
+              isLoading: false,
+              errorMessage: null,
+            }
+          : prev
+      );
+    } catch (err) {
+      setGhostModal((prev) =>
+        prev && prev.photoId === photo.id
+          ? {
+              ...prev,
+              isLoading: false,
+              errorMessage:
+                err instanceof Error
+                  ? err.message
+                  : "Ghost Mannequin generation failed",
+            }
+          : prev
+      );
     }
   };
 
@@ -1469,6 +1546,19 @@ export function ListingStudioPanel({
             </button>
           </div>
 
+          <button
+            type="button"
+            onClick={() => setShowAiRulesModal(true)}
+            title="Configure Account-Wide & Category-Specific AI Listing Rules (applied in both Single & Batch Studio)"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] hover:bg-[#D1FAE5] text-xs font-semibold text-[#065F46] cursor-pointer transition-colors"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#0F766E]" />
+            <span>
+              AI Rules (
+              {aiRules.categoryRules.filter((r) => r.enabled).length})
+            </span>
+          </button>
+
           {studioMode === "single" && (
             <>
               <button
@@ -1535,6 +1625,7 @@ export function ListingStudioPanel({
           itemNum={itemNum}
           onChangeItemNum={setItemNum}
           isLiveMode={isLiveMode}
+          aiRules={aiRules}
           onPublished={onPublished}
         />
       ) : (
@@ -1994,6 +2085,16 @@ export function ListingStudioPanel({
                         White
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleRunGhostMannequin(p)}
+                      title="Opt-in AI 3D Ghost Mannequin cover photo (clothing) — side-by-side preview before keeping; original stays as #2"
+                      className="w-full inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded text-[10px] font-semibold border border-[#C7D2FE] bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#4338CA] transition cursor-pointer disabled:opacity-50"
+                    >
+                      <Shirt className="w-2.5 h-2.5" />
+                      <span>Ghost Mannequin</span>
+                    </button>
                     {photos.length > 1 && (
                       <div className="flex items-center justify-between gap-1">
                         <button
@@ -3161,7 +3262,74 @@ export function ListingStudioPanel({
           }}
         />
       )}
+      {ghostModal && (
+        <GhostMannequinModal
+          originalDataUrl={ghostModal.originalDataUrl}
+          generatedDataUrl={ghostModal.generatedDataUrl}
+          isLoading={ghostModal.isLoading}
+          errorMessage={ghostModal.errorMessage}
+          modelUsed={ghostModal.modelUsed}
+          onKeepAsCover={(dataUrl) => {
+            const target = photos.find((x) => x.id === ghostModal.photoId);
+            const newCover: StudioPhoto = {
+              id: `ghost-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: `ghost-cover-${target?.name || "photo.jpg"}`,
+              originalDataUrl: dataUrl,
+              processedDataUrl: dataUrl,
+              cutoutDataUrl: null,
+              cutoutEngine: null,
+              cutoutEngineLabel: null,
+              rotation: 0,
+              crop: null,
+              enhanced: false,
+              whiteBg: false,
+              hostedUrl: null,
+            };
+            setPhotos((prev) => [newCover, ...prev].slice(0, MAX_STUDIO_PHOTOS));
+            setGhostModal(null);
+          }}
+          onReplacePhoto={(dataUrl) => {
+            const targetId = ghostModal.photoId;
+            setPhotos((prev) =>
+              prev.map((x) =>
+                x.id === targetId
+                  ? {
+                      ...x,
+                      originalDataUrl: dataUrl,
+                      processedDataUrl: dataUrl,
+                      cutoutDataUrl: null,
+                      cutoutEngine: null,
+                      cutoutEngineLabel: null,
+                      rotation: 0,
+                      crop: null,
+                      enhanced: false,
+                      whiteBg: false,
+                      hostedUrl: null,
+                    }
+                  : x
+              )
+            );
+            setGhostModal(null);
+          }}
+          onRegenerate={() => {
+            const target = photos.find((x) => x.id === ghostModal.photoId);
+            if (target) handleRunGhostMannequin(target);
+          }}
+          onClose={() => setGhostModal(null)}
+        />
+      )}
         </>
+      )}
+
+      {showAiRulesModal && (
+        <AiRulesModal
+          initialConfig={aiRules}
+          onSave={(next) => {
+            setAiRules(next);
+            saveStudioAiRules(next);
+          }}
+          onClose={() => setShowAiRulesModal(false)}
+        />
       )}
     </div>
   );
