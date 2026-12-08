@@ -109,6 +109,23 @@ function fmtDate(iso: string): string {
   });
 }
 
+function getDaysToSale(order: SalesOrderRecord): number | null {
+  const startIso = order.listed_at || order.acquired_at;
+  if (!startIso || !order.sold_at) return null;
+  const startMs = Date.parse(startIso);
+  const soldMs = Date.parse(order.sold_at);
+  if (Number.isNaN(startMs) || Number.isNaN(soldMs)) return null;
+  const diffDays = Math.floor((soldMs - startMs) / (24 * 60 * 60 * 1000));
+  return diffDays < 0 ? 0 : diffDays;
+}
+
+type OrderSortMode =
+  | "newest"
+  | "fastest_flip"
+  | "slowest_flip"
+  | "highest_profit"
+  | "highest_price";
+
 function defaultRangeDate(daysAgo: number): string {
   return new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000)
     .toISOString()
@@ -149,6 +166,7 @@ export function SalesLedgerPanel({
   const [searchQuery, setSearchQuery] = useState("");
   const [fulfillmentFilter, setFulfillmentFilter] =
     useState<FulfillmentViewFilter>("to_ship");
+  const [orderSort, setOrderSort] = useState<OrderSortMode>("newest");
 
   const delistJobs = useMemo(
     () => recentJobs.filter((j) => j.action === "delist"),
@@ -450,6 +468,30 @@ export function SalesLedgerPanel({
         return false;
       }
       return true;
+    }).sort((a, b) => {
+      if (orderSort === "fastest_flip") {
+        const da = getDaysToSale(a);
+        const db = getDaysToSale(b);
+        if (da === null && db === null) return 0;
+        if (da === null) return 1;
+        if (db === null) return -1;
+        return da - db;
+      }
+      if (orderSort === "slowest_flip") {
+        const da = getDaysToSale(a);
+        const db = getDaysToSale(b);
+        if (da === null && db === null) return 0;
+        if (da === null) return 1;
+        if (db === null) return -1;
+        return db - da;
+      }
+      if (orderSort === "highest_profit") {
+        return b.true_net_after_cogs - a.true_net_after_cogs;
+      }
+      if (orderSort === "highest_price") {
+        return b.gross_sale_price - a.gross_sale_price;
+      }
+      return Date.parse(b.sold_at) - Date.parse(a.sold_at);
     });
   }, [
     salesOrders,
@@ -460,6 +502,7 @@ export function SalesLedgerPanel({
     missingDataOnly,
     fulfillmentFilter,
     searchQuery,
+    orderSort,
     mountNow,
   ]);
 
@@ -481,12 +524,31 @@ export function SalesLedgerPanel({
     );
     const roiPct = cogs > 0 ? (trueNet / cogs) * 100 : 0;
     const avgSale = filteredOrders.length > 0 ? gross / filteredOrders.length : 0;
-    return { gross, fees, shipping, cogs, trueNet, delistCount, roiPct, avgSale };
+    const timedDays = filteredOrders
+      .map((o) => getDaysToSale(o))
+      .filter((d): d is number => d !== null);
+    const avgDaysToSale =
+      timedDays.length > 0
+        ? Math.round(timedDays.reduce((s, d) => s + d, 0) / timedDays.length)
+        : null;
+    return {
+      gross,
+      fees,
+      shipping,
+      cogs,
+      trueNet,
+      delistCount,
+      roiPct,
+      avgSale,
+      avgDaysToSale,
+      timedCount: timedDays.length,
+    };
   }, [filteredOrders]);
 
   const handleExportCsv = () => {
     const header = [
       "Sold Date",
+      "Days to Sale",
       "SKU",
       "Title",
       "Marketplace",
@@ -504,9 +566,11 @@ export function SalesLedgerPanel({
       `"${String(val ?? "").replace(/"/g, '""')}"`;
     const lines = [
       header.map(escapeCell).join(","),
-      ...filteredOrders.map((o) =>
-        [
+      ...filteredOrders.map((o) => {
+        const dts = getDaysToSale(o);
+        return [
           o.sold_at.slice(0, 10),
+          dts !== null ? dts : "",
           o.sku,
           o.title,
           o.marketplace.toUpperCase(),
@@ -521,8 +585,8 @@ export function SalesLedgerPanel({
           o.true_net_after_cogs.toFixed(2),
         ]
           .map(escapeCell)
-          .join(",")
-      ),
+          .join(",");
+      }),
     ];
     const blob = new Blob([lines.join("\n")], {
       type: "text/csv;charset=utf-8;",
@@ -1170,12 +1234,15 @@ export function SalesLedgerPanel({
             <span>Gross Sales Volume</span>
             <DollarSign className="w-3.5 h-3.5 text-[#8A8E99]" />
           </div>
-          <div className="mt-1.5 flex items-baseline gap-2">
+          <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
             <span className="text-2xl font-semibold font-mono tabular-nums text-[#14151A]">
               {fmtMoney(metrics.gross)}
             </span>
             <span className="text-xs text-[#5C606B]">
               {filteredOrders.length} orders · avg {fmtMoney(metrics.avgSale)}
+              {metrics.avgDaysToSale !== null
+                ? ` · avg ${metrics.avgDaysToSale}d flip`
+                : ""}
             </span>
           </div>
         </div>
@@ -1569,9 +1636,23 @@ export function SalesLedgerPanel({
               </button>
             )}
           </div>
-          <span className="font-mono text-xs text-[#5C606B]">
-            Showing {filteredOrders.length} of {salesOrders.length} sales
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Sort sales ledger"
+              value={orderSort}
+              onChange={(e) => setOrderSort(e.target.value as OrderSortMode)}
+              className="px-2 py-1 rounded-md border border-[#DCE1DE] bg-white text-[11px] font-medium text-[#14151A] cursor-pointer"
+            >
+              <option value="newest">Sort: Newest Sold</option>
+              <option value="fastest_flip">Sort: Fastest Flip (Days ↑)</option>
+              <option value="slowest_flip">Sort: Slowest Flip (Days ↓)</option>
+              <option value="highest_profit">Sort: Highest Net Profit</option>
+              <option value="highest_price">Sort: Highest Sale Price</option>
+            </select>
+            <span className="font-mono text-xs text-[#5C606B]">
+              Showing {filteredOrders.length} of {salesOrders.length} sales
+            </span>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -1580,6 +1661,25 @@ export function SalesLedgerPanel({
               <tr className="border-b border-[#ECECE6] bg-[#FAF9F6] text-[11px] font-semibold uppercase tracking-[0.05em] text-[#5C606B]">
                 <th className="py-2.5 pl-4 pr-3">Item / Order</th>
                 <th className="py-2.5 px-3">Sold On</th>
+                <th className="py-2.5 px-3 whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOrderSort((prev) =>
+                        prev === "fastest_flip" ? "slowest_flip" : "fastest_flip"
+                      )
+                    }
+                    className="inline-flex items-center gap-1 hover:text-[#0F766E] cursor-pointer uppercase"
+                    title="Sort by Days to Sale"
+                  >
+                    <span>Days to Sale</span>
+                    {orderSort === "fastest_flip"
+                      ? " ↑"
+                      : orderSort === "slowest_flip"
+                        ? " ↓"
+                        : ""}
+                  </button>
+                </th>
                 <th className="py-2.5 px-3">Gross Sale</th>
                 <th className="py-2.5 px-3">Fees / Ship / COGS</th>
                 <th className="py-2.5 px-3">True Net Profit</th>
@@ -1592,7 +1692,7 @@ export function SalesLedgerPanel({
               {filteredOrders.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={7}
                     className="py-10 text-center text-xs text-[#5C606B]"
                   >
                     {fulfillmentFilter === "to_ship" &&
@@ -1616,7 +1716,9 @@ export function SalesLedgerPanel({
                   </td>
                 </tr>
               ) : (
-                filteredOrders.map((order) => (
+                filteredOrders.map((order) => {
+                  const daysToSale = getDaysToSale(order);
+                  return (
                   <tr key={order.id} className="hover:bg-[#FAF9F6]">
                     <td className="py-3 pl-4 pr-3">
                       <div className="flex items-start gap-3">
@@ -1713,6 +1815,32 @@ export function SalesLedgerPanel({
                         {order.source}
                       </div>
                     </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      {daysToSale === null ? (
+                        <span className="text-xs font-mono text-[#9CA3AF]">—</span>
+                      ) : (
+                        <span
+                          title={
+                            order.listed_at
+                              ? `Listed ${fmtDate(order.listed_at)} → Sold ${fmtDate(order.sold_at)}`
+                              : order.acquired_at
+                                ? `Purchased ${fmtDate(order.acquired_at)} → Sold ${fmtDate(order.sold_at)}`
+                                : undefined
+                          }
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold border ${
+                            daysToSale <= 7
+                              ? "bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]"
+                              : daysToSale <= 30
+                                ? "bg-[#F0FDF9] text-[#0F766E] border-[#CCFBF1]"
+                                : daysToSale <= 60
+                                  ? "bg-[#F3F4F6] text-[#4B5563] border-[#E5E7EB]"
+                                  : "bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]"
+                          }`}
+                        >
+                          {daysToSale === 0 ? "< 1d" : `${daysToSale}d`}
+                        </span>
+                      )}
+                    </td>
                     <td className="py-3 px-3 font-mono tabular-nums font-semibold text-[#14151A] whitespace-nowrap">
                       <div>{fmtMoney(order.gross_sale_price)}</div>
                       {(order.refund_amount ?? 0) > 0 && (
@@ -1799,7 +1927,8 @@ export function SalesLedgerPanel({
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

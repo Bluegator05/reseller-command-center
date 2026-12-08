@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { estimateShippingRates } from "@/lib/shipping";
 import { printThermalSkuLabels } from "@/lib/thermal-label";
+import { LiveProfitPreview } from "./LiveProfitPreview";
 import { MarketplaceIcon } from "./MarketplaceIcons";
 import type {
   BulkBuyRecord,
@@ -1488,6 +1489,13 @@ function ItemDetailModalInner({
                   />
                 </div>
               </div>
+
+              <LiveProfitPreview
+                price={Number(targetPrice) || 0}
+                cogs={Number(cogs) || 0}
+                prepCost={Number(prepCost) || 0}
+                compact
+              />
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>

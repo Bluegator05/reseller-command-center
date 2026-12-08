@@ -5,6 +5,7 @@ import {
   suggestEbayCategories,
   type StudioConditionChoice,
 } from "@/lib/ebay";
+import { createEtsyListing, isEtsyConfigured } from "@/lib/etsy";
 import { mapItemForMarketplace } from "@/lib/gemini-mapper";
 import {
   MARKETPLACE_LIMITS,
@@ -51,7 +52,7 @@ interface PublishStudioRequest {
   freeShipping: boolean;
   imageUrls: string[];
   sellOn: "ebay" | "facebook" | "both";
-  crossListTargets?: Array<Exclude<MarketplaceType, "ebay" | "etsy">>;
+  crossListTargets?: Array<Exclude<MarketplaceType, "ebay">>;
 }
 
 const CONDITION_DISPLAY: Record<StudioConditionChoice, string> = {
@@ -346,8 +347,8 @@ export async function POST(request: Request) {
         );
       }
 
-      // 3. Optionally auto-queue Poshmark / Mercari / Facebook straight to Mac Mini Auto-Pilot!
-      const targets = new Set<Exclude<MarketplaceType, "ebay" | "etsy">>(
+      // 3. Optionally auto-queue Poshmark / Mercari / Depop / Facebook + publish Etsy straight from Listing Studio!
+      const targets = new Set<Exclude<MarketplaceType, "ebay">>(
         body.crossListTargets || []
       );
       if (body.sellOn === "both") {
@@ -365,6 +366,40 @@ export async function POST(request: Request) {
 
         for (const target of targets) {
           try {
+            if (target === "etsy") {
+              if (!isEtsyConfigured()) continue;
+              const etsyAcct = accounts.find((a) => a.marketplace === "etsy");
+              const etsyDraft = await mapItemForMarketplace({
+                item: savedItem,
+                ebayListedPrice: price,
+                targetMarketplace: "etsy",
+                targetAccount: etsyAcct,
+              });
+              if (etsyDraft.compliance?.status === "blocked") {
+                continue;
+              }
+              const createdEtsy = await createEtsyListing({
+                draft: etsyDraft,
+                publishImmediately: false,
+              });
+              await supabase.from("marketplace_listings").upsert(
+                {
+                  item_id: savedItem.id,
+                  marketplace: "etsy",
+                  external_listing_id: createdEtsy.externalListingId,
+                  external_url: createdEtsy.externalUrl,
+                  listed_price: etsyDraft.pricing.suggestedPrice,
+                  shipping_price: 0,
+                  status: createdEtsy.status,
+                  listed_at: nowIso,
+                  last_synced_at: nowIso,
+                },
+                { onConflict: "item_id,marketplace" }
+              );
+              queuedCrossLists.push("etsy");
+              continue;
+            }
+
             const targetAcct = accounts.find((a) => a.marketplace === target);
             const draft = await mapItemForMarketplace({
               item: savedItem,

@@ -12,12 +12,15 @@ import {
   ExternalLink,
   History,
   ImagePlus,
+  Layers,
   Loader2,
   Plus,
   Printer,
   RefreshCw,
   RotateCw,
   Rocket,
+  Ruler,
+  Scale,
   Search,
   Sparkles,
   Square,
@@ -36,6 +39,8 @@ import type {
 import { printThermalSkuLabels } from "@/lib/thermal-label";
 import type { InventoryItem, MarketplaceType } from "@/lib/types";
 import { removeBackgroundSmart } from "@/lib/white-bg-ai";
+import { BatchListingStudio } from "./BatchListingStudio";
+import { LiveProfitPreview } from "./LiveProfitPreview";
 import {
   PhotoCropModal,
   type NormalizedCropRect,
@@ -554,10 +559,12 @@ export function ListingStudioPanel({
   const [customSkuOverride, setCustomSkuOverride] = useState<string | null>(null);
   const [cogsInput, setCogsInput] = useState("");
   const [whatIsIt, setWhatIsIt] = useState("");
+  const [studioMode, setStudioMode] = useState<"single" | "batch">("single");
   const [sellOn, setSellOn] = useState<"ebay" | "facebook" | "both">("ebay");
   const [crossListPoshmark, setCrossListPoshmark] = useState(true);
   const [crossListMercari, setCrossListMercari] = useState(true);
   const [crossListDepop, setCrossListDepop] = useState(true);
+  const [crossListEtsy, setCrossListEtsy] = useState(false);
   const [freeShipping, setFreeShipping] = useState(false); // Default: Buyer Pays Calculated Shipping!
   const [instantPublish, setInstantPublish] = useState(false);
 
@@ -571,6 +578,8 @@ export function ListingStudioPanel({
   const [missing, setMissing] = useState("");
   const [flaws, setFlaws] = useState("");
   const [measurementsWeight, setMeasurementsWeight] = useState("");
+  const [includeMeasurementsInDesc, setIncludeMeasurementsInDesc] =
+    useState(true);
   const [notes, setNotes] = useState("");
   const [lowestPrice, setLowestPrice] = useState("");
 
@@ -972,6 +981,8 @@ export function ListingStudioPanel({
       lengthIn: d.lengthIn,
       widthIn: d.widthIn,
       heightIn: d.heightIn,
+      detectedScaleReading: null,
+      detectedMeasurements: [],
       isMediaEligible: false,
       isLocalPickupRecommended: false,
       ebaySoldUrl: `https://www.ebay.com/sch/i.html?_nkw=${qEnc}&LH_Sold=1&LH_Complete=1`,
@@ -1202,19 +1213,19 @@ export function ListingStudioPanel({
       setPhotos(updatedPhotos);
 
       // 2. Publish live to eBay + save into Command Center + optionally queue Mac Mini Auto-Pilot
-      const crossListTargets: Array<Exclude<MarketplaceType, "ebay" | "etsy">> =
-        [];
+      const crossListTargets: Array<Exclude<MarketplaceType, "ebay">> = [];
       if (sellOn === "ebay" || sellOn === "both") {
         if (crossListPoshmark) crossListTargets.push("poshmark");
         if (crossListMercari) crossListTargets.push("mercari");
         if (crossListDepop) crossListTargets.push("depop");
+        if (crossListEtsy) crossListTargets.push("etsy");
       }
 
       setStatusBanner(
         sellOn === "facebook"
           ? "Saving Facebook Local-Only item to Command Center…"
           : crossListTargets.length > 0 && uploadedUrls.length > 12
-            ? "Publishing to eBay & curating best photos for Poshmark/Mercari…"
+            ? "Publishing to eBay & curating best photos for cross-listing…"
             : "Publishing live to eBay & syncing Command Center…"
       );
 
@@ -1301,10 +1312,10 @@ export function ListingStudioPanel({
     setIsGenerating(true);
     setErrorBanner(null);
     setPublishedResult(null);
-    setStatusBanner("Analyzing photos & looking up live eBay category…");
+    setStatusBanner("Analyzing photos (including scales & tape measures) & eBay category…");
 
     try {
-      const sampledPhotos = selectRepresentativeVisionPhotos(photos, 8);
+      const sampledPhotos = selectRepresentativeVisionPhotos(photos, 10);
       const visionImages = await Promise.all(
         sampledPhotos.map(async (p) => ({
           base64: await shrinkForAiVision(p.processedDataUrl),
@@ -1325,6 +1336,7 @@ export function ListingStudioPanel({
           missing,
           flaws,
           measurementsWeight,
+          includeMeasurementsInDescription: includeMeasurementsInDesc,
           notes,
           lowestPrice: Number(lowestPrice) || null,
           cogs: Number(cogsInput) || null,
@@ -1429,54 +1441,104 @@ export function ListingStudioPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isLoadingEbayDrafts}
-            onClick={() => handleFetchUnpublishedEbayDrafts()}
-            title="Restore photos, title, price, and specifics from an unpublished eBay draft offer"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-xs font-semibold text-[#1D4ED8] disabled:opacity-50 cursor-pointer transition-colors"
-          >
-            {isLoadingEbayDrafts ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <History className="w-3.5 h-3.5" />
-            )}
-            <span>Recover eBay Draft</span>
-          </button>
-
-          {draftItems.length > 0 && (
-            <select
-              aria-label="Load from Death Pile"
-              value={loadedDraftId || ""}
-              onChange={(e) => loadFromDeathPile(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border border-[#DDE2DF] bg-[#FAFBF9] text-xs font-medium text-[#14151A] max-w-[230px] cursor-pointer"
+          {/* Single vs Batch Parallel Studio Switcher */}
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#F1F1EC] border border-[#E4E4DD]">
+            <button
+              type="button"
+              onClick={() => setStudioMode("single")}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                studioMode === "single"
+                  ? "bg-white text-[#14151A] shadow-xs"
+                  : "text-[#5C606B] hover:text-[#14151A]"
+              }`}
             >
-              <option value="">
-                Pull from Death Pile ({draftItems.length})…
-              </option>
-              {draftItems.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.sku} · {d.title.slice(0, 32)}
-                </option>
-              ))}
-            </select>
-          )}
+              <Wand2 className="w-3.5 h-3.5 text-[#0F766E]" />
+              <span>Single</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setStudioMode("batch")}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer ${
+                studioMode === "batch"
+                  ? "bg-[#14151A] text-white shadow-xs"
+                  : "text-[#5C606B] hover:text-[#14151A]"
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 text-[#FDE047]" />
+              <span>Batch Studio</span>
+            </button>
+          </div>
 
-          <label
-            title="Skip review and immediately upload photos & publish live to eBay after AI analyzes"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#DDE2DF] bg-[#FAFBF9] text-xs font-medium text-[#14151A] cursor-pointer select-none"
-          >
-            <input
-              type="checkbox"
-              checked={instantPublish}
-              onChange={(e) => setInstantPublish(e.target.checked)}
-              className="accent-[#0F766E] rounded"
-            />
-            <Zap className="w-3.5 h-3.5 text-[#D97706]" />
-            <span>1-Click Auto-Publish</span>
-          </label>
+          {studioMode === "single" && (
+            <>
+              <button
+                type="button"
+                disabled={isLoadingEbayDrafts}
+                onClick={() => handleFetchUnpublishedEbayDrafts()}
+                title="Restore photos, title, price, and specifics from an unpublished eBay draft offer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-xs font-semibold text-[#1D4ED8] disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                {isLoadingEbayDrafts ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <History className="w-3.5 h-3.5" />
+                )}
+                <span>Recover eBay Draft</span>
+              </button>
+
+              {draftItems.length > 0 && (
+                <select
+                  aria-label="Load from Death Pile"
+                  value={loadedDraftId || ""}
+                  onChange={(e) => loadFromDeathPile(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#DDE2DF] bg-[#FAFBF9] text-xs font-medium text-[#14151A] max-w-[230px] cursor-pointer"
+                >
+                  <option value="">
+                    Pull from Death Pile ({draftItems.length})…
+                  </option>
+                  {draftItems.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.sku} · {d.title.slice(0, 32)}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <label
+                title="Skip review and immediately upload photos & publish live to eBay after AI analyzes"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#DDE2DF] bg-[#FAFBF9] text-xs font-medium text-[#14151A] cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  checked={instantPublish}
+                  onChange={(e) => setInstantPublish(e.target.checked)}
+                  className="accent-[#0F766E] rounded"
+                />
+                <Zap className="w-3.5 h-3.5 text-[#D97706]" />
+                <span>1-Click Auto-Publish</span>
+              </label>
+            </>
+          )}
         </div>
       </section>
+
+      {studioMode === "batch" ? (
+        <BatchListingStudio
+          skuSource={skuSource}
+          onChangeSkuSource={setSkuSource}
+          skuDate={skuDate}
+          onChangeSkuDate={setSkuDate}
+          locKind={locKind}
+          onChangeLocKind={setLocKind}
+          locCode={locCode}
+          onChangeLocCode={setLocCode}
+          itemNum={itemNum}
+          onChangeItemNum={setItemNum}
+          isLiveMode={isLiveMode}
+          onPublished={onPublished}
+        />
+      ) : (
+        <>
 
       {/* Recovered Draft Confirmation Banner */}
       {recoveryBanner && (
@@ -2340,14 +2402,25 @@ export function ListingStudioPanel({
             />
           </div>
           <div>
-            <label className="block text-[11px] font-semibold text-[#444B52] mb-1">
-              MEASUREMENTS / WEIGHT
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="text-[11px] font-semibold text-[#444B52]">
+                MEASUREMENTS / WEIGHT
+              </label>
+              <label className="inline-flex items-center gap-1 text-[10px] font-medium text-[#0F766E] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeMeasurementsInDesc}
+                  onChange={(e) => setIncludeMeasurementsInDesc(e.target.checked)}
+                  className="accent-[#0F766E] rounded"
+                />
+                <span>Include AI tape readings in desc</span>
+              </label>
+            </div>
             <textarea
               rows={2}
               value={measurementsWeight}
               onChange={(e) => setMeasurementsWeight(e.target.value)}
-              placeholder="Use your units, e.g. 9 x 9 in, 624 g on the scale"
+              placeholder="Optional — or snap a scale / tape-measure photo and AI reads it automatically!"
               className="w-full px-3 py-2 text-xs rounded-lg border border-[#DDE2DF] bg-[#FAFBF9] focus:bg-white focus:border-[#0F766E] focus:outline-none"
             />
           </div>
@@ -2477,6 +2550,32 @@ export function ListingStudioPanel({
               </a>
             </div>
           </div>
+
+          {/* AI Scale & Tape-Measure Readout Banner */}
+          {(draft.detectedScaleReading ||
+            (draft.detectedMeasurements?.length ?? 0) > 0) && (
+            <div className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs text-[#065F46]">
+              <span className="font-bold inline-flex items-center gap-1">
+                <Sparkles className="w-3.5 h-3.5 text-[#0F766E]" />
+                AI Read from Photos:
+              </span>
+              {draft.detectedScaleReading && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-[#A7F3D0] font-mono text-[11px] font-semibold">
+                  <Scale className="w-3 h-3 text-[#0F766E]" />
+                  {draft.detectedScaleReading}
+                </span>
+              )}
+              {(draft.detectedMeasurements || []).map((m, idx) => (
+                <span
+                  key={idx}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-[#A7F3D0] font-mono text-[11px]"
+                >
+                  <Ruler className="w-3 h-3 text-[#0F766E]" />
+                  {m.label}: <strong>{m.value}</strong>
+                </span>
+              ))}
+            </div>
+          )}
 
           {/* Title + Char Count */}
           <div>
@@ -2765,6 +2864,25 @@ export function ListingStudioPanel({
             </div>
           </div>
 
+          {/* Live Multi-Channel Net Profit Preview */}
+          <LiveProfitPreview
+            price={Number(editPrice) || 0}
+            cogs={Number(cogsInput) || 0}
+            freeShipping={freeShipping}
+            activeChannels={
+              sellOn === "facebook"
+                ? ["facebook"]
+                : ([
+                    "ebay",
+                    ...(crossListPoshmark ? (["poshmark"] as const) : []),
+                    ...(crossListMercari ? (["mercari"] as const) : []),
+                    ...(crossListDepop ? (["depop"] as const) : []),
+                    ...(crossListEtsy ? (["etsy"] as const) : []),
+                    ...(sellOn === "both" ? (["facebook"] as const) : []),
+                  ] as MarketplaceType[])
+            }
+          />
+
           {/* Item Specifics */}
           <div>
             <div className="flex items-center justify-between mb-1.5">
@@ -2907,41 +3025,127 @@ export function ListingStudioPanel({
             </div>
           </div>
 
-          {/* Publish Action Bar */}
-          <div className="pt-3 border-t border-[#ECECE6] flex flex-wrap items-center justify-between gap-3">
-            <div className="text-xs text-[#5C606B] flex items-center gap-2">
-              <ImagePlus className="w-4 h-4 text-[#0F766E]" />
-              <span>
-                {statusBanner ||
-                  `${photos.length} photo${photos.length === 1 ? "" : "s"} · SKU ${finalSku} · ${
-                    sellOn === "facebook"
-                      ? "Facebook Local Pickup"
-                      : freeShipping
-                        ? "eBay Free Shipping"
-                        : "eBay Buyer Pays Calculated (Ground Advantage / UPS)"
-                  }`}
-              </span>
-            </div>
+          {/* Publish Everywhere Action Bar */}
+          <div className="pt-3 border-t border-[#ECECE6] space-y-3">
+            {sellOn !== "facebook" && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wide text-[#5C606B] mr-0.5">
+                  Publish Everywhere:
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-[#FEF9C3] text-[#854D0E] border border-[#FDE047]">
+                  <Check className="w-3 h-3" />
+                  eBay (Live)
+                </span>
+                {(
+                  [
+                    {
+                      key: "poshmark",
+                      label: "Poshmark",
+                      active: crossListPoshmark,
+                      toggle: () => setCrossListPoshmark((v) => !v),
+                      cls: "bg-[#FEF2F2] text-[#9F1239] border-[#FECDD3]",
+                    },
+                    {
+                      key: "mercari",
+                      label: "Mercari",
+                      active: crossListMercari,
+                      toggle: () => setCrossListMercari((v) => !v),
+                      cls: "bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]",
+                    },
+                    {
+                      key: "depop",
+                      label: "Depop",
+                      active: crossListDepop,
+                      toggle: () => setCrossListDepop((v) => !v),
+                      cls: "bg-[#FEF2F2] text-[#DC2626] border-[#FECACA]",
+                    },
+                    {
+                      key: "etsy",
+                      label: "Etsy",
+                      active: crossListEtsy,
+                      toggle: () => setCrossListEtsy((v) => !v),
+                      cls: "bg-[#FFF7ED] text-[#9A3412] border-[#FDBA74]",
+                    },
+                    {
+                      key: "facebook",
+                      label: "Facebook",
+                      active: sellOn === "both",
+                      toggle: () =>
+                        setSellOn((prev) => (prev === "both" ? "ebay" : "both")),
+                      cls: "bg-[#ECFDF5] text-[#0F766E] border-[#A7F3D0]",
+                    },
+                  ] as const
+                ).map((ch) => (
+                  <button
+                    key={ch.key}
+                    type="button"
+                    onClick={ch.toggle}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                      ch.active
+                        ? ch.cls
+                        : "bg-white text-[#8A8E99] border-[#E4E4DD] hover:border-[#CBD5E1]"
+                    }`}
+                  >
+                    {ch.active ? (
+                      <Check className="w-3 h-3" />
+                    ) : (
+                      <Plus className="w-3 h-3" />
+                    )}
+                    <span>{ch.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
-            <button
-              type="button"
-              disabled={isPublishing}
-              onClick={() => executePublish()}
-              className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#0F766E] text-white text-sm font-bold hover:bg-[#0B5B55] disabled:opacity-50 shadow-sm transition cursor-pointer"
-            >
-              {isPublishing ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Rocket className="w-4 h-4" />
-              )}
-              <span>
-                {isPublishing
-                  ? statusBanner || "Publishing…"
-                  : sellOn === "facebook"
-                    ? "Save Facebook Local Listing"
-                    : "Publish Live to eBay"}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-[#5C606B] flex items-center gap-2">
+                <ImagePlus className="w-4 h-4 text-[#0F766E]" />
+                <span>
+                  {statusBanner ||
+                    `${photos.length} photo${photos.length === 1 ? "" : "s"} · SKU ${finalSku} · ${
+                      sellOn === "facebook"
+                        ? "Facebook Local Pickup"
+                        : freeShipping
+                          ? "eBay Free Shipping"
+                          : "eBay Buyer Pays Calculated (Ground Advantage / UPS)"
+                    }`}
+                </span>
+              </div>
+
+              {(() => {
+                const extraChannelCount =
+                  sellOn === "facebook"
+                    ? 0
+                    : (crossListPoshmark ? 1 : 0) +
+                      (crossListMercari ? 1 : 0) +
+                      (crossListDepop ? 1 : 0) +
+                      (crossListEtsy ? 1 : 0) +
+                      (sellOn === "both" ? 1 : 0);
+                return (
+                  <button
+                    type="button"
+                    disabled={isPublishing}
+                    onClick={() => executePublish()}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#0F766E] text-white text-sm font-bold hover:bg-[#0B5B55] disabled:opacity-50 shadow-sm transition cursor-pointer"
+                  >
+                    {isPublishing ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Rocket className="w-4 h-4" />
+                    )}
+                    <span>
+                      {isPublishing
+                        ? statusBanner || "Publishing…"
+                        : sellOn === "facebook"
+                          ? "Save Facebook Local Listing"
+                          : extraChannelCount > 0
+                            ? `Publish Everywhere (eBay + ${extraChannelCount})`
+                            : "Publish Live to eBay"}
+                    </span>
+                  </button>
+                );
+              })()}
+            </div>
           </div>
         </section>
       )}
@@ -2956,6 +3160,8 @@ export function ListingStudioPanel({
             await updatePhotoTransform(targetId, { crop: nextCrop });
           }}
         />
+      )}
+        </>
       )}
     </div>
   );

@@ -12,6 +12,12 @@ import { roundCurrency } from "@/lib/stale-engine";
 
 export const maxDuration = 45;
 
+export interface DetectedPhotoMeasurement {
+  label: string;
+  value: string;
+  source: "scale" | "tape_measure" | "card" | "tag";
+}
+
 export interface ListingStudioDraftResponse {
   mode: "gemini" | "heuristic";
   modelUsed: string;
@@ -35,6 +41,8 @@ export interface ListingStudioDraftResponse {
   lengthIn: number;
   widthIn: number;
   heightIn: number;
+  detectedScaleReading: string | null;
+  detectedMeasurements: DetectedPhotoMeasurement[];
   isMediaEligible: boolean;
   isLocalPickupRecommended: boolean;
   ebaySoldUrl: string;
@@ -53,6 +61,7 @@ interface StudioRequestBody {
   missing?: string;
   flaws?: string;
   measurementsWeight?: string;
+  includeMeasurementsInDescription?: boolean;
   notes?: string;
   lowestPrice?: number | null;
   cogs?: number | null;
@@ -116,7 +125,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
 
-  const rawImages = Array.isArray(body.images) ? body.images.slice(0, 8) : [];
+  const rawImages = Array.isArray(body.images) ? body.images.slice(0, 10) : [];
   if (rawImages.length === 0 && !body.whatIsIt?.trim()) {
     return NextResponse.json(
       { error: "Add at least 1 photo or describe what the item is." },
@@ -164,6 +173,12 @@ export async function POST(request: Request) {
     lengthIn: number;
     widthIn: number;
     heightIn: number;
+    detectedScaleReading: string | null;
+    detectedMeasurements: Array<{
+      label?: string;
+      value?: string;
+      source?: "scale" | "tape_measure" | "card" | "tag";
+    }>;
     isMediaEligible: boolean;
     isLocalPickupRecommended: boolean;
   }
@@ -175,8 +190,8 @@ export async function POST(request: Request) {
   if (apiKey) {
     try {
       const prompt = `You are a top-rated full-time eBay & multi-channel reseller copywriter creating a ready-to-publish eBay listing.
-Inspect ALL provided photos carefully — read every visible brand logo, model number, size tag, material tag, barcode, packaging detail, and visible flaw.
-NEVER invent a brand, model number, or feature that is not visible in the photos or stated in the seller facts below.
+Inspect ALL provided photos carefully — read every visible brand logo, model number, size tag, material tag, barcode, packaging detail, visible flaw, DIGITAL SHIPPING/KITCHEN SCALE DISPLAY, TAPE MEASURE / RULER / YARDSTICK READING, and HANDWRITTEN/PRINTED MEASUREMENT CARD.
+NEVER invent a brand, model number, scale reading, measurement, or feature that is not visible in the photos or stated in the seller facts below.
 
 SELLER FACTS:
 ${userFacts || "(None provided — rely on photos)"}
@@ -200,13 +215,24 @@ Return ONLY valid JSON with these exact keys:
   "lowCompPrice": number (conservative USD eBay sold price),
   "suggestedPrice": number (competitive USD eBay Buy It Now price),
   "highCompPrice": number (top-end USD eBay sold price),
-  "weightOz": number (PACKAGED shipping weight in ounces; if seller gave grams/lbs/oz, convert accurately and add 3-6 oz for box/poly mailer!),
+  "weightOz": number (PACKAGED shipping weight in ounces. If a digital scale is visible in ANY photo showing lb/oz, oz, g, or kg, read the EXACT display, convert to total ounces, and add 3 oz for a poly mailer or 5-8 oz for a shipping box! If seller gave weight, convert accurately + packaging buffer),
   "lengthIn": number (packaged shipping box length in inches),
   "widthIn": number (packaged shipping box width in inches),
   "heightIn": number (packaged shipping box height in inches),
+  "detectedScaleReading": string or null (ONLY if a shipping/kitchen scale display is actually visible in a photo — e.g. "1 lb 3.4 oz (19.4 oz) raw on scale" or "342 g (12.1 oz) raw on scale"; otherwise null),
+  "detectedMeasurements": [
+    { "label": "e.g. Pit-to-Pit, Length, Waist (flat), Inseam, Rise, Sleeve, Item Height, Item Width", "value": "e.g. 21 in or 10.5 in", "source": "tape_measure" | "card" | "tag" | "scale" }
+  ],
   "isMediaEligible": boolean (true ONLY for books, vinyl, CDs, DVDs, VHS),
   "isLocalPickupRecommended": boolean (true if oversized/heavy >20 lbs or >30 in longest side)
 }
+
+Important rules for Scale & Tape-Measure Reading:
+- Inspect EVERY photo for a digital scale LCD, soft measuring tape, metal tape measure, wooden yardstick, ruler, whiteboard, or handwritten measurement card.
+- When a tape measure or yardstick has BOTH inches and centimeters, read INCHES (the larger numbered markings spaced 1 inch apart).
+- Check BOTH ends of the tape/yardstick: confirm where 0 starts and read the exact inch mark (to nearest 0.5 in, e.g. "21.5 in") where the garment/item edge lands.
+- For clothing laid flat: label chest measurement as "Pit-to-Pit" (e.g. "21 in") and also populate eBay Item Specific "Chest Size" if clearly measurable (doubled flat pit-to-pit, e.g. "42 in"); for pants/jeans, read flat waist (double it for eBay "Waist Size", e.g. "34 in") and inner leg seam for "Inseam" (e.g. "30 in"); for hardgoods/collectibles, include "Item Height", "Item Width", or "Item Length" in itemSpecifics.
+- Only include entries in detectedMeasurements that are ACTUALLY visible in the photos — return [] if no ruler, tape, scale, or measurement card appears.
 
 Important rules for conditionChoice & itemSpecifics:
 - For clothing, shoes, and fashion accessories, ALWAYS prefer eBay's official apparel conditions: "new_with_tags" (if retail hang tags are attached), "new_without_tags", "new_with_defects" (new with imperfections/flaws), "pre_owned_excellent", "pre_owned_good", or "pre_owned_fair".
@@ -219,7 +245,7 @@ Important rules for conditionChoice & itemSpecifics:
 - For shoes, use "US Shoe Size" (number only like "9" or "10.5"), "Department", "Style", "Type", "Color", "Upper Material", "Toe Shape", "Closure", and "Brand".
 - For books/media/games, ALWAYS include "Language" ("English"), "Format", and "Author"/"Book Title" or "Platform"/"Game Name" or "Movie/TV Title".
 - CRITICAL eBay Electronics / GPS Accessory Bundle rule (prevents Error 25019 LP_Miscat_*): Whenever selling an electronic device (GPS navigator, camera, camcorder, game console, phone, tablet, laptop, headphones, etc.) WITH accessories mentioned in the title (e.g. suction mount, car charger, power cord, cables, case, cradle, controllers, games, remote), you MUST include the word "Bundle" in the title (e.g. "Garmin Nuvi 765 GPS Navigator Bundle w/ Suction Mount & Car Charger"). Otherwise eBay's category bot flags it as accessories-only and blocks publishing!
-- MAXIMIZE eBay Cassini filter visibility: include 12 to 16 factual, high-traffic eBay Item Specifics visible in the photos/tags (e.g. Brand, Type, Model, Color, Size, Size Type, Waist Size, Inseam, Department, Material, Fabric Type, Pattern, Style, Neckline, Sleeve Length, Dress Length, Closure, Accents, Features, Occasion, Season, Theme, Garment Care, Vintage, MPN, Country/Region of Manufacture). Only include specifics you can genuinely see or infer with high confidence — NEVER fabricate.
+- MAXIMIZE eBay Cassini filter visibility: include 14 to 20 factual, high-traffic eBay Item Specifics visible in the photos/tags (e.g. Brand, Type, Model, Color, Size, Size Type, Waist Size, Inseam, Chest Size, Department, Material, Fabric Type, Pattern, Style, Neckline, Sleeve Length, Dress Length, Closure, Accents, Features, Occasion, Season, Theme, Garment Care, Vintage, MPN, Country/Region of Manufacture). Only include specifics you can genuinely see or infer with high confidence — NEVER fabricate.
 - Never include empty values or "N/A". Each value must be <= 60 chars.
 - If the seller specified flaws, missing items, or testing status, reflect them accurately and honestly.`;
 
@@ -315,7 +341,47 @@ Important rules for conditionChoice & itemSpecifics:
   const includedLine = body.included?.trim() || "";
   const missingLine = body.missing?.trim() || "";
   const flawsLine = body.flaws?.trim() || "";
-  const measurementsLine = body.measurementsWeight?.trim() || "";
+  const detectedScaleReading =
+    typeof ai.detectedScaleReading === "string" &&
+    ai.detectedScaleReading.trim() &&
+    !/^(none|null|n\/?a)$/i.test(ai.detectedScaleReading.trim())
+      ? ai.detectedScaleReading.trim().slice(0, 120)
+      : null;
+
+  const validSources = new Set(["scale", "tape_measure", "card", "tag"]);
+  const detectedMeasurements: DetectedPhotoMeasurement[] = Array.isArray(
+    ai.detectedMeasurements
+  )
+    ? ai.detectedMeasurements
+        .filter(
+          (m) =>
+            m &&
+            typeof m.label === "string" &&
+            m.label.trim().length > 0 &&
+            typeof m.value === "string" &&
+            m.value.trim().length > 0 &&
+            !/^(none|null|n\/?a)$/i.test(m.value.trim())
+        )
+        .slice(0, 10)
+        .map((m) => ({
+          label: String(m.label).trim().slice(0, 40),
+          value: String(m.value).trim().slice(0, 40),
+          source: (validSources.has(String(m.source))
+            ? m.source
+            : "tape_measure") as DetectedPhotoMeasurement["source"],
+        }))
+    : [];
+
+  const includeMeasurements = body.includeMeasurementsInDescription !== false;
+  const aiMeasurementsSummary = detectedMeasurements
+    .filter((m) => m.source !== "scale")
+    .map((m) => `${m.label}: ${m.value}`)
+    .join(" · ");
+
+  const manualMeasurements = body.measurementsWeight?.trim() || "";
+  const measurementsLine = includeMeasurements
+    ? [manualMeasurements, aiMeasurementsSummary].filter(Boolean).join(" | ")
+    : manualMeasurements;
 
   const conditionDescription = (
     ai.conditionDescription ||
@@ -568,6 +634,8 @@ Return ONLY valid JSON: { "additionalSpecifics": [{ "name": "...", "value": "...
     lengthIn,
     widthIn,
     heightIn,
+    detectedScaleReading,
+    detectedMeasurements,
     isMediaEligible: Boolean(ai.isMediaEligible),
     isLocalPickupRecommended,
     ebaySoldUrl: `https://www.ebay.com/sch/i.html?_nkw=${encQ}&LH_Sold=1&LH_Complete=1&_sop=13`,
