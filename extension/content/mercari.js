@@ -1954,7 +1954,11 @@
     }
 
     const currentTxt = (ctrl.value || ctrl.textContent || "").replace(/\s+/g, " ").trim();
-    if (currentTxt && !/^select size$/i.test(currentTxt)) {
+    const isEmptySizeText =
+      !currentTxt ||
+      /^(?:select(?:\s+a)?\s+size|choose(?:\s+a)?\s+size|size)$/i.test(currentTxt) ||
+      /can\s*not\s+be\s+empty/i.test(currentTxt);
+    if (!isEmptySizeText) {
       debugLog.push(`Size: already "${currentTxt}"`);
       return true;
     }
@@ -2022,12 +2026,23 @@
       return false;
     }
 
-    // Custom Mercari dropdown / modal
+    // Custom Mercari dropdown / modal (use pointer/mouse/keyboard events for MUI/ARIA comboboxes)
     const beforeSet = new Set(Array.from(document.querySelectorAll("li, button, [role='option'], div")));
     ctrl.scrollIntoView({ block: "center" });
     await sleep(150);
+    if (typeof ctrl.focus === "function") ctrl.focus();
+    ctrl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    ctrl.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    ctrl.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
+    ctrl.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
     ctrl.click();
-    await sleep(500);
+    await sleep(450);
+    if (!document.querySelector('[role="listbox"] [role="option"], [role="option"]')) {
+      ctrl.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", bubbles: true, cancelable: true })
+      );
+      await sleep(350);
+    }
 
     // If Mercari somehow opened Templates instead of Size, dismiss it and abort cleanly
     if (await dismissMercariTemplatesModal(sleep, debugLog)) {
@@ -3013,7 +3028,7 @@
                 // Auto-heal missing Size or Brand on older Mercari listings when Mercari now requires them on edit!
                 if (submitAttempt === 0 && updateErr) {
                   let healed = false;
-                  if (/\bsize\b/i.test(updateErr)) {
+                  if (/size/i.test(updateErr)) {
                     const liveTitle =
                       document.querySelector('input[data-testid="Title"], input[name="name"]')?.value ||
                       payload.mappedTitle ||
@@ -3037,7 +3052,7 @@
                     }
                     healed = true;
                   }
-                  if (/\bbrand\b/i.test(updateErr)) {
+                  if (/brand/i.test(updateErr)) {
                     const noBrandBtn = Array.from(
                       document.querySelectorAll('button, [role="button"]')
                     ).find((el) =>
@@ -3169,7 +3184,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.52 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.53 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
