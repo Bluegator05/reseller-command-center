@@ -337,7 +337,7 @@ export async function POST(request: Request) {
       const [itemRes, mcListingRes, existingJobRes] = await Promise.all([
         supabase
           .from("inventory_items")
-          .select("id, sku, title, weight_oz")
+          .select("id, sku, title, weight_oz, size, brand, item_specifics")
           .eq("id", itemId)
           .maybeSingle(),
         supabase
@@ -385,6 +385,9 @@ export async function POST(request: Request) {
         externalUrl: extUrl || `https://www.mercari.com/us/item/${extId}/`,
         suggestedPrice: Number(mcListingRes.data.listed_price || 0) || 0,
         weightOz: itemRes.data.weight_oz ?? null,
+        size: itemRes.data.size ?? null,
+        brand: itemRes.data.brand ?? null,
+        itemSpecifics: itemRes.data.item_specifics ?? null,
       };
 
       const { data: created, error: insErr } = await supabase

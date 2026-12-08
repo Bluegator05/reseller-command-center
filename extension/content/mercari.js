@@ -2966,42 +2966,98 @@
             }
 
             if (updateBtn) {
-              updateBtn.scrollIntoView({ block: "center" });
-              await sleep(250);
-              updateBtn.click();
-              debugLog.push(
-                `Clicked "${(updateBtn.textContent || "Update").replace(/\s+/g, " ").trim()}" (tid=${updateBtn.getAttribute("data-testid") || "none"})`
-              );
-              await sleep(1200);
-              await dismissMercariTemplatesModal(sleep, debugLog);
-              await clickButtonByText([/^update anyway$/i, /^confirm$/i, /^save$/i], 1400);
-
-              // Wait up to 9s for Mercari to save & navigate off /sell/edit/, show confirmation, or disable Update
               let confirmedSaved = false;
-              for (let w = 0; w < 18; w++) {
-                await sleep(500);
-                if (!window.location.pathname.includes("/sell/edit")) {
-                  confirmedSaved = true;
-                  break;
+              for (let submitAttempt = 0; submitAttempt < 2; submitAttempt++) {
+                updateErr = "";
+                const btnToClick = submitAttempt === 0 ? updateBtn : findUpdateBtn();
+                if (!btnToClick) break;
+                btnToClick.scrollIntoView({ block: "center" });
+                await sleep(250);
+                btnToClick.click();
+                debugLog.push(
+                  `Clicked "${(btnToClick.textContent || "Update").replace(/\s+/g, " ").trim()}" (tid=${btnToClick.getAttribute("data-testid") || "none"})`
+                );
+                await sleep(1200);
+                await dismissMercariTemplatesModal(sleep, debugLog);
+                await clickButtonByText([/^update anyway$/i, /^confirm$/i, /^save$/i], 1400);
+
+                // Wait up to 9s for Mercari to save & navigate off /sell/edit/, show confirmation, or disable Update
+                for (let w = 0; w < 18; w++) {
+                  await sleep(500);
+                  if (!window.location.pathname.includes("/sell/edit")) {
+                    confirmedSaved = true;
+                    break;
+                  }
+                  const txtNow = (document.body?.innerText || "").toLowerCase();
+                  if (
+                    txtNow.includes("listing updated") ||
+                    txtNow.includes("item updated") ||
+                    txtNow.includes("changes saved")
+                  ) {
+                    confirmedSaved = true;
+                    break;
+                  }
+                  const err = detectMercariValidationError();
+                  if (err) {
+                    updateErr = err;
+                    break;
+                  }
+                  if (w >= 4 && !findUpdateBtn()) {
+                    confirmedSaved = true;
+                    break;
+                  }
                 }
-                const txtNow = (document.body?.innerText || "").toLowerCase();
-                if (
-                  txtNow.includes("listing updated") ||
-                  txtNow.includes("item updated") ||
-                  txtNow.includes("changes saved")
-                ) {
-                  confirmedSaved = true;
-                  break;
+
+                if (confirmedSaved) break;
+
+                // Auto-heal missing Size or Brand on older Mercari listings when Mercari now requires them on edit!
+                if (submitAttempt === 0 && updateErr) {
+                  let healed = false;
+                  if (/\bsize\b/i.test(updateErr)) {
+                    const liveTitle =
+                      document.querySelector('input[data-testid="Title"], input[name="name"]')?.value ||
+                      payload.mappedTitle ||
+                      "";
+                    const pickedSize = await selectMercariSize(
+                      payload.size || "",
+                      liveTitle,
+                      payload.itemSpecifics || {},
+                      mercariHelpers,
+                      debugLog
+                    );
+                    if (!pickedSize) {
+                      // Fallback to "One Size" for hats/accessories/items without an explicit size token
+                      await selectMercariSize(
+                        "One Size",
+                        liveTitle,
+                        payload.itemSpecifics || {},
+                        mercariHelpers,
+                        debugLog
+                      );
+                    }
+                    healed = true;
+                  }
+                  if (/\bbrand\b/i.test(updateErr)) {
+                    const noBrandBtn = Array.from(
+                      document.querySelectorAll('button, [role="button"]')
+                    ).find((el) =>
+                      /^no brand\s*\/\s*not sure$/i.test((el.textContent || "").replace(/\s+/g, " ").trim())
+                    );
+                    if (noBrandBtn) {
+                      noBrandBtn.scrollIntoView({ block: "center" });
+                      await sleep(150);
+                      noBrandBtn.click();
+                      await sleep(450);
+                      debugLog.push('Auto-healed missing Brand -> "No brand / Not sure"');
+                      healed = true;
+                    }
+                  }
+                  if (healed) {
+                    await sleep(400);
+                    continue;
+                  }
                 }
-                const err = detectMercariValidationError();
-                if (err) {
-                  updateErr = err;
-                  break;
-                }
-                if (w >= 4 && !findUpdateBtn()) {
-                  confirmedSaved = true;
-                  break;
-                }
+                break;
               }
 
               if (!confirmedSaved && !updateErr) {
@@ -3113,7 +3169,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.51 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.52 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
