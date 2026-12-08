@@ -1,8 +1,6 @@
-import { NextResponse } from "next/server";
+import { connection, NextResponse } from "next/server";
 import { getEnvReadiness, getSupabaseServerClient } from "@/lib/supabase";
 import type { ListingStatus, MarketplaceType } from "@/lib/types";
-
-export const dynamic = "force-dynamic";
 
 export interface ListingAnalyticsRecord {
   id: string;
@@ -47,6 +45,7 @@ interface RawItemRow {
  * week, month, or year — even after items sell.
  */
 export async function GET() {
+  await connection();
   const envReadiness = getEnvReadiness();
   const supabase = getSupabaseServerClient();
 
