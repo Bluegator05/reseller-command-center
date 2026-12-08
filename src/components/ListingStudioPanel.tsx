@@ -86,6 +86,8 @@ interface StudioPhoto {
   enhanced: boolean;
   whiteBg: boolean;
   hostedUrl?: string | null;
+  isScalePhoto?: boolean;
+  excludeFromPublish?: boolean;
 }
 
 const TESTED_OPTIONS = [
@@ -1012,6 +1014,7 @@ export function ListingStudioPanel({
       widthIn: d.widthIn,
       heightIn: d.heightIn,
       detectedScaleReading: null,
+      scalePhotoIndices: [],
       detectedMeasurements: [],
       isMediaEligible: false,
       isLocalPickupRecommended: false,
@@ -1128,7 +1131,15 @@ export function ListingStudioPanel({
     }
   };
 
-  const executePublish = async (overrideDraft?: ListingStudioDraftResponse) => {
+  const executePublish = async (
+    overrideDraft?: ListingStudioDraftResponse,
+    overridePhotos?: StudioPhoto[]
+  ) => {
+    const sourcePhotos = overridePhotos ?? photos;
+    const publishableEntries = sourcePhotos
+      .map((photo, originalIdx) => ({ photo, originalIdx }))
+      .filter(({ photo }) => !photo.excludeFromPublish);
+
     const activeTitle = (overrideDraft?.title ?? editTitle).trim();
     const activePrice = Number(overrideDraft?.suggestedPrice ?? editPrice) || 0;
     const activeFloor = Number(overrideDraft?.floorPrice ?? editFloorPrice) || 0;
@@ -1164,8 +1175,13 @@ export function ListingStudioPanel({
       setErrorBanner("Enter a listing title before publishing.");
       return;
     }
-    if (photos.length === 0 && (sellOn === "ebay" || sellOn === "both")) {
-      setErrorBanner("Add at least 1 photo before publishing to eBay.");
+    if (
+      publishableEntries.length === 0 &&
+      (sellOn === "ebay" || sellOn === "both" || sellOn === "other")
+    ) {
+      setErrorBanner(
+        "At least 1 non-hidden photo is required before publishing (un-hide a photo or add another photo)."
+      );
       return;
     }
 
@@ -1173,15 +1189,15 @@ export function ListingStudioPanel({
     setErrorBanner(null);
 
     try {
-      // 1. Upload photos to eBay Commerce Media in 3-at-a-time batches (fast for up to 24 photos, preserves order)
-      const updatedPhotos = [...photos];
-      const uploadedUrls: string[] = new Array(updatedPhotos.length).fill("");
+      // 1. Upload ONLY included (non-scale) photos to eBay Commerce Media in 3-at-a-time batches
+      const updatedPhotos = [...sourcePhotos];
+      const uploadedUrls: string[] = new Array(publishableEntries.length).fill("");
       let completedCount = 0;
 
-      const uploadOne = async (idx: number) => {
-        const p = updatedPhotos[idx];
+      const uploadOne = async (pubIdx: number) => {
+        const { photo: p, originalIdx } = publishableEntries[pubIdx];
         if (p.hostedUrl && /^https?:\/\//i.test(p.hostedUrl)) {
-          uploadedUrls[idx] = p.hostedUrl;
+          uploadedUrls[pubIdx] = p.hostedUrl;
           completedCount += 1;
           return;
         }
@@ -1189,8 +1205,8 @@ export function ListingStudioPanel({
         if (p.processedDataUrl.startsWith("data:")) {
           const blob = await (await fetch(p.processedDataUrl)).blob();
           const form = new FormData();
-          form.append("file", blob, p.name || `photo-${idx + 1}.jpg`);
-          form.append("fileName", p.name || `photo-${idx + 1}.jpg`);
+          form.append("file", blob, p.name || `photo-${pubIdx + 1}.jpg`);
+          form.append("fileName", p.name || `photo-${pubIdx + 1}.jpg`);
           upRes = await fetch("/api/ebay/upload-photo", {
             method: "POST",
             body: form,
@@ -1208,32 +1224,36 @@ export function ListingStudioPanel({
         const upData = (await upRes.json()) as { url?: string; error?: string };
         if (!upRes.ok || !upData.url) {
           throw new Error(
-            upData.error || `Failed uploading photo #${idx + 1} to eBay`
+            upData.error || `Failed uploading photo #${pubIdx + 1}`
           );
         }
-        uploadedUrls[idx] = upData.url;
-        updatedPhotos[idx] = { ...p, hostedUrl: upData.url };
+        uploadedUrls[pubIdx] = upData.url;
+        updatedPhotos[originalIdx] = { ...p, hostedUrl: upData.url };
         completedCount += 1;
         setStatusBanner(
-          `Uploading photos to eBay (${completedCount}/${updatedPhotos.length})…`
+          `Uploading photos (${completedCount}/${publishableEntries.length})…`
         );
       };
 
-      const pendingCount = updatedPhotos.filter(
-        (p) => !(p.hostedUrl && /^https?:\/\//i.test(p.hostedUrl))
+      const pendingCount = publishableEntries.filter(
+        ({ photo: p }) => !(p.hostedUrl && /^https?:\/\//i.test(p.hostedUrl))
       ).length;
       if (pendingCount > 0) {
         setStatusBanner(
-          `Uploading ${pendingCount} photo${pendingCount === 1 ? "" : "s"} to eBay…`
+          `Uploading ${pendingCount} photo${pendingCount === 1 ? "" : "s"}…`
         );
       }
 
       const BATCH_SIZE = 3;
-      for (let start = 0; start < updatedPhotos.length; start += BATCH_SIZE) {
+      for (
+        let start = 0;
+        start < publishableEntries.length;
+        start += BATCH_SIZE
+      ) {
         const batchIndices: number[] = [];
         for (
           let idx = start;
-          idx < Math.min(start + BATCH_SIZE, updatedPhotos.length);
+          idx < Math.min(start + BATCH_SIZE, publishableEntries.length);
           idx++
         ) {
           batchIndices.push(idx);
@@ -1398,8 +1418,25 @@ export function ListingStudioPanel({
 
       applyDraftToForm(data);
 
+      let nextPhotosForPublish = photos;
+      const detectedScaleIds = new Set<string>();
+      if (Array.isArray(data.scalePhotoIndices) && photos.length > 1) {
+        for (const idx of data.scalePhotoIndices) {
+          const hit = sampledPhotos[idx];
+          if (hit?.id) detectedScaleIds.add(hit.id);
+        }
+      }
+      if (detectedScaleIds.size > 0 && detectedScaleIds.size < photos.length) {
+        nextPhotosForPublish = photos.map((p) =>
+          detectedScaleIds.has(p.id)
+            ? { ...p, isScalePhoto: true, excludeFromPublish: true }
+            : { ...p, isScalePhoto: false }
+        );
+        setPhotos(nextPhotosForPublish);
+      }
+
       if (instantPublish) {
-        await executePublish(data);
+        await executePublish(data, nextPhotosForPublish);
       } else {
         setTimeout(() => {
           draftSectionRef.current?.scrollIntoView({
@@ -2113,7 +2150,9 @@ export function ListingStudioPanel({
                     <img
                       src={p.processedDataUrl}
                       alt={p.name}
-                      className="w-full h-full object-contain"
+                      className={`w-full h-full object-contain transition ${
+                        p.excludeFromPublish ? "opacity-45 grayscale-[30%]" : ""
+                      }`}
                     />
                     {busy && (
                       <div className="absolute inset-0 bg-white/85 flex flex-col items-center justify-center gap-1.5 px-2 text-center">
@@ -2128,12 +2167,20 @@ export function ListingStudioPanel({
                     <div className="absolute top-1.5 left-1.5 flex items-center gap-1">
                       <span
                         className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                          idx === 0
-                            ? "bg-[#0F766E] text-white"
-                            : "bg-black/65 text-white"
+                          p.excludeFromPublish
+                            ? "bg-[#D97706] text-white"
+                            : idx === 0
+                              ? "bg-[#0F766E] text-white"
+                              : "bg-black/65 text-white"
                         }`}
                       >
-                        {idx === 0 ? "MAIN" : `#${idx + 1}`}
+                        {p.excludeFromPublish
+                          ? p.isScalePhoto
+                            ? "SCALE · HIDDEN"
+                            : "HIDDEN"
+                          : idx === 0
+                            ? "MAIN"
+                            : `#${idx + 1}`}
                       </span>
                     </div>
                     <button
@@ -2235,6 +2282,37 @@ export function ListingStudioPanel({
                       <Shirt className="w-2.5 h-2.5" />
                       <span>Ghost Mannequin</span>
                     </button>
+                    {(p.isScalePhoto || p.excludeFromPublish) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPhotos((prev) =>
+                            prev.map((x) =>
+                              x.id === p.id
+                                ? { ...x, excludeFromPublish: !x.excludeFromPublish }
+                                : x
+                            )
+                          )
+                        }
+                        title={
+                          p.excludeFromPublish
+                            ? "Scale weight photo is auto-skipped before publishing — click to include it in buyer listing photos"
+                            : "Click to hide this scale photo so it won't be published to buyers"
+                        }
+                        className={`w-full inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded text-[10px] font-semibold border transition cursor-pointer ${
+                          p.excludeFromPublish
+                            ? "bg-[#FFFBEB] border-[#F59E0B] text-[#92400E] hover:bg-[#FEF3C7]"
+                            : "bg-white border-[#DDE2DF] text-[#5C606B] hover:border-[#F59E0B] hover:text-[#92400E]"
+                        }`}
+                      >
+                        <Scale className="w-2.5 h-2.5" />
+                        <span>
+                          {p.excludeFromPublish
+                            ? "Skipped on Publish · Click to Keep"
+                            : "Scale Shot · Click to Hide"}
+                        </span>
+                      </button>
+                    )}
                     {photos.length > 1 && (
                       <div className="flex items-center justify-between gap-1">
                         <button
@@ -2842,6 +2920,15 @@ export function ListingStudioPanel({
                   {m.label}: <strong>{m.value}</strong>
                 </span>
               ))}
+              {photos.some((p) => p.excludeFromPublish) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] text-[11px] font-semibold">
+                  {photos.filter((p) => p.excludeFromPublish).length} scale photo
+                  {photos.filter((p) => p.excludeFromPublish).length === 1
+                    ? ""
+                    : "s"}{" "}
+                  auto-hidden on publish
+                </span>
+              )}
             </div>
           )}
 
@@ -3548,15 +3635,25 @@ export function ListingStudioPanel({
                       <ImagePlus className="w-4 h-4 text-[#0F766E]" />
                       <span>
                         {statusBanner ||
-                          `${photos.length} photo${photos.length === 1 ? "" : "s"} · SKU ${finalSku} · ${
-                            !publishToEbay
-                              ? selectedNonEbayNames.length > 0
-                                ? `Skipping eBay → ${selectedNonEbayNames.join(", ")}`
-                                : "Select at least 1 marketplace above"
-                              : freeShipping
-                                ? "eBay Free Shipping"
-                                : "eBay Buyer Pays Calculated (Ground Advantage / UPS)"
-                          }`}
+                          (() => {
+                            const pubCount = photos.filter(
+                              (p) => !p.excludeFromPublish
+                            ).length;
+                            const hiddenCount = photos.length - pubCount;
+                            return `${pubCount} photo${pubCount === 1 ? "" : "s"}${
+                              hiddenCount > 0
+                                ? ` (${hiddenCount} scale skipped)`
+                                : ""
+                            } · SKU ${finalSku} · ${
+                              !publishToEbay
+                                ? selectedNonEbayNames.length > 0
+                                  ? `Skipping eBay → ${selectedNonEbayNames.join(", ")}`
+                                  : "Select at least 1 marketplace above"
+                                : freeShipping
+                                  ? "eBay Free Shipping"
+                                  : "eBay Buyer Pays Calculated (Ground Advantage / UPS)"
+                            }`;
+                          })()}
                       </span>
                     </div>
 

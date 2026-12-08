@@ -40,6 +40,8 @@ interface BatchPhoto {
   name: string;
   dataUrl: string;
   hostedUrl?: string | null;
+  isScalePhoto?: boolean;
+  excludeFromPublish?: boolean;
 }
 
 type BatchItemStatus =
@@ -567,8 +569,24 @@ export function BatchListingStudio({
       const lbs = Math.floor(data.weightOz / 16);
       const oz = data.weightOz % 16;
 
+      const detectedScaleIds = new Set<string>();
+      if (Array.isArray(data.scalePhotoIndices) && item.photos.length > 1) {
+        for (const sIdx of data.scalePhotoIndices) {
+          const hit = sampled[sIdx];
+          if (hit?.id) detectedScaleIds.add(hit.id);
+        }
+      }
+
       updateItem(item.id, (cur) => ({
         ...cur,
+        photos:
+          detectedScaleIds.size > 0 && detectedScaleIds.size < cur.photos.length
+            ? cur.photos.map((p) =>
+                detectedScaleIds.has(p.id)
+                  ? { ...p, isScalePhoto: true, excludeFromPublish: true }
+                  : { ...p, isScalePhoto: false }
+              )
+            : cur.photos,
         status: "ready",
         errorMessage: null,
         draft: data,
@@ -709,11 +727,16 @@ export function BatchListingStudio({
       }));
       return false;
     }
-    if (item.photos.length === 0) {
+    const publishableEntries = item.photos
+      .map((photo, originalIdx) => ({ photo, originalIdx }))
+      .filter(({ photo }) => !photo.excludeFromPublish);
+
+    if (publishableEntries.length === 0) {
       updateItem(item.id, (cur) => ({
         ...cur,
         status: "error",
-        errorMessage: "At least 1 photo is required to publish to eBay.",
+        errorMessage:
+          "At least 1 non-hidden photo is required before publishing.",
       }));
       return false;
     }
@@ -725,19 +748,21 @@ export function BatchListingStudio({
     }));
 
     try {
-      // 1. Upload photos to eBay Commerce Media (3 at a time)
+      // 1. Upload ONLY included (non-scale) photos to eBay Commerce Media (3 at a time)
       const updatedPhotos = [...item.photos];
-      const uploadedUrls: string[] = new Array(updatedPhotos.length).fill("");
-      const uploadOne = async (idx: number) => {
-        const p = updatedPhotos[idx];
+      const uploadedUrls: string[] = new Array(publishableEntries.length).fill(
+        ""
+      );
+      const uploadOne = async (pubIdx: number) => {
+        const { photo: p, originalIdx } = publishableEntries[pubIdx];
         if (p.hostedUrl && /^https?:\/\//i.test(p.hostedUrl)) {
-          uploadedUrls[idx] = p.hostedUrl;
+          uploadedUrls[pubIdx] = p.hostedUrl;
           return;
         }
         const blob = await (await fetch(p.dataUrl)).blob();
         const form = new FormData();
-        form.append("file", blob, p.name || `photo-${idx + 1}.jpg`);
-        form.append("fileName", p.name || `photo-${idx + 1}.jpg`);
+        form.append("file", blob, p.name || `photo-${pubIdx + 1}.jpg`);
+        form.append("fileName", p.name || `photo-${pubIdx + 1}.jpg`);
         const upRes = await fetch("/api/ebay/upload-photo", {
           method: "POST",
           body: form,
@@ -745,16 +770,16 @@ export function BatchListingStudio({
         const upData = (await upRes.json()) as { url?: string; error?: string };
         if (!upRes.ok || !upData.url) {
           throw new Error(
-            upData.error || `Failed uploading photo #${idx + 1} to eBay`
+            upData.error || `Failed uploading photo #${pubIdx + 1}`
           );
         }
-        uploadedUrls[idx] = upData.url;
-        updatedPhotos[idx] = { ...p, hostedUrl: upData.url };
+        uploadedUrls[pubIdx] = upData.url;
+        updatedPhotos[originalIdx] = { ...p, hostedUrl: upData.url };
       };
 
-      for (let s = 0; s < updatedPhotos.length; s += 3) {
+      for (let s = 0; s < publishableEntries.length; s += 3) {
         const chunkIdx: number[] = [];
-        for (let k = s; k < Math.min(s + 3, updatedPhotos.length); k++) {
+        for (let k = s; k < Math.min(s + 3, publishableEntries.length); k++) {
           chunkIdx.push(k);
         }
         await Promise.all(chunkIdx.map((k) => uploadOne(k)));
@@ -1156,7 +1181,11 @@ export function BatchListingStudio({
                 <div
                   key={p.id}
                   className={`relative w-20 h-20 rounded-lg overflow-hidden border-2 group ${
-                    idx === 0 ? "border-[#0F766E]" : "border-[#E4E4DD]"
+                    p.excludeFromPublish
+                      ? "border-[#F59E0B] bg-[#FFFBEB]"
+                      : idx === 0
+                        ? "border-[#0F766E]"
+                        : "border-[#E4E4DD]"
                   }`}
                 >
                   {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1164,20 +1193,62 @@ export function BatchListingStudio({
                     src={p.dataUrl}
                     alt={p.name}
                     onClick={() => {
+                      if (p.excludeFromPublish) {
+                        updateItem(item.id, (cur) => ({
+                          ...cur,
+                          photos: cur.photos.map((x) =>
+                            x.id === p.id
+                              ? { ...x, excludeFromPublish: false }
+                              : x
+                          ),
+                        }));
+                        return;
+                      }
                       if (idx === 0) return;
                       updateItem(item.id, (cur) => {
                         const next = [...cur.photos];
                         const [picked] = next.splice(idx, 1);
-                        next.unshift(picked);
+                        next.unshift({ ...picked, excludeFromPublish: false });
                         return { ...cur, photos: next };
                       });
                     }}
-                    className="w-full h-full object-cover cursor-pointer"
+                    title={
+                      p.excludeFromPublish
+                        ? "Scale photo auto-hidden on publish — click to include in listing"
+                        : "Click to set as Cover #1"
+                    }
+                    className={`w-full h-full object-cover cursor-pointer transition ${
+                      p.excludeFromPublish ? "opacity-45 grayscale-[30%]" : ""
+                    }`}
                   />
-                  {idx === 0 && (
+                  {p.excludeFromPublish ? (
+                    <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-[#D97706] text-white text-[8px] font-bold">
+                      SCALE·SKIP
+                    </span>
+                  ) : idx === 0 ? (
                     <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-[#0F766E] text-white text-[9px] font-bold">
                       COVER
                     </span>
+                  ) : null}
+                  {p.isScalePhoto && !p.excludeFromPublish && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updateItem(item.id, (cur) => ({
+                          ...cur,
+                          photos: cur.photos.map((x) =>
+                            x.id === p.id
+                              ? { ...x, excludeFromPublish: true }
+                              : x
+                          ),
+                        }));
+                      }}
+                      className="absolute bottom-1 left-1 px-1 py-0.2 rounded bg-black/70 text-white text-[8px] font-semibold hover:bg-[#D97706] cursor-pointer"
+                      title="Hide scale photo before publishing"
+                    >
+                      Hide Scale
+                    </button>
                   )}
                   <button
                     type="button"
@@ -1220,6 +1291,12 @@ export function BatchListingStudio({
                   {m.label}: <strong>{m.value}</strong>
                 </span>
               ))}
+              {item.photos.some((p) => p.excludeFromPublish) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] text-[11px] font-semibold">
+                  {item.photos.filter((p) => p.excludeFromPublish).length} scale
+                  photo auto-hidden on publish
+                </span>
+              )}
             </div>
           )}
 

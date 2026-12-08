@@ -46,6 +46,7 @@ export interface ListingStudioDraftResponse {
   widthIn: number;
   heightIn: number;
   detectedScaleReading: string | null;
+  scalePhotoIndices: number[];
   detectedMeasurements: DetectedPhotoMeasurement[];
   isMediaEligible: boolean;
   isLocalPickupRecommended: boolean;
@@ -179,6 +180,7 @@ export async function POST(request: Request) {
     widthIn: number;
     heightIn: number;
     detectedScaleReading: string | null;
+    scalePhotoIndices: number[];
     detectedMeasurements: Array<{
       label?: string;
       value?: string;
@@ -229,6 +231,7 @@ Return ONLY valid JSON with these exact keys:
   "widthIn": number (packaged shipping box width in inches),
   "heightIn": number (packaged shipping box height in inches),
   "detectedScaleReading": string or null (ONLY if a shipping/kitchen scale display is actually visible in a photo — e.g. "1 lb 3.4 oz (19.4 oz) raw on scale" or "342 g (12.1 oz) raw on scale"; otherwise null),
+  "scalePhotoIndices": number[] (0-based Photo indices of ONLY the photo(s) showing the item sitting on a digital shipping/kitchen scale to capture shipping weight. These will be auto-hidden before publishing! NEVER include tape-measure/ruler measurement photos that buyers want to see, and return [] if no scale photo is present),
   "detectedMeasurements": [
     { "label": "e.g. Pit-to-Pit, Length, Waist (flat), Inseam, Rise, Sleeve, Item Height, Item Width", "value": "e.g. 21 in or 10.5 in", "source": "tape_measure" | "card" | "tag" | "scale" }
   ],
@@ -237,6 +240,7 @@ Return ONLY valid JSON with these exact keys:
 }
 
 Important rules for Scale & Tape-Measure Reading:
+- Each attached image is prefixed with its 0-based index ("Photo 0", "Photo 1", ...). When a photo shows the item on a digital shipping/kitchen scale for weighing, report its exact 0-based index in "scalePhotoIndices" so the app can automatically exclude it from buyer listing photos (leave normal tape-measure/ruler photos OUT of scalePhotoIndices so buyers still see measurements!).
 - Inspect EVERY photo for a digital scale LCD, soft measuring tape, metal tape measure, wooden yardstick, ruler, whiteboard, or handwritten measurement card.
 - When a tape measure or yardstick has BOTH inches and centimeters, read INCHES (the larger numbered markings spaced 1 inch apart).
 - Check BOTH ends of the tape/yardstick: confirm where 0 starts and read the exact inch mark (to nearest 0.5 in, e.g. "21.5 in") where the garment/item edge lands.
@@ -258,14 +262,17 @@ Important rules for conditionChoice & itemSpecifics:
 - Never include empty values or "N/A". Each value must be <= 60 chars.
 - If the seller specified flaws, missing items, or testing status, reflect them accurately and honestly.`;
 
-      const imageParts = rawImages.map((img) => {
+      const imageParts = rawImages.flatMap((img, idx) => {
         const m = (img.base64 || "").match(/^data:([^;]+);base64,(.+)$/);
-        return {
-          inline_data: {
-            mime_type: m?.[1] || img.mimeType || "image/jpeg",
-            data: m?.[2] || img.base64,
+        return [
+          { text: `Photo ${idx}:` },
+          {
+            inline_data: {
+              mime_type: m?.[1] || img.mimeType || "image/jpeg",
+              data: m?.[2] || img.base64,
+            },
           },
-        };
+        ];
       });
 
       const res = await generateGeminiJson<Partial<GeminiStudioOutput>>({
@@ -356,6 +363,26 @@ Important rules for conditionChoice & itemSpecifics:
     !/^(none|null|n\/?a)$/i.test(ai.detectedScaleReading.trim())
       ? ai.detectedScaleReading.trim().slice(0, 120)
       : null;
+
+  const rawScaleIndices = Array.isArray(ai.scalePhotoIndices)
+    ? Array.from(
+        new Set(
+          ai.scalePhotoIndices
+            .map((n) => Number(n))
+            .filter(
+              (n) =>
+                Number.isInteger(n) && n >= 0 && n < rawImages.length
+            )
+        )
+      ).sort((a, b) => a - b)
+    : [];
+  // Safety: never auto-hide EVERY photo of a listing
+  const scalePhotoIndices =
+    rawImages.length <= 1
+      ? []
+      : rawScaleIndices.length >= rawImages.length
+        ? rawScaleIndices.filter((n) => n !== 0)
+        : rawScaleIndices;
 
   const validSources = new Set(["scale", "tape_measure", "card", "tag"]);
   const detectedMeasurements: DetectedPhotoMeasurement[] = Array.isArray(
@@ -728,6 +755,7 @@ Return ONLY valid JSON: { "additionalSpecifics": [{ "name": "...", "value": "...
     widthIn,
     heightIn,
     detectedScaleReading,
+    scalePhotoIndices,
     detectedMeasurements,
     isMediaEligible: Boolean(ai.isMediaEligible),
     isLocalPickupRecommended,
