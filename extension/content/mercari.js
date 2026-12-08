@@ -366,9 +366,15 @@
     // "Free shipping" never trigger false positives).
     const getCleanScopeText = (scope) => {
       if (!scope) return "";
+      const visibleInputVals = Array.from(
+        scope.querySelectorAll('input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"])')
+      )
+        .filter((inp) => isVisibleEl(inp) && String(inp.value || "").trim())
+        .map((inp) => String(inp.value || "").trim())
+        .join(" ");
       const selects = Array.from(scope.querySelectorAll("select")).filter((s) => isVisibleEl(s));
       if (selects.length === 0) {
-        return (scope.innerText || "").replace(/\s+/g, " ").trim();
+        return `${(scope.innerText || "").replace(/\s+/g, " ").trim()} ${visibleInputVals}`.trim();
       }
       const clone = scope.cloneNode(true);
       const origSelects = Array.from(scope.querySelectorAll("select"));
@@ -380,7 +386,7 @@
         span.textContent = ` ${selText} `;
         cloneSelects[i].replaceWith(span);
       }
-      return (clone.textContent || "").replace(/\s+/g, " ").trim();
+      return `${(clone.textContent || "").replace(/\s+/g, " ").trim()} ${visibleInputVals}`.trim();
     };
 
     const findDeliveryScope = () => {
@@ -630,16 +636,23 @@
 
     const captureDeliverySnapshot = (scopeInfo) => {
       const target = scopeInfo?.scope || document.body;
-      const rawTxt = (target.innerText || "").replace(/\s+/g, " ").trim().slice(0, 320);
+      const rawTxt = getCleanScopeText(target).slice(0, 360);
       const controls = Array.from(
         target.querySelectorAll(
-          'button, [role="button"], [role="radio"], [role="switch"], input[type="radio"], input[type="checkbox"], select'
+          'button, [role="button"], [role="combobox"], [aria-haspopup], [tabindex="0"], [role="radio"], [role="switch"], input:not([type="hidden"]), select'
         )
       )
         .filter((el) => !el.closest("#rcc-companion-hud"))
-        .slice(0, 12)
+        .slice(0, 18)
         .map((el) => {
-          const label = (
+          const val =
+            el.tagName === "SELECT"
+              ? el.selectedOptions?.[0]?.textContent || el.value || ""
+              : el.tagName === "INPUT" && el.type !== "radio" && el.type !== "checkbox"
+                ? el.value || ""
+                : "";
+          const ph = el.getAttribute?.("placeholder") || "";
+          const base = (
             el.textContent ||
             el.getAttribute("aria-label") ||
             el.closest("label")?.textContent ||
@@ -649,9 +662,10 @@
           )
             .replace(/\s+/g, " ")
             .trim()
-            .slice(0, 42);
+            .slice(0, 38);
           const sel = isControlSelected(el) ? "*" : "";
-          return `${label}${sel}`;
+          const extra = val ? `=${String(val).trim().slice(0, 24)}` : ph ? `[ph=${ph.slice(0, 20)}]` : "";
+          return `${base || el.tagName}${extra}${sel}`;
         })
         .filter(Boolean);
       return `DeliveryDOM[found=${Boolean(scopeInfo?.found)},modal=${Boolean(scopeInfo?.isModal)},tid=${
@@ -702,14 +716,14 @@
         }
       }
 
-      // B. Mercari's "Offer buyers free shipping?" -> Yes / No group
+      // B. Mercari's "Offer buyers free shipping?" -> Yes / No radio OR closed dropdown ("Yes (Recommended)")
       const freeGroup = findOfferFreeShippingGroup(scope);
       if (freeGroup) {
         const noOpt = findSmallestOption(
           [/^no\b/i, /\bbuyer\s+pays\b/i],
           freeGroup,
-          /\byes\b|i['’]ll pay|seller pays/i,
-          28
+          /\byes\b|i['’]ll pay|seller pays|offer buyers free shipping/i,
+          20
         );
         if (noOpt && !isControlSelected(noOpt)) {
           await clickControl(noOpt);
@@ -717,6 +731,72 @@
             `Shipping: clicked "${(noOpt.textContent || "No").replace(/\s+/g, " ").trim().slice(0, 30)}" for Offer buyers free shipping`
           );
           changed = true;
+        } else if (!noOpt) {
+          // Closed custom dropdown (e.g. "Yes (Recommended)" div/combobox/select inside Offer buyers free shipping?)
+          const freeSelect = freeGroup.querySelector("select");
+          if (freeSelect && isVisibleEl(freeSelect) && !freeSelect.disabled) {
+            const cur = (freeSelect.selectedOptions?.[0]?.textContent || "").trim();
+            if (/^yes\b|free|seller|i['’]ll pay/i.test(cur)) {
+              const noSelOpt = Array.from(freeSelect.options || []).find((o) =>
+                /^no\b|buyer pays/i.test((o.textContent || "").trim())
+              );
+              if (noSelOpt && typeof selectNativeOption === "function") {
+                selectNativeOption(freeSelect, noSelOpt.textContent.trim());
+                await sleep(450);
+                debugLog.push(`Shipping: switched Offer Free Shipping select -> "${noSelOpt.textContent.trim()}"`);
+                changed = true;
+              }
+            }
+          } else {
+            const yesTrigger =
+              findSmallestOption(
+                [/^yes(?:\s*\(recommended\))?$/i, /^yes\b/i],
+                freeGroup,
+                /offer buyers free shipping|\bno\b/i,
+                24
+              ) ||
+              freeGroup.querySelector(
+                '[role="combobox"], [aria-haspopup], button, [role="button"], input:not([type="hidden"])'
+              );
+            if (yesTrigger && isVisibleEl(yesTrigger)) {
+              yesTrigger.scrollIntoView({ block: "center" });
+              await sleep(120);
+              yesTrigger.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+              yesTrigger.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+              yesTrigger.click();
+              await sleep(500);
+              const menuNo = Array.from(
+                document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div, span, p')
+              )
+                .filter((el) => {
+                  if (!isVisibleEl(el) || el.closest("#rcc-companion-hud")) return false;
+                  if (el === yesTrigger || el.contains(yesTrigger)) return false;
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 24 || r.width > 700 || r.height < 16 || r.height > 110) return false;
+                  const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+                  if (!t || t.length > 55) return false;
+                  if (/offer buyers free shipping|\byes\b/i.test(t)) return false;
+                  return /^(?:no(?:\b|\s*\()|buyer\s+pays\b)/i.test(t);
+                })
+                .sort((a, b) => {
+                  const ra = a.getBoundingClientRect();
+                  const rb = b.getBoundingClientRect();
+                  return ra.width * ra.height - rb.width * rb.height;
+                })[0];
+              if (menuNo) {
+                menuNo.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+                menuNo.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+                menuNo.click();
+                await sleep(500);
+                debugLog.push(
+                  `Shipping: switched Offer Free Shipping dropdown -> "${(menuNo.innerText || menuNo.textContent || "No").replace(/\s+/g, " ").trim()}"`
+                );
+                changed = true;
+              } else {
+                debugLog.push("Shipping: clicked Yes (Recommended) trigger but no No menu item appeared");
+              }
+            }
+          }
         }
       }
 
@@ -739,9 +819,9 @@
         if (!isVisibleEl(sel) || sel.disabled) continue;
         const opts = Array.from(sel.options || []);
         const curText = sel.selectedOptions?.[0]?.textContent || "";
-        if (/ship on your own|free shipping|i['’]ll pay|seller pays|^yes$/i.test(curText.trim())) {
+        if (/ship on your own|free shipping|i['’]ll pay|seller pays|^yes\b/i.test(curText.trim())) {
           const goodOpt = opts.find((o) =>
-            /prepaid|buyer pays|^no$/i.test((o.textContent || "").trim())
+            /prepaid|buyer pays|^no\b/i.test((o.textContent || "").trim())
           );
           if (goodOpt && typeof selectNativeOption === "function") {
             selectNativeOption(sel, goodOpt.textContent.trim());
@@ -866,12 +946,18 @@
         return { active: true, reason: "Seller pays / Free shipping selected" };
       }
 
-      // Check "Offer buyers free shipping?" -> Yes selected
+      // Check "Offer buyers free shipping?" -> Yes selected (radio OR closed dropdown showing "Yes (Recommended)")
       const freeGroup = findOfferFreeShippingGroup(scope);
       if (freeGroup) {
-        const yesOpt = findSmallestOption([/^yes\b/i], freeGroup, /\bno\b|buyer pays/i, 24);
+        const yesOpt = findSmallestOption([/^yes\b/i], freeGroup, /\bno\b|buyer pays|offer buyers/i, 20);
+        const noOpt = findSmallestOption([/^no\b/i, /\bbuyer\s+pays\b/i], freeGroup, /\byes\b|offer buyers/i, 20);
         if (yesOpt && isControlSelected(yesOpt)) {
           return { active: true, reason: "Offer buyers free shipping = Yes" };
+        }
+        // Closed dropdown displaying "Yes (Recommended)" with no "No" option visible
+        const freeGroupTxt = getCleanScopeText(freeGroup);
+        if (!noOpt && /\byes(?:\s*\(recommended\))?\b/i.test(freeGroupTxt)) {
+          return { active: true, reason: "Offer buyers free shipping dropdown is set to Yes" };
         }
       }
 
@@ -895,7 +981,7 @@
       const selects = Array.from(scope.querySelectorAll("select")).filter((s) => isVisibleEl(s));
       for (const sel of selects) {
         const curText = (sel.selectedOptions?.[0]?.textContent || "").replace(/\s+/g, " ").trim();
-        if (/\b(?:ship on your own|free shipping|i['’]ll pay|seller pays)\b/i.test(curText)) {
+        if (/\b(?:ship on your own|free shipping|i['’]ll pay|seller pays)\b|^yes\b/i.test(curText)) {
           return { active: true, reason: `Select currently set to "${curText}"` };
         }
       }
@@ -1172,41 +1258,145 @@
         }
       }
 
-      // 2. Custom combobox / dropdown trigger showing "Select carrier" or "Priority Mail"
-      const carrierCombo = Array.from(
-        scope.querySelectorAll('[role="combobox"], [aria-haspopup="listbox"], button')
-      ).find((el) => {
-        if (!isVisibleEl(el) || el.disabled || isInsideAddressRow(el)) return false;
-        const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-        const parentTxt = (el.parentElement?.innerText || "").replace(/\s+/g, " ");
-        if (/\bpriority\s*mail\b/i.test(t)) return true;
-        return /shipping\s+carrier/i.test(parentTxt) && /^(?:select|choose)\b/i.test(t);
-      });
+      // 2. Custom combobox / "Shipping label" / "Shipping carrier" field trigger
+      const parseOptionMaxOz = (text) => {
+        const lbM = text.match(/(?:up\s+to\s+|under\s+|<=?\s*)?(\d+(?:\.\d+)?)\s*(?:lb|lbs|pound|pounds)\b/i);
+        if (lbM) return Math.round(Number(lbM[1]) * 16);
+        const ozM = text.match(/(?:up\s+to\s+|under\s+|<=?\s*)?(\d+(?:\.\d+)?)\s*(?:oz|ounce|ounces)\b/i);
+        if (ozM) return Math.round(Number(ozM[1]));
+        return null;
+      };
+      const targetWeightOz =
+        Number(payload.weightOz) > 0 ? Math.max(4, Math.ceil(Number(payload.weightOz))) : 12;
+
+      const findShippingLabelTrigger = () => {
+        // A. Direct combobox/button showing "Select..." or "Priority Mail"
+        const directCombo = Array.from(
+          scope.querySelectorAll('[role="combobox"], [aria-haspopup="listbox"], button')
+        ).find((el) => {
+          if (!isVisibleEl(el) || el.disabled || isInsideAddressRow(el)) return false;
+          const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+          const parentTxt = (el.parentElement?.innerText || "").replace(/\s+/g, " ");
+          if (/\bpriority\s*mail\b/i.test(t)) return true;
+          return /shipping\s+(?:carrier|label)/i.test(parentTxt) && /^(?:select|choose)\b/i.test(t);
+        });
+        if (directCombo) return directCombo;
+
+        // B. Find the "Shipping label" / "Shipping carrier" label and locate its clickable field box
+        const labelEl = Array.from(
+          scope.querySelectorAll("label, p, span, div, h3, h4, h5")
+        ).find((el) => {
+          if (!isVisibleEl(el) || el.children.length > 2) return false;
+          const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+          return /^shipping\s+(?:label|carrier|option)$/i.test(t);
+        });
+        if (!labelEl) return null;
+
+        let fieldBox = labelEl.parentElement;
+        for (let up = 0; up < 3 && fieldBox && fieldBox !== scope; up++) {
+          const r = fieldBox.getBoundingClientRect();
+          const t = (fieldBox.innerText || "").replace(/\s+/g, " ");
+          if (
+            r.height >= 42 &&
+            r.height <= 165 &&
+            !/offer\s+buyers\s+free\s+shipping|ship\s+on\s+your\s+own/i.test(t)
+          ) {
+            break;
+          }
+          fieldBox = fieldBox.parentElement;
+        }
+        if (!fieldBox || fieldBox === scope) return null;
+        const boxTxt = getCleanScopeText(fieldBox);
+        if (
+          /\b(?:usps\s*ground\s*advantage|ups\s*(?:ground\s*saver|surepost|ground)|fedex\s*(?:ground\s*economy|smartpost|home\s*delivery|ground))\b/i.test(
+            boxTxt
+          ) &&
+          !/\bpriority\s*mail\b/i.test(boxTxt)
+        ) {
+          return null;
+        }
+
+        // Prefer an input, combobox, button, or clickable div/chevron box inside the Shipping label field
+        const explicitControl = fieldBox.querySelector(
+          'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]), [role="combobox"], [aria-haspopup], button, [role="button"], [tabindex="0"]'
+        );
+        if (explicitControl && isVisibleEl(explicitControl) && !isInsideAddressRow(explicitControl)) {
+          return explicitControl;
+        }
+        const siblingBox = Array.from(fieldBox.querySelectorAll("div, a, span")).find((el) => {
+          if (!isVisibleEl(el) || el === labelEl || el.contains(labelEl) || isInsideAddressRow(el)) {
+            return false;
+          }
+          const r = el.getBoundingClientRect();
+          if (r.width < 90 || r.height < 26 || r.height > 78) return false;
+          const cs = window.getComputedStyle(el);
+          return (
+            cs.cursor === "pointer" ||
+            Boolean(el.querySelector("svg")) ||
+            (cs.borderWidth && cs.borderWidth !== "0px")
+          );
+        });
+        return siblingBox || fieldBox;
+      };
+
+      const carrierCombo = findShippingLabelTrigger();
       if (carrierCombo) {
         carrierCombo.scrollIntoView({ block: "center" });
-        await sleep(120);
+        await sleep(140);
+        carrierCombo.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+        carrierCombo.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
         carrierCombo.click();
-        await sleep(450);
-        for (const pat of carrierPatterns) {
-          const menuOpt = Array.from(
-            document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div')
-          ).find((el) => {
-            if (!isVisibleEl(el) || el === carrierCombo || el.contains(carrierCombo)) return false;
-            const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-            if (!t || t.length > 140 || /priority\s*mail|\bpriority\b|ship on your own|free/i.test(t)) {
-              return false;
-            }
-            return pat.test(t);
-          });
-          if (menuOpt) {
-            menuOpt.click();
-            await sleep(450);
-            debugLog.push(
-              `Shipping: picked carrier menu -> "${(menuOpt.innerText || "").replace(/\s+/g, " ").trim().slice(0, 55)}"`
-            );
-            return true;
-          }
+        await sleep(600);
+
+        // If clicking "Shipping label" opened Mercari's Weight/Carrier modal, let the next pass complete it!
+        if (findDeliveryScope().isModal) {
+          debugLog.push("Shipping: opened Shipping label modal");
+          return true;
         }
+
+        const menuCandidates = Array.from(
+          document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div')
+        ).filter((el) => {
+          if (!isVisibleEl(el) || el === carrierCombo || el.contains(carrierCombo)) return false;
+          if (el.closest("#rcc-companion-hud")) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 90 || r.width > 760 || r.height < 22 || r.height > 140) return false;
+          const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+          if (!t || t.length > 160) return false;
+          if (/priority\s*mail|\bpriority\b|ship on your own|free shipping|local|pick\s*up/i.test(t)) {
+            return false;
+          }
+          return carrierPatterns.some((pat) => pat.test(t));
+        });
+
+        if (menuCandidates.length > 0) {
+          // Deduplicate nested wrappers (keep smallest area per option) and prefer weight tier >= targetWeightOz
+          menuCandidates.sort((a, b) => {
+            const ta = (a.innerText || "").replace(/\s+/g, " ").trim();
+            const tb = (b.innerText || "").replace(/\s+/g, " ").trim();
+            const wa = parseOptionMaxOz(ta);
+            const wb = parseOptionMaxOz(tb);
+            const aFits = wa !== null && wa >= targetWeightOz ? 0 : 1;
+            const bFits = wb !== null && wb >= targetWeightOz ? 0 : 1;
+            if (aFits !== bFits) return aFits - bFits;
+            if (aFits === 0 && wa !== wb) return (wa || 999) - (wb || 999);
+            const ra = a.getBoundingClientRect();
+            const rb = b.getBoundingClientRect();
+            return ra.width * ra.height - rb.width * rb.height;
+          });
+          const bestMenu = menuCandidates[0];
+          bestMenu.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+          bestMenu.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+          bestMenu.click();
+          await sleep(500);
+          debugLog.push(
+            `Shipping: picked carrier menu -> "${(bestMenu.innerText || "").replace(/\s+/g, " ").trim().slice(0, 55)}"`
+          );
+          return true;
+        }
+        debugLog.push(
+          `Shipping: clicked Shipping label trigger (${carrierCombo.tagName}) but no carrier menu/modal opened yet`
+        );
       }
 
       // 3. Radio / card carrier list (modal or expanded carrier list)
@@ -1264,7 +1454,7 @@
     }
 
     // Multi-pass convergence loop (handles collapsed card -> modal -> Step 1 Free Shipping/Prepaid/Weight -> Step 2 Carrier -> Save)
-    for (let pass = 0; pass < 3; pass++) {
+    for (let pass = 0; pass < 4; pass++) {
       await dismissMyAddressesModal();
       scopeInfo = findDeliveryScope();
 
@@ -2707,7 +2897,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.47 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.48 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
