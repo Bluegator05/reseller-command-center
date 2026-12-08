@@ -9,6 +9,8 @@ import {
   Megaphone,
   Package,
   RefreshCcw,
+  RotateCcw,
+  Shirt,
   Sparkles,
   Stethoscope,
   Tag,
@@ -17,6 +19,7 @@ import {
 } from "lucide-react";
 import type { RelistSanityCheckResponse } from "@/app/api/ai/relist-check/route";
 import type { StaleRadarRow } from "@/lib/types";
+import { GhostMannequinModal } from "./GhostMannequinModal";
 
 export interface RelistFixPayload {
   newPrice?: number;
@@ -29,6 +32,8 @@ export interface RelistFixPayload {
   addItemSpecifics?: Array<{ name: string; value: string }>;
   bestOfferAutoAcceptPrice?: number | null;
   minimumBestOfferPrice?: number | null;
+  newHeroImageUrl?: string;
+  heroImageMode?: "prepend" | "replace";
 }
 
 interface RelistSanityModalProps {
@@ -89,6 +94,22 @@ export function RelistSanityModal({
   const [selectedSpecIndexes, setSelectedSpecIndexes] = useState<Set<number>>(
     new Set()
   );
+
+  // Optional AI Ghost Mannequin Cover Photo upgrade (opt-in with side-by-side preview)
+  const [stagedHero, setStagedHero] = useState<{
+    dataUrl: string;
+    mode: "prepend" | "replace";
+    uploadedUrl: string | null;
+  } | null>(null);
+  const [ghostModal, setGhostModal] = useState<{
+    originalDataUrl: string;
+    generatedDataUrl: string | null;
+    isLoading: boolean;
+    errorMessage: string | null;
+    modelUsed: string | null;
+  } | null>(null);
+  const [isUploadingHero, setIsUploadingHero] = useState(false);
+  const [heroUploadError, setHeroUploadError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -308,7 +329,74 @@ export function RelistSanityModal({
     selectedSpecIndexes.has(idx)
   );
 
+  const originalHeroUrl = row.image_urls?.[0] || "";
+  const isClothingListing =
+    /\b(clothing|apparel|shirt|t-shirt|tee|dress|jacket|coat|hoodie|sweater|jeans|pants|shorts|skirt|blazer|blouse|top|polo|vest|fleece|pullover|cardigan|jersey|leggings|joggers|trousers|chinos|activewear|outerwear|sweatshirt|mens|womens|rack|closet|clothes)\b/i.test(
+      [row.category_hint, row.title, row.bin_location].filter(Boolean).join(" ")
+    );
+
+  const handleRunGhostMannequin = async () => {
+    if (!originalHeroUrl) return;
+    setHeroUploadError(null);
+    setGhostModal({
+      originalDataUrl: originalHeroUrl,
+      generatedDataUrl: null,
+      isLoading: true,
+      errorMessage: null,
+      modelUsed: null,
+    });
+    try {
+      const res = await fetch("/api/ai/ghost-mannequin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageDataUrl: originalHeroUrl,
+          itemHint: editTitle.trim() || row.title,
+        }),
+      });
+      const data = (await res.json()) as {
+        dataUrl?: string;
+        modelUsed?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.dataUrl) {
+        throw new Error(data.error || "Could not generate Ghost Mannequin photo");
+      }
+      setGhostModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              generatedDataUrl: data.dataUrl || null,
+              modelUsed: data.modelUsed || null,
+              isLoading: false,
+              errorMessage: null,
+            }
+          : prev
+      );
+    } catch (err) {
+      setGhostModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              isLoading: false,
+              errorMessage:
+                err instanceof Error
+                  ? err.message
+                  : "Ghost Mannequin generation failed",
+            }
+          : prev
+      );
+    }
+  };
+
   const fixSummaryParts: string[] = [];
+  if (stagedHero) {
+    fixSummaryParts.push(
+      stagedHero.mode === "replace"
+        ? "Ghost Mannequin Hero (Replace #1)"
+        : "Ghost Mannequin Cover #1"
+    );
+  }
   if (titleChanged) fixSummaryParts.push("New Title");
   if (priceChanged) fixSummaryParts.push(`Price $${parsedPrice.toFixed(2)}`);
   if (autoAcceptChanged || minOfferChanged) {
@@ -323,6 +411,66 @@ export function RelistSanityModal({
   if (weightChanged || dimsChanged) fixSummaryParts.push("Updated Pkg Weight/Dims");
 
   const fixCount = fixSummaryParts.length;
+  const isBusySubmitting = isRelisting || isUploadingHero;
+
+  const handleSubmitWithFixes = async () => {
+    setHeroUploadError(null);
+    let hostedHeroUrl = stagedHero?.uploadedUrl || undefined;
+    if (stagedHero && !hostedHeroUrl) {
+      setIsUploadingHero(true);
+      try {
+        const blob = await (await fetch(stagedHero.dataUrl)).blob();
+        const form = new FormData();
+        form.append("file", blob, `ghost-cover-${row.sku || "item"}.jpg`);
+        form.append("fileName", `ghost-cover-${row.sku || "item"}.jpg`);
+        const upRes = await fetch("/api/ebay/upload-photo", {
+          method: "POST",
+          body: form,
+        });
+        const upData = (await upRes.json()) as { url?: string; error?: string };
+        if (!upRes.ok || !upData.url) {
+          throw new Error(
+            upData.error || "Could not upload Ghost Mannequin cover to eBay"
+          );
+        }
+        hostedHeroUrl = upData.url;
+        setStagedHero((prev) =>
+          prev ? { ...prev, uploadedUrl: upData.url || null } : prev
+        );
+      } catch (err) {
+        setHeroUploadError(
+          err instanceof Error
+            ? err.message
+            : "Could not upload Ghost Mannequin cover to eBay"
+        );
+        setIsUploadingHero(false);
+        return;
+      } finally {
+        setIsUploadingHero(false);
+      }
+    }
+
+    await onConfirmRelist({
+      newPrice: priceChanged ? parsedPrice : undefined,
+      newTitle: titleChanged ? editTitle.trim() : undefined,
+      promoteRatePct: promoteEnabled ? promoteRate : undefined,
+      weightOz:
+        (weightChanged || dimsChanged) && totalEditOz ? totalEditOz : undefined,
+      lengthIn:
+        (weightChanged || dimsChanged) && parsedLen ? parsedLen : undefined,
+      widthIn:
+        (weightChanged || dimsChanged) && parsedWid ? parsedWid : undefined,
+      heightIn:
+        (weightChanged || dimsChanged) && parsedHgt ? parsedHgt : undefined,
+      addItemSpecifics: chosenSpecs.length > 0 ? chosenSpecs : undefined,
+      bestOfferAutoAcceptPrice: autoAcceptChanged
+        ? parsedAutoAccept
+        : undefined,
+      minimumBestOfferPrice: minOfferChanged ? parsedMinOffer : undefined,
+      newHeroImageUrl: hostedHeroUrl,
+      heroImageMode: stagedHero?.mode,
+    });
+  };
 
   const verdictConfig =
     report?.verdict === "consider_donate"
@@ -347,10 +495,11 @@ export function RelistSanityModal({
           };
 
   return (
+    <>
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-3 sm:p-5"
       onClick={() => {
-        if (!isRelisting) onClose();
+        if (!isBusySubmitting) onClose();
       }}
     >
       <div
@@ -376,7 +525,7 @@ export function RelistSanityModal({
 
           <button
             type="button"
-            disabled={isRelisting}
+            disabled={isBusySubmitting}
             onClick={onClose}
             className="p-1.5 rounded-lg text-[#5C606B] hover:bg-[#EDF1EE] cursor-pointer shrink-0"
           >
@@ -387,57 +536,131 @@ export function RelistSanityModal({
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-4">
           {/* Item Snapshot Strip */}
-          <div className="flex items-center gap-3 p-3 rounded-xl bg-[#FAF9F6] border border-[#ECECE6]">
-            {row.image_urls?.[0] && (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={row.image_urls[0]}
-                alt={row.title}
-                className="w-12 h-12 rounded-lg object-cover border border-[#E4E4DD] bg-white shrink-0"
-              />
-            )}
-            <div className="min-w-0 flex-1">
-              <div className="text-xs font-bold text-[#14151A] line-clamp-1">
-                {row.title}
-              </div>
-              <div className="text-[11px] font-mono text-[#5C606B] mt-0.5 flex flex-wrap items-center gap-x-2">
-                <span>
-                  Ask{" "}
-                  <strong className="text-[#14151A]">
-                    ${row.listed_price.toFixed(2)}
-                  </strong>
-                </span>
-                <span>·</span>
-                <span>
-                  {report?.liveShippingProfileName ||
-                    (row.shipping_price > 0
-                      ? `Ship $${row.shipping_price.toFixed(2)}`
-                      : "Calculated Ship")}
-                </span>
-                {baseWeightOz && (
-                  <>
-                    <span>·</span>
-                    <span>
-                      {baseWeightOz >= 16
-                        ? `${Math.floor(baseWeightOz / 16)}lb ${baseWeightOz % 16}oz`
-                        : `${baseWeightOz}oz`}
+          <div className="p-3 rounded-xl bg-[#FAF9F6] border border-[#ECECE6] space-y-2.5">
+            <div className="flex items-center gap-3">
+              {(stagedHero?.dataUrl || originalHeroUrl) && (
+                <div className="relative shrink-0">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={stagedHero?.dataUrl || originalHeroUrl}
+                    alt={row.title}
+                    className={`w-14 h-14 rounded-lg object-cover border-2 bg-white ${
+                      stagedHero ? "border-[#4338CA]" : "border-[#E4E4DD]"
+                    }`}
+                  />
+                  {stagedHero && (
+                    <span className="absolute -top-1.5 -left-1.5 px-1 py-0.5 rounded bg-[#4338CA] text-white text-[8px] font-bold tracking-wide shadow-xs">
+                      NEW #1
                     </span>
-                  </>
+                  )}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-bold text-[#14151A] line-clamp-1">
+                  {row.title}
+                </div>
+                <div className="text-[11px] font-mono text-[#5C606B] mt-0.5 flex flex-wrap items-center gap-x-2">
+                  <span>
+                    Ask{" "}
+                    <strong className="text-[#14151A]">
+                      ${row.listed_price.toFixed(2)}
+                    </strong>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    {report?.liveShippingProfileName ||
+                      (row.shipping_price > 0
+                        ? `Ship $${row.shipping_price.toFixed(2)}`
+                        : "Calculated Ship")}
+                  </span>
+                  {baseWeightOz && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        {baseWeightOz >= 16
+                          ? `${Math.floor(baseWeightOz / 16)}lb ${baseWeightOz % 16}oz`
+                          : `${baseWeightOz}oz`}
+                      </span>
+                    </>
+                  )}
+                  <span>·</span>
+                  <span>Floor ${row.floor_price.toFixed(2)}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {originalHeroUrl && !stagedHero && (
+                  <button
+                    type="button"
+                    disabled={isBusySubmitting}
+                    onClick={handleRunGhostMannequin}
+                    title="Generate an opt-in 3D Ghost Mannequin cover photo from this item's hero photo (side-by-side preview; original kept as #2)"
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                      isClothingListing
+                        ? "border-[#A5B4FC] bg-[#EEF2FF] text-[#4338CA] hover:bg-[#E0E7FF]"
+                        : "border-[#DDE2DF] bg-white text-[#444B52] hover:border-[#A5B4FC] hover:text-[#4338CA]"
+                    }`}
+                  >
+                    <Shirt className="w-3 h-3" />
+                    <span>Ghost Mannequin</span>
+                  </button>
                 )}
-                <span>·</span>
-                <span>Floor ${row.floor_price.toFixed(2)}</span>
+                {row.external_url && (
+                  <a
+                    href={row.external_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DDE2DF] bg-white text-[11px] font-semibold text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E]"
+                  >
+                    eBay
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
               </div>
             </div>
-            {row.external_url && (
-              <a
-                href={row.external_url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DDE2DF] bg-white text-[11px] font-semibold text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E] shrink-0"
-              >
-                eBay
-                <ExternalLink className="w-3 h-3" />
-              </a>
+
+            {stagedHero && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E6E6DE] text-[11px]">
+                <div className="flex items-center gap-2 text-[#312E81]">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EEF2FF] border border-[#C7D2FE] font-bold text-[10px] text-[#4338CA]">
+                    <Shirt className="w-3 h-3" />
+                    Ghost Mannequin Ready
+                  </span>
+                  <span>
+                    {stagedHero.mode === "replace"
+                      ? "Will replace Hero Photo #1 on relist"
+                      : "Will add as Cover #1 (original photo stays as #2)"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isBusySubmitting}
+                    onClick={handleRunGhostMannequin}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#C7D2FE] bg-white text-[#4338CA] font-semibold hover:bg-[#EEF2FF] cursor-pointer"
+                  >
+                    <RefreshCcw className="w-2.5 h-2.5" />
+                    Regenerate
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusySubmitting}
+                    onClick={() => {
+                      setStagedHero(null);
+                      setHeroUploadError(null);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#DDE2DF] bg-white text-[#5C606B] font-semibold hover:text-[#B91C1C] hover:border-[#FCA5A5] cursor-pointer"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    Revert
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {heroUploadError && (
+              <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-2.5 py-1.5 text-[11px] text-[#991B1B]">
+                {heroUploadError}
+              </div>
             )}
           </div>
 
@@ -909,7 +1132,7 @@ export function RelistSanityModal({
             {onSwitchToDonate && (
               <button
                 type="button"
-                disabled={isRelisting}
+                disabled={isBusySubmitting}
                 onClick={() => {
                   onClose();
                   onSwitchToDonate(row);
@@ -925,7 +1148,7 @@ export function RelistSanityModal({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={isRelisting}
+              disabled={isBusySubmitting}
               onClick={() => onConfirmRelist({})}
               className="px-3 py-1.5 rounded-lg border border-[#DDE2DF] bg-white text-xs font-semibold text-[#5C606B] hover:text-[#14151A] hover:border-[#0F766E] cursor-pointer disabled:opacity-50"
             >
@@ -933,56 +1156,49 @@ export function RelistSanityModal({
             </button>
             <button
               type="button"
-              disabled={isRelisting}
-              onClick={() =>
-                onConfirmRelist({
-                  newPrice: priceChanged ? parsedPrice : undefined,
-                  newTitle: titleChanged ? editTitle.trim() : undefined,
-                  promoteRatePct: promoteEnabled ? promoteRate : undefined,
-                  weightOz:
-                    (weightChanged || dimsChanged) && totalEditOz
-                      ? totalEditOz
-                      : undefined,
-                  lengthIn:
-                    (weightChanged || dimsChanged) && parsedLen
-                      ? parsedLen
-                      : undefined,
-                  widthIn:
-                    (weightChanged || dimsChanged) && parsedWid
-                      ? parsedWid
-                      : undefined,
-                  heightIn:
-                    (weightChanged || dimsChanged) && parsedHgt
-                      ? parsedHgt
-                      : undefined,
-                  addItemSpecifics:
-                    chosenSpecs.length > 0 ? chosenSpecs : undefined,
-                  bestOfferAutoAcceptPrice: autoAcceptChanged
-                    ? parsedAutoAccept
-                    : undefined,
-                  minimumBestOfferPrice: minOfferChanged
-                    ? parsedMinOffer
-                    : undefined,
-                })
-              }
+              disabled={isBusySubmitting}
+              onClick={handleSubmitWithFixes}
               className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#0F766E] text-white text-xs font-bold hover:bg-[#0B5B55] disabled:opacity-50 cursor-pointer shadow-xs"
             >
-              {isRelisting ? (
+              {isBusySubmitting ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <RefreshCcw className="w-3.5 h-3.5" />
               )}
               <span>
-                {isRelisting
-                  ? "Applying Fixes & Relisting…"
-                  : fixCount > 0
-                    ? `Apply ${fixCount} Fix${fixCount === 1 ? "" : "es"} & Sell Similar`
-                    : "Confirm & Sell Similar"}
+                {isUploadingHero
+                  ? "Uploading Ghost Mannequin Cover…"
+                  : isRelisting
+                    ? "Applying Fixes & Relisting…"
+                    : fixCount > 0
+                      ? `Apply ${fixCount} Fix${fixCount === 1 ? "" : "es"} & Sell Similar`
+                      : "Confirm & Sell Similar"}
               </span>
             </button>
           </div>
         </div>
       </div>
     </div>
+
+    {ghostModal && (
+      <GhostMannequinModal
+        originalDataUrl={ghostModal.originalDataUrl}
+        generatedDataUrl={ghostModal.generatedDataUrl}
+        isLoading={ghostModal.isLoading}
+        errorMessage={ghostModal.errorMessage}
+        modelUsed={ghostModal.modelUsed}
+        onKeepAsCover={(dataUrl) => {
+          setStagedHero({ dataUrl, mode: "prepend", uploadedUrl: null });
+          setGhostModal(null);
+        }}
+        onReplacePhoto={(dataUrl) => {
+          setStagedHero({ dataUrl, mode: "replace", uploadedUrl: null });
+          setGhostModal(null);
+        }}
+        onRegenerate={handleRunGhostMannequin}
+        onClose={() => setGhostModal(null)}
+      />
+    )}
+    </>
   );
 }

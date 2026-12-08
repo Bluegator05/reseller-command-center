@@ -3813,6 +3813,9 @@ export async function endAndSellSimilarEbayOffer(params: {
   addItemSpecifics?: Array<{ name: string; value: string }>;
   bestOfferAutoAcceptPrice?: number | null;
   minimumBestOfferPrice?: number | null;
+  newHeroImageUrl?: string;
+  heroImageMode?: "prepend" | "replace";
+  fallbackExistingImageUrls?: string[];
 }): Promise<{
   previousOfferId: string;
   previousListingId: string | null;
@@ -3820,6 +3823,7 @@ export async function endAndSellSimilarEbayOffer(params: {
   newListingId: string;
   newExternalUrl: string;
   bestOfferNote?: string | null;
+  finalImageUrls?: string[];
 }> {
   const {
     offerId: rawId,
@@ -3833,8 +3837,29 @@ export async function endAndSellSimilarEbayOffer(params: {
     addItemSpecifics,
     bestOfferAutoAcceptPrice,
     minimumBestOfferPrice,
+    newHeroImageUrl,
+    heroImageMode = "prepend",
+    fallbackExistingImageUrls,
   } = params;
   const cleanNewTitle = newTitle?.trim().slice(0, 80) || "";
+  const cleanNewHeroUrl =
+    typeof newHeroImageUrl === "string" &&
+    /^https?:\/\//i.test(newHeroImageUrl.trim())
+      ? newHeroImageUrl.trim()
+      : "";
+  const buildUpdatedImages = (existing: string[]): string[] => {
+    if (!cleanNewHeroUrl) return existing;
+    const validExisting = existing.filter(
+      (u) => typeof u === "string" && /^https?:\/\//i.test(u.trim())
+    );
+    const rest =
+      heroImageMode === "replace" ? validExisting.slice(1) : validExisting;
+    const deduped = [
+      cleanNewHeroUrl,
+      ...rest.filter((u) => u !== cleanNewHeroUrl),
+    ];
+    return deduped.slice(0, 24);
+  };
   const cleanAddSpecs = (addItemSpecifics || []).filter(
     (s) => s.name?.trim() && s.value?.trim()
   );
@@ -3866,8 +3891,15 @@ export async function endAndSellSimilarEbayOffer(params: {
       { method: "DELETE" }
     );
 
-    // If title, specifics, or weight changed on Inventory API, update the inventory item first
-    if ((cleanNewTitle || cleanAddSpecs.length > 0 || hasPkgOverride) && sku) {
+    // If title, specifics, weight, or hero image changed on Inventory API, update the inventory item first
+    let invUpdatedImageUrls: string[] | undefined;
+    if (
+      (cleanNewTitle ||
+        cleanAddSpecs.length > 0 ||
+        hasPkgOverride ||
+        cleanNewHeroUrl) &&
+      sku
+    ) {
       try {
         const invItem = await ebayRequest<Record<string, unknown>>(
           `/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`
@@ -3879,6 +3911,14 @@ export async function endAndSellSimilarEbayOffer(params: {
         };
         for (const s of cleanAddSpecs) {
           aspects[s.name.trim()] = [s.value.trim().slice(0, 65)];
+        }
+        const existingProdImgs = Array.isArray(prod.imageUrls)
+          ? (prod.imageUrls as string[]).filter(
+              (u) => typeof u === "string" && u.trim().length > 0
+            )
+          : fallbackExistingImageUrls || [];
+        if (cleanNewHeroUrl) {
+          invUpdatedImageUrls = buildUpdatedImages(existingProdImgs);
         }
         const nextPkg = {
           ...((invItem.packageWeightAndSize as Record<string, unknown> | undefined) ||
@@ -3912,6 +3952,7 @@ export async function endAndSellSimilarEbayOffer(params: {
                 ...prod,
                 ...(cleanNewTitle ? { title: cleanNewTitle } : {}),
                 ...(cleanAddSpecs.length > 0 ? { aspects } : {}),
+                ...(invUpdatedImageUrls ? { imageUrls: invUpdatedImageUrls } : {}),
               },
               ...(hasPkgOverride ? { packageWeightAndSize: nextPkg } : {}),
             }),
@@ -4028,6 +4069,7 @@ export async function endAndSellSimilarEbayOffer(params: {
       newListingId: published.listingId,
       newExternalUrl: `${webBase}/${published.listingId}`,
       bestOfferNote,
+      finalImageUrls: invUpdatedImageUrls,
     };
   }
 
@@ -4160,10 +4202,27 @@ export async function endAndSellSimilarEbayOffer(params: {
       ? `<StartPrice currencyID="USD">${roundCurrency(newPrice).toFixed(2)}</StartPrice>`
       : "";
 
+  const baseTradingImages =
+    existingDetails?.imageUrls && existingDetails.imageUrls.length > 0
+      ? existingDetails.imageUrls
+      : fallbackExistingImageUrls || [];
+  const nextTradingImages = cleanNewHeroUrl
+    ? buildUpdatedImages(baseTradingImages)
+    : undefined;
+  const pictureDetailsXml =
+    nextTradingImages && nextTradingImages.length > 0
+      ? `<PictureDetails>
+${nextTradingImages
+  .map((u) => `      <PictureURL>${escapeXml(u)}</PictureURL>`)
+  .join("\n")}
+    </PictureDetails>`
+      : "";
+
   const buildBaseRelistXml = (specsXml: string) => `
       <ItemID>${rawId}</ItemID>
       ${titleOverrideXml}
       ${priceOverrideXml}
+      ${pictureDetailsXml}
       ${specsXml}
       ${pkgOverrideXml}`;
 
@@ -4384,6 +4443,7 @@ export async function endAndSellSimilarEbayOffer(params: {
     newListingId,
     newExternalUrl: `${webBase}/${newListingId}`,
     bestOfferNote: finalBestOfferNote,
+    finalImageUrls: nextTradingImages,
   };
 }
 

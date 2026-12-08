@@ -546,6 +546,10 @@ export interface EbayActionRequest {
   bestOfferAutoAcceptPrice?: number | null;
   /** Set a new eBay minimum Best Offer (auto-decline) price, or pass `null` to clear it. */
   minimumBestOfferPrice?: number | null;
+  /** Optional new eBay-hosted hero photo URL (e.g. AI Ghost Mannequin cover) to apply during End & Sell Similar. */
+  newHeroImageUrl?: string;
+  /** Whether to prepend the new hero photo as Cover #1 (keeping original as #2+) or replace Cover #1. */
+  heroImageMode?: "prepend" | "replace";
 }
 
 export interface EbayActionItemResult {

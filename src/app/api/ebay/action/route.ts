@@ -337,6 +337,18 @@ export async function POST(request: Request) {
                   body.minimumBestOfferPrice > 0
                 ? roundCurrency(body.minimumBestOfferPrice)
                 : undefined;
+          const targetNewHeroImageUrl =
+            typeof body.newHeroImageUrl === "string" &&
+            /^https?:\/\//i.test(body.newHeroImageUrl.trim())
+              ? body.newHeroImageUrl.trim()
+              : undefined;
+          const targetHeroImageMode: "prepend" | "replace" =
+            body.heroImageMode === "replace" ? "replace" : "prepend";
+          const existingDbImages = Array.isArray(inv.image_urls)
+            ? inv.image_urls.filter(
+                (u): u is string => typeof u === "string" && u.trim().length > 0
+              )
+            : [];
 
           const relisted = await endAndSellSimilarEbayOffer({
             offerId: listing.external_listing_id,
@@ -350,6 +362,9 @@ export async function POST(request: Request) {
             addItemSpecifics: targetAddSpecs.length > 0 ? targetAddSpecs : undefined,
             bestOfferAutoAcceptPrice: targetBestOfferAutoAccept,
             minimumBestOfferPrice: targetMinBestOffer,
+            newHeroImageUrl: targetNewHeroImageUrl,
+            heroImageMode: targetHeroImageMode,
+            fallbackExistingImageUrls: existingDbImages,
           });
 
           // If seller enabled Promote on Relist, apply promoted ad rate to the brand-new eBay ItemID
@@ -400,11 +415,25 @@ export async function POST(request: Request) {
               : 0;
           const nextRelistCount = prevRelistCount + 1;
 
+          const updatedImageUrls =
+            relisted.finalImageUrls && relisted.finalImageUrls.length > 0
+              ? relisted.finalImageUrls
+              : targetNewHeroImageUrl
+                ? [
+                    targetNewHeroImageUrl,
+                    ...(targetHeroImageMode === "replace"
+                      ? existingDbImages.slice(1)
+                      : existingDbImages
+                    ).filter((u) => u !== targetNewHeroImageUrl),
+                  ].slice(0, 24)
+                : null;
+
           const prevRelistLog = Array.isArray(existingSpecs.activity_log)
             ? existingSpecs.activity_log
             : [];
           const relistDetailParts = [
             `Relisted on eBay for $${targetRelistPrice.toFixed(2)}`,
+            targetNewHeroImageUrl ? "New Ghost Mannequin Cover #1" : null,
             appliedPromoteRate !== null
               ? `Promoted at ${appliedPromoteRate}% ad rate`
               : null,
@@ -423,6 +452,7 @@ export async function POST(request: Request) {
               ...(targetLen ? { length_in: targetLen } : {}),
               ...(targetWid ? { width_in: targetWid } : {}),
               ...(targetHgt ? { height_in: targetHgt } : {}),
+              ...(updatedImageUrls ? { image_urls: updatedImageUrls } : {}),
               item_specifics: {
                 ...mergedSpecs,
                 relist_count: String(nextRelistCount),
@@ -474,6 +504,7 @@ export async function POST(request: Request) {
                 promotedAdRatePct: appliedPromoteRate,
                 addedSpecificsCount: targetAddSpecs.length,
                 bestOfferNote: relisted.bestOfferNote ?? null,
+                newHeroImageUrl: targetNewHeroImageUrl ?? null,
               },
               completed_at: new Date().toISOString(),
             })
@@ -487,6 +518,13 @@ export async function POST(request: Request) {
           }
           if (targetRelistTitle && targetRelistTitle !== inv.title) {
             tweakNotes.push("title upgraded");
+          }
+          if (targetNewHeroImageUrl) {
+            tweakNotes.push(
+              targetHeroImageMode === "replace"
+                ? "Ghost Mannequin hero replaced"
+                : "Ghost Mannequin cover #1 added"
+            );
           }
           if (targetAddSpecs.length > 0) {
             tweakNotes.push(`+${targetAddSpecs.length} specifics`);
