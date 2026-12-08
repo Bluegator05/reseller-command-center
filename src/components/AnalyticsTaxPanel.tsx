@@ -12,6 +12,7 @@ import {
   Download,
   FileSpreadsheet,
   Gift,
+  Layers,
   Loader2,
   MapPin,
   Package,
@@ -23,6 +24,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { BuyerMapPanel } from "./BuyerMapPanel";
+import { ListingAnalyticsPanel } from "./ListingAnalyticsPanel";
 import { SalesInsightsCharts } from "./SalesInsightsCharts";
 import type {
   BusinessExpense,
@@ -102,7 +104,9 @@ export function AnalyticsTaxPanel({
   onAddExpense,
   onDeleteExpense,
 }: AnalyticsTaxPanelProps) {
-  const [subTab, setSubTab] = useState<"insights" | "taxes" | "map">("insights");
+  const [subTab, setSubTab] = useState<
+    "insights" | "listings" | "taxes" | "map"
+  >("insights");
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [mountNow] = useState(() => Date.now());
   const [taxReservePct, setTaxReservePct] = useState<number>(25);
@@ -475,7 +479,7 @@ export function AnalyticsTaxPanel({
 
   return (
     <div className="space-y-5">
-      {/* 3-Tab Sub-Navigation: Insights & Charts | Taxes & Bookkeeping | Buyer Map */}
+      {/* 4-Tab Sub-Navigation: Insights & Charts | Listing Analytics | Taxes & Bookkeeping | Buyer Map */}
       <div className="bg-white border border-[#E5E8E6] rounded-xl p-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
@@ -489,6 +493,18 @@ export function AnalyticsTaxPanel({
           >
             <BarChart3 className="w-3.5 h-3.5" />
             Insights &amp; Charts
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("listings")}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              subTab === "listings"
+                ? "bg-[#2563EB] text-white shadow-xs"
+                : "text-[#5C606B] hover:bg-[#F3F5F4] hover:text-[#14151A]"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            Listing Analytics
           </button>
           <button
             type="button"
@@ -527,6 +543,11 @@ export function AnalyticsTaxPanel({
           salesOrders={salesOrders}
           activeItems={activeItems}
           draftItems={draftItems}
+        />
+      ) : subTab === "listings" ? (
+        <ListingAnalyticsPanel
+          activeItems={activeItems}
+          salesOrders={salesOrders}
         />
       ) : subTab === "map" ? (
         <BuyerMapPanel
