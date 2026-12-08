@@ -758,42 +758,70 @@
               freeGroup.querySelector(
                 '[role="combobox"], [aria-haspopup], button, [role="button"], input:not([type="hidden"])'
               );
-            if (yesTrigger && isVisibleEl(yesTrigger)) {
-              yesTrigger.scrollIntoView({ block: "center" });
-              await sleep(120);
-              yesTrigger.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
-              yesTrigger.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
-              yesTrigger.click();
-              await sleep(500);
-              const menuNo = Array.from(
+            const findNearbyNoMenuOption = (anchorEl) => {
+              const anchorRect = anchorEl.getBoundingClientRect();
+              return Array.from(
                 document.querySelectorAll('[role="option"], [role="menuitem"], li, button, div, span, p')
               )
                 .filter((el) => {
                   if (!isVisibleEl(el) || el.closest("#rcc-companion-hud")) return false;
-                  if (el === yesTrigger || el.contains(yesTrigger)) return false;
+                  if (el === anchorEl || el.contains(anchorEl) || anchorEl.contains(el)) return false;
+                  if (el.closest('[data-testid="EditShippingClassModal"]')) return false;
                   const r = el.getBoundingClientRect();
-                  if (r.width < 24 || r.width > 700 || r.height < 16 || r.height > 110) return false;
+                  if (r.width < 24 || r.width > 700 || r.height < 16 || r.height > 90) return false;
+                  // Must be inside a listbox/menu OR vertically near the Offer Free Shipping dropdown (never up in Brand!)
+                  const inMenu = Boolean(el.closest('[role="listbox"], [role="menu"], ul'));
+                  const dy = Math.abs(r.top - anchorRect.bottom);
+                  const dyTop = Math.abs(r.bottom - anchorRect.top);
+                  if (!inMenu && Math.min(dy, dyTop) > 260) return false;
                   const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-                  if (!t || t.length > 55) return false;
-                  if (/offer buyers free shipping|\byes\b/i.test(t)) return false;
-                  return /^(?:no(?:\b|\s*\()|buyer\s+pays\b)/i.test(t);
+                  if (!t || t.length > 40) return false;
+                  if (/brand|not\s+sure|shoebox|offer buyers free shipping|\byes\b/i.test(t)) {
+                    return false;
+                  }
+                  return /^(?:no(?:\s*[\(,]\s*buyer\s+pays\)?)?|buyer\s+pays)$/i.test(t);
                 })
                 .sort((a, b) => {
                   const ra = a.getBoundingClientRect();
                   const rb = b.getBoundingClientRect();
                   return ra.width * ra.height - rb.width * rb.height;
                 })[0];
-              if (menuNo) {
-                menuNo.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
-                menuNo.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
-                menuNo.click();
+            };
+            if (yesTrigger && isVisibleEl(yesTrigger)) {
+              const triggersToTry = [yesTrigger];
+              if (
+                yesTrigger.parentElement &&
+                yesTrigger.parentElement !== freeGroup &&
+                isVisibleEl(yesTrigger.parentElement)
+              ) {
+                triggersToTry.push(yesTrigger.parentElement);
+              }
+              let pickedMenuNo = null;
+              for (const trig of triggersToTry) {
+                trig.scrollIntoView({ block: "center" });
+                await sleep(120);
+                trig.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+                trig.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+                trig.click();
+                await sleep(450);
+                pickedMenuNo = findNearbyNoMenuOption(trig);
+                if (pickedMenuNo) break;
+              }
+              if (pickedMenuNo) {
+                pickedMenuNo.dispatchEvent(
+                  new MouseEvent("mousedown", { bubbles: true, cancelable: true })
+                );
+                pickedMenuNo.dispatchEvent(
+                  new MouseEvent("mouseup", { bubbles: true, cancelable: true })
+                );
+                pickedMenuNo.click();
                 await sleep(500);
                 debugLog.push(
-                  `Shipping: switched Offer Free Shipping dropdown -> "${(menuNo.innerText || menuNo.textContent || "No").replace(/\s+/g, " ").trim()}"`
+                  `Shipping: switched Offer Free Shipping dropdown -> "${(pickedMenuNo.innerText || pickedMenuNo.textContent || "No").replace(/\s+/g, " ").trim()}"`
                 );
                 changed = true;
               } else {
-                debugLog.push("Shipping: clicked Yes (Recommended) trigger but no No menu item appeared");
+                debugLog.push("Shipping: clicked Yes (Recommended) trigger but no nearby No option appeared");
               }
             }
           }
@@ -1159,6 +1187,18 @@
       return false;
     };
 
+    const isShippingWeightStep = (scope) => {
+      if (!scope) return false;
+      const hasWt = Boolean(
+        scope.querySelector(
+          'input[name*="weight" i], input[data-testid*="Pound" i], input[data-testid*="Ounce" i]'
+        )
+      );
+      if (hasWt) return true;
+      const t = (scope.innerText || "").replace(/\s+/g, " ");
+      return /how heavy will the package be|fit in a shoebox/i.test(t);
+    };
+
     const fillPackageWeightIfVisible = async (scope) => {
       if (!scope) return false;
       const findWeightInput = (unitRe, testIdPart) => {
@@ -1189,31 +1229,101 @@
         ? Math.max(4, Math.ceil(Number(payload.weightOz)))
         : 12;
 
-      if (curTotalOz === 0 || (hasExplicitWeight && Math.abs(curTotalOz - targetTotalOz) >= 4)) {
+      // Fast-path: If Mercari's Recommended banner is ALREADY USPS Ground Advantage AND covers targetTotalOz, click "Use label"!
+      const scopeTxt = (scope.innerText || "").replace(/\s+/g, " ");
+      const recMatch = scopeTxt.match(
+        /recommended\s+usps\s+ground\s+advantage\s*\|\s*up\s+to\s+(\d+(?:\.\d+)?)\s*(lb|lbs|oz)/i
+      );
+      if (recMatch) {
+        const recNum = Number(recMatch[1]);
+        const recMaxOz = /lb/i.test(recMatch[2]) ? Math.round(recNum * 16) : Math.round(recNum);
+        if (Number.isFinite(recMaxOz) && recMaxOz >= targetTotalOz) {
+          const usedRec = await clickScopedActionButton(scope, [/^use\s+label$/i]);
+          if (usedRec) {
+            debugLog.push(
+              `Shipping: clicked Recommended "${usedRec}" (USPS Ground Advantage up to ${recMatch[1]} ${recMatch[2]} >= ${targetTotalOz}oz)`
+            );
+            await sleep(500);
+            return true;
+          }
+        }
+      }
+
+      if (curTotalOz === 0 || (hasExplicitWeight && Math.abs(curTotalOz - targetTotalOz) >= 1)) {
         const lbs = Math.floor(targetTotalOz / 16);
         const oz = lbs > 0 ? targetTotalOz % 16 : targetTotalOz;
         if (lbInput) setNativeValue(lbInput, String(lbs));
         if (ozInput) setNativeValue(ozInput, String(oz));
-        await sleep(450);
+        await sleep(350);
         debugLog.push(`Shipping: set weight ${lbs}lb ${oz}oz`);
-        const nextClicked = await clickScopedActionButton(scope, [
-          /^calculate$/i,
-          /^next$/i,
-          /^continue$/i,
-          /^view\s+shipping/i,
-          /^select\s+carrier$/i,
-          /^choose\s+carrier$/i,
-        ]);
-        if (nextClicked) {
-          debugLog.push(`Shipping: clicked "${nextClicked}" after weight`);
+      }
+
+      // Answer "Will your item fit in a shoebox? (14" x 10" x 5")" so Next becomes enabled!
+      if (/fit\s+in\s+a\s+shoebox/i.test(scopeTxt)) {
+        const lenIn = Number(payload.lengthIn || 0);
+        const widIn = Number(payload.widthIn || 0);
+        const hgtIn = Number(payload.heightIn || 0);
+        const dims = [lenIn, widIn, hgtIn].filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => b - a);
+        const exceedsShoebox =
+          (dims.length === 3 && (dims[0] > 14 || dims[1] > 10 || dims[2] > 5)) ||
+          targetTotalOz > 160;
+        const shoeboxAnswer = exceedsShoebox ? /^no$/i : /^yes$/i;
+        const shoeboxBtn = Array.from(scope.querySelectorAll('button, [role="button"], label')).find((el) => {
+          if (!isVisibleEl(el) || el.disabled) return false;
+          const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+          return shoeboxAnswer.test(t);
+        });
+        if (shoeboxBtn) {
+          shoeboxBtn.scrollIntoView({ block: "center" });
+          await sleep(100);
+          shoeboxBtn.click();
+          await sleep(350);
+          debugLog.push(`Shipping: answered shoebox -> "${(shoeboxBtn.textContent || "").trim()}"`);
+          // If No (oversized) revealed Length/Width/Height inputs, fill them so Next enables
+          if (exceedsShoebox) {
+            const fillDim = (re, val) => {
+              const inp = Array.from(
+                scope.querySelectorAll('input[type="text"], input[type="number"], input:not([type])')
+              ).find((el) => {
+                if (!isVisibleEl(el) || el.disabled) return false;
+                const m = `${el.getAttribute("name") || ""} ${el.getAttribute("placeholder") || ""} ${el.getAttribute("aria-label") || ""} ${el.closest("label, div")?.innerText || ""}`;
+                return re.test(m);
+              });
+              if (inp && !String(inp.value || "").trim()) {
+                setNativeValue(inp, String(Math.max(1, Math.ceil(val))));
+              }
+            };
+            fillDim(/\blength\b/i, lenIn || 15);
+            fillDim(/\bwidth\b/i, widIn || 12);
+            fillDim(/\bheight\b/i, hgtIn || 6);
+            await sleep(300);
+          }
         }
+      }
+
+      const nextClicked = await clickScopedActionButton(scope, [
+        /^next$/i,
+        /^calculate$/i,
+        /^continue$/i,
+        /^view\s+shipping/i,
+        /^select\s+carrier$/i,
+        /^choose\s+carrier$/i,
+      ]);
+      if (nextClicked) {
+        debugLog.push(`Shipping: clicked "${nextClicked}" after weight/shoebox`);
+        await sleep(600);
         return true;
       }
-      return false;
+      return true;
     };
 
     const pickNonPriorityCarrier = async (scope) => {
       if (!scope) return false;
+      // Never click static "Recommended USPS Ground Advantage..." banner text while still on Step 1 (Weight/Shoebox)!
+      if (isShippingWeightStep(scope)) {
+        return false;
+      }
+      // Preferred carrier order: USPS Ground Advantage strictly #1 (never Priority Mail!)
       const carrierPatterns = [
         /usps\s*ground\s*advantage/i,
         /ups\s*(?:ground\s*saver|surepost)/i,
@@ -1454,7 +1564,7 @@
     }
 
     // Multi-pass convergence loop (handles collapsed card -> modal -> Step 1 Free Shipping/Prepaid/Weight -> Step 2 Carrier -> Save)
-    for (let pass = 0; pass < 4; pass++) {
+    for (let pass = 0; pass < 5; pass++) {
       await dismissMyAddressesModal();
       scopeInfo = findDeliveryScope();
 
@@ -1474,6 +1584,12 @@
       }
 
       const scope = scopeInfo.scope;
+      const isEditShippingModal =
+        scopeInfo.isModal &&
+        (scope.getAttribute?.("data-testid") === "EditShippingClassModal" ||
+          Boolean(scope.closest?.('[data-testid="EditShippingClassModal"]')) ||
+          isShippingWeightStep(scope));
+
       const hasInlineControls = Boolean(
         findOfferFreeShippingGroup(scope) ||
           findPrepaidLabelOption(scope) ||
@@ -1491,18 +1607,21 @@
       }
 
       const activeScope = scopeInfo.scope;
+      let clickedPrepaid = false;
 
-      // Step 2: Select "Mercari prepaid label" / "Prepaid label" FIRST (NEVER Ship on your own)
-      const clickedPrepaid = await enforcePrepaidLabelOption(activeScope);
-      if (clickedPrepaid) {
-        await sleep(500);
-        scopeInfo = findDeliveryScope();
+      if (!isEditShippingModal) {
+        // Step 2: Select "Mercari prepaid label" / "Prepaid label" FIRST (NEVER Ship on your own)
+        clickedPrepaid = await enforcePrepaidLabelOption(activeScope);
+        if (clickedPrepaid) {
+          await sleep(500);
+          scopeInfo = findDeliveryScope();
+        }
+
+        // Step 3: Turn OFF Free Shipping / select "No" on "Offer buyers free shipping?" / click "Buyer pays"
+        await disableFreeShippingControls(scopeInfo.scope);
       }
 
-      // Step 3: Turn OFF Free Shipping / select "No" on "Offer buyers free shipping?" / click "Buyer pays"
-      await disableFreeShippingControls(scopeInfo.scope);
-
-      // Step 4: Fill weight (lb / oz) & advance wizard if shown
+      // Step 4: Fill weight (lb / oz) + shoebox Yes/No & click Next if shown
       await fillPackageWeightIfVisible(scopeInfo.scope);
       scopeInfo = findDeliveryScope();
 
@@ -1518,18 +1637,22 @@
         scopeInfo = findDeliveryScope();
       }
 
-      // Step 5: Pick non-Priority Mercari prepaid carrier (handles <select>, combobox, and radio cards)
+      // Step 5: Pick USPS Ground Advantage (or non-Priority Mercari prepaid carrier)
       const pickedCarrier = await pickNonPriorityCarrier(scopeInfo.scope);
 
-      // Step 6: Re-enforce "No" / "Buyer pays" after carrier selection (in case it sits below carriers)
-      await disableFreeShippingControls(findDeliveryScope().scope);
+      // Step 6: Re-enforce "No" / "Buyer pays" on the main Shipping card (never inside EditShippingClassModal)
+      const postPickScope = findDeliveryScope();
+      if (!postPickScope.isModal) {
+        await disableFreeShippingControls(postPickScope.scope);
+      }
 
-      // Step 7: Save / Confirm ONLY when inside a Delivery modal (or explicit "Save shipping/delivery" button)
+      // Step 7: Save / Confirm ONLY when inside a Delivery modal (and NOT on Step 1 Weight/Shoebox)
       scopeInfo = findDeliveryScope();
-      if (scopeInfo.isModal) {
+      if (scopeInfo.isModal && !isShippingWeightStep(scopeInfo.scope)) {
         const savedLabel = await clickScopedActionButton(scopeInfo.scope, [
           /^save$/i,
           /^save\s+(?:shipping|delivery)$/i,
+          /^use\s+label$/i,
           /^confirm$/i,
           /^done$/i,
           /^apply$/i,
@@ -1538,9 +1661,9 @@
         ]);
         if (savedLabel) {
           debugLog.push(`Shipping: clicked "${savedLabel}"`);
-          await sleep(500);
+          await sleep(600);
         }
-      } else if (pickedCarrier || clickedPrepaid) {
+      } else if (!scopeInfo.isModal && (pickedCarrier || clickedPrepaid)) {
         const savedInline = await clickScopedActionButton(scopeInfo.scope, [
           /^save\s+(?:shipping|delivery)$/i,
           /^apply\s+(?:shipping|delivery)$/i,
@@ -2897,7 +3020,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.48 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.49 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
