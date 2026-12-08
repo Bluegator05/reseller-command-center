@@ -2926,28 +2926,52 @@
           const findUpdateBtn = () => {
             const byTestId =
               document.querySelector('button[data-testid="UpdateButton"]') ||
-              document.querySelector('button[data-testid="SaveButton"]');
+              document.querySelector('button[data-testid="SaveButton"]') ||
+              document.querySelector('button[data-testid="ListButton"]');
             if (isEnabledBtn(byTestId)) return byTestId;
-            return (
-              Array.from(document.querySelectorAll('button, [role="button"]')).find((b) => {
-                if (!isEnabledBtn(b)) return false;
-                const r = b.getBoundingClientRect();
-                if (r.width < 70 || r.height < 28) return false;
-                const t = (b.textContent || "").replace(/\s+/g, " ").trim();
-                return /^(?:update|update listing|save changes|save)$/i.test(t);
-              }) || null
+
+            const allBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(
+              (b) => !b.closest("#rcc-companion-hud")
             );
+            const matchByText = allBtns.find((b) => {
+              if (!isEnabledBtn(b)) return false;
+              const r = b.getBoundingClientRect();
+              if (r.width < 60 || r.height < 26) return false;
+              const t = (b.textContent || "").replace(/\s+/g, " ").trim();
+              if (/draft|deactivate|delete|cancel|remove|close/i.test(t)) return false;
+              return /^(?:update(?:\s+(?:item|listing|changes))?|save(?:\s+(?:changes|item|listing|&\s*update))?|list(?:\s+item)?)$/i.test(
+                t
+              );
+            });
+            if (matchByText) return matchByText;
+
+            const submitBtn = allBtns.find((b) => {
+              if (!isEnabledBtn(b) || b.getAttribute("type") !== "submit") return false;
+              const t = (b.textContent || "").replace(/\s+/g, " ").trim();
+              return !/draft|deactivate|delete|cancel|remove|close/i.test(t);
+            });
+            return submitBtn || null;
           };
 
           const wasAlreadyPrepaid = debugLog.some((l) => /already verified/i.test(l));
           let updateErr = "";
           if (shippingVerified) {
-            const updateBtn = findUpdateBtn();
+            // Scroll toward bottom & wait up to 2.5s for Mercari to enable Update after shipping modal closes
+            window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
+            let updateBtn = null;
+            for (let tries = 0; tries < 6; tries++) {
+              await sleep(400);
+              updateBtn = findUpdateBtn();
+              if (updateBtn) break;
+            }
+
             if (updateBtn) {
               updateBtn.scrollIntoView({ block: "center" });
               await sleep(250);
               updateBtn.click();
-              debugLog.push(`Clicked "${(updateBtn.textContent || "Update").trim()}"`);
+              debugLog.push(
+                `Clicked "${(updateBtn.textContent || "Update").replace(/\s+/g, " ").trim()}" (tid=${updateBtn.getAttribute("data-testid") || "none"})`
+              );
               await sleep(1200);
               await dismissMercariTemplatesModal(sleep, debugLog);
               await clickButtonByText([/^update anyway$/i, /^confirm$/i, /^save$/i], 1400);
@@ -3039,6 +3063,17 @@
               sendResponse({ ok: true, mercariShippingStatus: "prepaid_verified" });
               return;
             } else {
+              const pageBtns = Array.from(document.querySelectorAll('button, [role="button"]'))
+                .filter((b) => !b.closest("#rcc-companion-hud"))
+                .map((b) => {
+                  const t = (b.textContent || "").replace(/\s+/g, " ").trim().slice(0, 30);
+                  const tid = b.getAttribute("data-testid") || "";
+                  const dis = b.disabled || b.getAttribute("aria-disabled") === "true" ? ":DISABLED" : "";
+                  return `${t || tid || "btn"}${tid ? `(${tid})` : ""}${dis}`;
+                })
+                .filter(Boolean)
+                .slice(-10);
+              debugLog.push(`PageButtons=[${pageBtns.join(", ")}]`);
               updateErr =
                 detectMercariValidationError() ||
                 "Mercari Update button stayed disabled after changing shipping — check any required field and click Update.";
@@ -3078,7 +3113,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.50 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.51 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
