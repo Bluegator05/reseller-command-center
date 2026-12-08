@@ -293,6 +293,7 @@ export function BatchListingStudio({
   const [includeMeasurementsInDesc, setIncludeMeasurementsInDesc] =
     useState(true);
   const [freeShipping, setFreeShipping] = useState(false);
+  const [targetEbay, setTargetEbay] = useState(true);
   const [targetPoshmark, setTargetPoshmark] = useState(true);
   const [targetMercari, setTargetMercari] = useState(true);
   const [targetDepop, setTargetDepop] = useState(true);
@@ -336,8 +337,11 @@ export function BatchListingStudio({
   ]);
 
   const activeAllChannels: MarketplaceType[] = useMemo(
-    () => ["ebay", ...activeCrossListTargets],
-    [activeCrossListTargets]
+    () => [
+      ...(targetEbay ? (["ebay"] as const) : []),
+      ...activeCrossListTargets,
+    ],
+    [targetEbay, activeCrossListTargets]
   );
 
   // Add raw files into the unassigned bulk tray
@@ -789,7 +793,7 @@ export function BatchListingStudio({
           heightIn: Number(item.heightIn) || 4,
           freeShipping,
           imageUrls: uploadedUrls,
-          sellOn: targetFacebook ? "both" : "ebay",
+          sellOn: targetEbay ? (targetFacebook ? "both" : "ebay") : "other",
           crossListTargets: activeCrossListTargets,
         }),
       });
@@ -941,10 +945,19 @@ export function BatchListingStudio({
       <span className="text-[10px] font-bold uppercase tracking-wide text-[#5C606B] mr-0.5">
         Publish Everywhere:
       </span>
-      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-[#FEF9C3] text-[#854D0E] border border-[#FDE047]">
-        <Check className="w-3 h-3" />
-        eBay (Live)
-      </span>
+      <button
+        type="button"
+        onClick={() => setTargetEbay((v) => !v)}
+        title="Click to toggle eBay ON/OFF (turn OFF for items restricted on eBay such as used perfume/cosmetics)"
+        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold border transition cursor-pointer ${
+          targetEbay
+            ? "bg-[#FEF9C3] text-[#854D0E] border-[#FDE047]"
+            : "bg-white text-[#8A8E99] border-[#E4E4DD] hover:border-[#CBD5E1]"
+        }`}
+      >
+        {targetEbay ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+        <span>eBay (Live)</span>
+      </button>
       {(
         [
           {
@@ -1030,8 +1043,11 @@ export function BatchListingStudio({
       }
     };
 
-    const publishCtaLabel =
-      activeCrossListTargets.length > 0
+    const publishCtaLabel = !targetEbay
+      ? activeCrossListTargets.length > 0
+        ? `Save & Queue (${activeCrossListTargets.length} Channels, Skip eBay) & Next`
+        : "Save Only (Select a Channel) & Next"
+      : activeCrossListTargets.length > 0
         ? `Publish Everywhere (eBay + ${activeCrossListTargets.length}) & Next`
         : "Publish Live to eBay & Next";
 

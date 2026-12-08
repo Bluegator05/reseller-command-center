@@ -51,7 +51,7 @@ interface PublishStudioRequest {
   heightIn: number;
   freeShipping: boolean;
   imageUrls: string[];
-  sellOn: "ebay" | "facebook" | "both";
+  sellOn: "ebay" | "facebook" | "both" | "other";
   crossListTargets?: Array<Exclude<MarketplaceType, "ebay">>;
 }
 
@@ -72,7 +72,8 @@ const CONDITION_DISPLAY: Record<StudioConditionChoice, string> = {
  * POST /api/ebay/publish
  * 1) Publishes live to eBay Production via Trading API `AddFixedPriceItem` (when sellOn includes eBay).
  * 2) Creates (or promotes from Death Pile) the master `inventory_items` + `marketplace_listings` rows in Supabase.
- * 3) Optionally queues Poshmark / Mercari / Facebook jobs straight to Mac Mini Auto-Pilot.
+ * 3) Optionally queues Poshmark / Mercari / Depop / Facebook + publishes Etsy straight from Listing Studio
+ *    (works BOTH with eBay AND when eBay is skipped for eBay-prohibited items like used perfume!).
  */
 export async function POST(request: Request) {
   let body: PublishStudioRequest;
@@ -99,7 +100,9 @@ export async function POST(request: Request) {
   }
 
   const shouldPublishEbay = body.sellOn === "ebay" || body.sellOn === "both";
-  const isFbLocalOnly = body.sellOn === "facebook";
+  const isFbLocalOnly =
+    body.sellOn === "facebook" &&
+    (!Array.isArray(body.crossListTargets) || body.crossListTargets.length === 0);
   const envReadiness = getEnvReadiness();
   const supabase = getSupabaseServerClient();
 
@@ -354,6 +357,7 @@ export async function POST(request: Request) {
       if (body.sellOn === "both") {
         targets.add("facebook");
       }
+      const skippedBlocked: Array<{ marketplace: string; reason: string }> = [];
 
       if (targets.size > 0) {
         const { data: accts } = await supabase
@@ -376,6 +380,12 @@ export async function POST(request: Request) {
                 targetAccount: etsyAcct,
               });
               if (etsyDraft.compliance?.status === "blocked") {
+                skippedBlocked.push({
+                  marketplace: "etsy",
+                  reason:
+                    etsyDraft.compliance.issues.find((i) => i.severity === "block")
+                      ?.rule || "Blocked by Etsy policy",
+                });
                 continue;
               }
               const createdEtsy = await createEtsyListing({
@@ -408,6 +418,12 @@ export async function POST(request: Request) {
               targetAccount: targetAcct,
             });
             if (draft.compliance?.status === "blocked") {
+              skippedBlocked.push({
+                marketplace: target,
+                reason:
+                  draft.compliance.issues.find((i) => i.severity === "block")
+                    ?.rule || `Blocked by ${target} policy`,
+              });
               continue;
             }
             const limits = MARKETPLACE_LIMITS[target];
@@ -497,18 +513,43 @@ export async function POST(request: Request) {
           );
         }
       }
+
+      const skippedNote =
+        skippedBlocked.length > 0
+          ? ` (Auto-skipped per policy: ${skippedBlocked
+              .map((s) => s.marketplace.toUpperCase())
+              .join(", ")})`
+          : "";
+
+      return NextResponse.json({
+        mode: isEbayConfigured() ? "live" : "demo",
+        itemId: savedItem?.id || null,
+        sku: savedItem?.sku || sku,
+        ebayListingId: ebayResult?.itemId || null,
+        ebayUrl: ebayResult?.listingUrl || null,
+        queuedCrossLists,
+        skippedCrossLists: skippedBlocked,
+        message: ebayResult
+          ? `Published LIVE to eBay (#${ebayResult.itemId}) with ${Math.min(imageUrls.length, 24)} photo${imageUrls.length === 1 ? "" : "s"}!${queuedCrossLists.length > 0 ? ` Queued ${queuedCrossLists.map((c) => c.toUpperCase()).join(", ")} for Mac Mini Auto-Pilot.` : ""}${skippedNote}`
+          : queuedCrossLists.length > 0
+            ? `Saved ${savedItem.sku} (skipped eBay) & queued ${queuedCrossLists.map((c) => c.toUpperCase()).join(", ")} for Mac Mini Auto-Pilot!${skippedNote}`
+            : `Saved ${savedItem.sku} for Facebook Marketplace Local Pickup!${skippedNote}`,
+      });
     }
   }
 
   return NextResponse.json({
     mode: isEbayConfigured() ? "live" : "demo",
-    itemId: savedItem?.id || null,
-    sku: savedItem?.sku || sku,
+    itemId: null,
+    sku,
     ebayListingId: ebayResult?.itemId || null,
     ebayUrl: ebayResult?.listingUrl || null,
     queuedCrossLists,
+    skippedCrossLists: [],
     message: ebayResult
       ? `Published LIVE to eBay (#${ebayResult.itemId}) with ${Math.min(imageUrls.length, 24)} photo${imageUrls.length === 1 ? "" : "s"}!${queuedCrossLists.length > 0 ? ` Queued ${queuedCrossLists.map((c) => c.toUpperCase()).join(", ")} for Mac Mini Auto-Pilot.` : ""}`
-      : `Saved ${sku} for Facebook Marketplace Local Pickup!`,
+      : queuedCrossLists.length > 0
+        ? `Saved ${sku} (skipped eBay) & queued ${queuedCrossLists.map((c) => c.toUpperCase()).join(", ")}!`
+        : `Saved ${sku} for Facebook Marketplace Local Pickup!`,
   });
 }

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Camera,
@@ -43,8 +44,13 @@ import type {
   StudioConditionChoice,
   SuggestedEbayCategory,
 } from "@/lib/ebay";
+import { evaluateMarketplaceCompliance } from "@/lib/marketplace-compliance";
 import { printThermalSkuLabels } from "@/lib/thermal-label";
-import type { InventoryItem, MarketplaceType } from "@/lib/types";
+import type {
+  InventoryItem,
+  MarketplaceComplianceResult,
+  MarketplaceType,
+} from "@/lib/types";
 import { removeBackgroundSmart } from "@/lib/white-bg-ai";
 import { AiRulesModal } from "./AiRulesModal";
 import { BatchListingStudio } from "./BatchListingStudio";
@@ -581,11 +587,14 @@ export function ListingStudioPanel({
     errorMessage: string | null;
     modelUsed: string | null;
   } | null>(null);
-  const [sellOn, setSellOn] = useState<"ebay" | "facebook" | "both">("ebay");
+  const [sellOn, setSellOn] = useState<"ebay" | "facebook" | "both" | "other">(
+    "ebay"
+  );
   const [crossListPoshmark, setCrossListPoshmark] = useState(true);
   const [crossListMercari, setCrossListMercari] = useState(true);
   const [crossListDepop, setCrossListDepop] = useState(true);
   const [crossListEtsy, setCrossListEtsy] = useState(false);
+  const [crossListFacebook, setCrossListFacebook] = useState(false);
   const [freeShipping, setFreeShipping] = useState(false); // Default: Buyer Pays Calculated Shipping!
   const [instantPublish, setInstantPublish] = useState(false);
 
@@ -1233,21 +1242,36 @@ export function ListingStudioPanel({
       }
       setPhotos(updatedPhotos);
 
-      // 2. Publish live to eBay + save into Command Center + optionally queue Mac Mini Auto-Pilot
+      // 2. Publish live to eBay (if enabled) + save into Command Center + queue selected non-eBay channels
+      const publishToEbay = sellOn === "ebay" || sellOn === "both";
       const crossListTargets: Array<Exclude<MarketplaceType, "ebay">> = [];
-      if (sellOn === "ebay" || sellOn === "both") {
+      if (sellOn !== "facebook") {
         if (crossListPoshmark) crossListTargets.push("poshmark");
         if (crossListMercari) crossListTargets.push("mercari");
         if (crossListDepop) crossListTargets.push("depop");
         if (crossListEtsy) crossListTargets.push("etsy");
+        if (sellOn === "other" && crossListFacebook) {
+          crossListTargets.push("facebook");
+        }
+      }
+
+      if (!publishToEbay && sellOn !== "facebook" && crossListTargets.length === 0) {
+        setErrorBanner(
+          "Select at least one marketplace (e.g. Mercari, Facebook, Etsy, or eBay) before publishing."
+        );
+        setIsPublishing(false);
+        setStatusBanner(null);
+        return;
       }
 
       setStatusBanner(
         sellOn === "facebook"
           ? "Saving Facebook Local-Only item to Command Center…"
-          : crossListTargets.length > 0 && uploadedUrls.length > 12
-            ? "Publishing to eBay & curating best photos for cross-listing…"
-            : "Publishing live to eBay & syncing Command Center…"
+          : !publishToEbay
+            ? `Saving item & queueing ${crossListTargets.map((c) => c.toUpperCase()).join(", ")} (skipping eBay)…`
+            : crossListTargets.length > 0 && uploadedUrls.length > 12
+              ? "Publishing to eBay & curating best photos for cross-listing…"
+              : "Publishing live to eBay & syncing Command Center…"
       );
 
       const pubRes = await fetch("/api/ebay/publish", {
@@ -1491,6 +1515,118 @@ export function ListingStudioPanel({
     const ship = freeShipping && sellOn !== "facebook" ? 6.5 : 0;
     return p - fee - ship - c;
   }, [editPrice, cogsInput, sellOn, freeShipping]);
+
+  // Live 6-marketplace compliance preview (flags e.g. used perfume blocked on eBay/Poshmark/Depop, allowed on Mercari/Etsy/FB)
+  const marketplaceCompliance = useMemo(() => {
+    const titleVal = (editTitle || whatIsIt || "").trim();
+    if (!titleVal) {
+      return null;
+    }
+    const specsObj: Record<string, string> = {};
+    for (const s of editSpecs) {
+      if (s.name.trim() && s.value.trim()) {
+        specsObj[s.name.trim()] = s.value.trim();
+      }
+    }
+    const condLabel =
+      editCondition === "new_sealed" || editCondition === "new_with_tags"
+        ? "New"
+        : editCondition === "new_opened" || editCondition === "new_without_tags"
+          ? "Open box"
+          : "Pre-owned Used";
+    const totalOz =
+      (Number(editWeightLbs) || 0) * 16 + (Number(editWeightOz) || 0);
+    const pseudoItem: InventoryItem = {
+      id: "studio-preview",
+      sku: finalSku,
+      title: titleVal,
+      description_html: null,
+      description_plain: [editDescPlain, editCondDesc].filter(Boolean).join("\n"),
+      condition: condLabel,
+      brand: editBrand || null,
+      category_hint: editCategoryPath || null,
+      cogs: Number(cogsInput) || 0,
+      prep_cost: 0,
+      target_price: Number(editPrice) || 20,
+      floor_price: Number(editFloorPrice) || 10,
+      bin_location: finalBin || null,
+      source_location: skuSource || null,
+      weight_oz: totalOz > 0 ? totalOz : null,
+      length_in: Number(editLen) || null,
+      width_in: Number(editWid) || null,
+      height_in: Number(editHgt) || null,
+      item_specifics: specsObj,
+      image_urls: [],
+      status: "draft",
+      acquired_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const ask = Number(editPrice) || 20;
+    const channels: MarketplaceType[] = [
+      "ebay",
+      "poshmark",
+      "mercari",
+      "depop",
+      "etsy",
+      "facebook",
+    ];
+    const map = {} as Record<MarketplaceType, MarketplaceComplianceResult>;
+    for (const ch of channels) {
+      map[ch] = evaluateMarketplaceCompliance({
+        item: pseudoItem,
+        targetMarketplace: ch,
+        suggestedPrice: ask,
+      });
+    }
+    return map;
+  }, [
+    editTitle,
+    whatIsIt,
+    editSpecs,
+    editCondition,
+    editWeightLbs,
+    editWeightOz,
+    finalSku,
+    editDescPlain,
+    editCondDesc,
+    editBrand,
+    editCategoryPath,
+    cogsInput,
+    editPrice,
+    editFloorPrice,
+    finalBin,
+    skuSource,
+    editLen,
+    editWid,
+    editHgt,
+  ]);
+
+  const applyAllowedMarketplacesOnly = () => {
+    if (!marketplaceCompliance) return;
+    const ebayAllowed = marketplaceCompliance.ebay.allowed;
+    const poshAllowed = marketplaceCompliance.poshmark.allowed;
+    const mercariAllowed = marketplaceCompliance.mercari.allowed;
+    const depopAllowed = marketplaceCompliance.depop.allowed;
+    const etsyAllowed = marketplaceCompliance.etsy.allowed;
+    const fbAllowed = marketplaceCompliance.facebook.allowed;
+
+    setCrossListPoshmark(poshAllowed);
+    setCrossListMercari(mercariAllowed);
+    setCrossListDepop(depopAllowed);
+    setCrossListEtsy(etsyAllowed);
+    setCrossListFacebook(fbAllowed);
+
+    if (ebayAllowed) {
+      setSellOn(fbAllowed ? "both" : "ebay");
+    } else if (poshAllowed || mercariAllowed || depopAllowed || etsyAllowed) {
+      setSellOn("other");
+    } else if (fbAllowed) {
+      setSellOn("facebook");
+    } else {
+      setSellOn("other");
+    }
+  };
 
   return (
     <div className="space-y-4 max-w-5xl">
@@ -1776,7 +1912,11 @@ export function ListingStudioPanel({
                 <h3 className="text-sm font-bold text-[#065F46]">
                   {publishedResult.ebayUrl
                     ? `Published LIVE on eBay! (#${publishedResult.ebayListingId})`
-                    : "Saved for Facebook Marketplace Local Pickup!"}
+                    : publishedResult.queuedCrossLists.length > 0
+                      ? `Saved & Queued to ${publishedResult.queuedCrossLists
+                          .map((c) => c.toUpperCase())
+                          .join(", ")} (Skipped eBay)!`
+                      : "Saved for Facebook Marketplace Local Pickup!"}
                 </h3>
                 <p className="text-xs text-[#047857] mt-0.5">
                   <strong className="font-mono">{publishedResult.sku}</strong> ·{" "}
@@ -2312,19 +2452,22 @@ export function ListingStudioPanel({
               {(
                 [
                   { k: "ebay", l: "eBay" },
+                  { k: "other", l: "Skip eBay (Other)" },
                   { k: "facebook", l: "Facebook Only" },
-                  { k: "both", l: "Both (eBay + FB)" },
+                  { k: "both", l: "eBay + FB" },
                 ] as const
               ).map((opt) => (
                 <button
                   key={opt.k}
                   type="button"
                   onClick={() => setSellOn(opt.k)}
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                  className={`px-2.5 py-2 rounded-lg text-xs font-semibold border transition cursor-pointer ${
                     sellOn === opt.k
                       ? opt.k === "facebook"
                         ? "bg-[#EFF6FF] border-[#1877F2] text-[#1877F2]"
-                        : "bg-[#ECFDF5] border-[#0F766E] text-[#0F766E]"
+                        : opt.k === "other"
+                          ? "bg-[#FEF3C7] border-[#D97706] text-[#92400E]"
+                          : "bg-[#ECFDF5] border-[#0F766E] text-[#0F766E]"
                       : "bg-white border-[#DDE2DF] text-[#5C606B] hover:border-[#0F766E]"
                   }`}
                 >
@@ -2335,11 +2478,13 @@ export function ListingStudioPanel({
           </div>
         </div>
 
-        {(sellOn === "ebay" || sellOn === "both") && (
+        {sellOn !== "facebook" && (
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-[#F1F1EC]">
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <span className="text-[11px] font-semibold text-[#5C606B]">
-                Also auto-queue to Mac Mini Auto-Pilot:
+                {sellOn === "other"
+                  ? "Publish / Queue ONLY on:"
+                  : "Also auto-queue to Mac Mini Auto-Pilot:"}
               </span>
               <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-[#14151A]">
                 <input
@@ -2371,22 +2516,44 @@ export function ListingStudioPanel({
                 />
                 Depop <span className="text-[10px] text-[#7C858D]">(fashion only)</span>
               </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-[#14151A]">
+                <input
+                  type="checkbox"
+                  checked={crossListEtsy}
+                  onChange={(e) => setCrossListEtsy(e.target.checked)}
+                  className="accent-[#EA580C]"
+                />
+                Etsy <span className="text-[10px] text-[#7C858D]">(vintage/handmade)</span>
+              </label>
+              {sellOn === "other" && (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-[#14151A]">
+                  <input
+                    type="checkbox"
+                    checked={crossListFacebook}
+                    onChange={(e) => setCrossListFacebook(e.target.checked)}
+                    className="accent-[#1877F2]"
+                  />
+                  Facebook
+                </label>
+              )}
             </div>
 
-            <label className="inline-flex items-center gap-1.5 text-xs text-[#444B52] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={freeShipping}
-                onChange={(e) => setFreeShipping(e.target.checked)}
-                className="accent-[#0F766E]"
-              />
-              <span>
-                Offer Free Shipping{" "}
-                <span className="text-[#7C858D]">
-                  (default: Buyer Pays Calculated — Ground Advantage / UPS)
+            {sellOn !== "other" && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-[#444B52] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={freeShipping}
+                  onChange={(e) => setFreeShipping(e.target.checked)}
+                  className="accent-[#0F766E]"
+                />
+                <span>
+                  Offer Free Shipping{" "}
+                  <span className="text-[#7C858D]">
+                    (default: Buyer Pays Calculated — Ground Advantage / UPS)
+                  </span>
                 </span>
-              </span>
-            </label>
+              </label>
+            )}
           </div>
         )}
       </section>
@@ -2974,12 +3141,17 @@ export function ListingStudioPanel({
               sellOn === "facebook"
                 ? ["facebook"]
                 : ([
-                    "ebay",
+                    ...(sellOn === "ebay" || sellOn === "both"
+                      ? (["ebay"] as const)
+                      : []),
                     ...(crossListPoshmark ? (["poshmark"] as const) : []),
                     ...(crossListMercari ? (["mercari"] as const) : []),
                     ...(crossListDepop ? (["depop"] as const) : []),
                     ...(crossListEtsy ? (["etsy"] as const) : []),
-                    ...(sellOn === "both" ? (["facebook"] as const) : []),
+                    ...(sellOn === "both" ||
+                    (sellOn === "other" && crossListFacebook)
+                      ? (["facebook"] as const)
+                      : []),
                   ] as MarketplaceType[])
             }
           />
@@ -3128,125 +3300,300 @@ export function ListingStudioPanel({
 
           {/* Publish Everywhere Action Bar */}
           <div className="pt-3 border-t border-[#ECECE6] space-y-3">
-            {sellOn !== "facebook" && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[10px] font-bold uppercase tracking-wide text-[#5C606B] mr-0.5">
-                  Publish Everywhere:
-                </span>
-                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-[#FEF9C3] text-[#854D0E] border border-[#FDE047]">
-                  <Check className="w-3 h-3" />
-                  eBay (Live)
-                </span>
-                {(
-                  [
-                    {
-                      key: "poshmark",
-                      label: "Poshmark",
-                      active: crossListPoshmark,
-                      toggle: () => setCrossListPoshmark((v) => !v),
-                      cls: "bg-[#FEF2F2] text-[#9F1239] border-[#FECDD3]",
-                    },
-                    {
-                      key: "mercari",
-                      label: "Mercari",
-                      active: crossListMercari,
-                      toggle: () => setCrossListMercari((v) => !v),
-                      cls: "bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]",
-                    },
-                    {
-                      key: "depop",
-                      label: "Depop",
-                      active: crossListDepop,
-                      toggle: () => setCrossListDepop((v) => !v),
-                      cls: "bg-[#FEF2F2] text-[#DC2626] border-[#FECACA]",
-                    },
-                    {
-                      key: "etsy",
-                      label: "Etsy",
-                      active: crossListEtsy,
-                      toggle: () => setCrossListEtsy((v) => !v),
-                      cls: "bg-[#FFF7ED] text-[#9A3412] border-[#FDBA74]",
-                    },
-                    {
-                      key: "facebook",
-                      label: "Facebook",
-                      active: sellOn === "both",
-                      toggle: () =>
-                        setSellOn((prev) => (prev === "both" ? "ebay" : "both")),
-                      cls: "bg-[#ECFDF5] text-[#0F766E] border-[#A7F3D0]",
-                    },
-                  ] as const
-                ).map((ch) => (
-                  <button
-                    key={ch.key}
-                    type="button"
-                    onClick={ch.toggle}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
-                      ch.active
-                        ? ch.cls
-                        : "bg-white text-[#8A8E99] border-[#E4E4DD] hover:border-[#CBD5E1]"
-                    }`}
-                  >
-                    {ch.active ? (
-                      <Check className="w-3 h-3" />
-                    ) : (
-                      <Plus className="w-3 h-3" />
-                    )}
-                    <span>{ch.label}</span>
-                  </button>
-                ))}
-              </div>
-            )}
+            {(() => {
+              const publishToEbay = sellOn === "ebay" || sellOn === "both";
+              const publishToFacebook =
+                sellOn === "facebook" ||
+                sellOn === "both" ||
+                (sellOn === "other" && crossListFacebook);
+              const blockedChannels = marketplaceCompliance
+                ? (
+                    [
+                      "ebay",
+                      "poshmark",
+                      "mercari",
+                      "depop",
+                      "etsy",
+                      "facebook",
+                    ] as const
+                  ).filter((ch) => !marketplaceCompliance[ch].allowed)
+                : [];
+              const allowedChannels = marketplaceCompliance
+                ? (
+                    [
+                      "ebay",
+                      "poshmark",
+                      "mercari",
+                      "depop",
+                      "etsy",
+                      "facebook",
+                    ] as const
+                  ).filter((ch) => marketplaceCompliance[ch].allowed)
+                : [];
+              const channelLabels: Record<MarketplaceType, string> = {
+                ebay: "eBay",
+                poshmark: "Poshmark",
+                mercari: "Mercari",
+                depop: "Depop",
+                etsy: "Etsy",
+                facebook: "Facebook",
+              };
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-[#5C606B] flex items-center gap-2">
-                <ImagePlus className="w-4 h-4 text-[#0F766E]" />
-                <span>
-                  {statusBanner ||
-                    `${photos.length} photo${photos.length === 1 ? "" : "s"} · SKU ${finalSku} · ${
-                      sellOn === "facebook"
-                        ? "Facebook Local Pickup"
-                        : freeShipping
-                          ? "eBay Free Shipping"
-                          : "eBay Buyer Pays Calculated (Ground Advantage / UPS)"
-                    }`}
-                </span>
-              </div>
+              const selectedNonEbayNames: string[] = [];
+              if (sellOn === "facebook") {
+                selectedNonEbayNames.push("Facebook");
+              } else {
+                if (crossListPoshmark) selectedNonEbayNames.push("Poshmark");
+                if (crossListMercari) selectedNonEbayNames.push("Mercari");
+                if (crossListDepop) selectedNonEbayNames.push("Depop");
+                if (crossListEtsy) selectedNonEbayNames.push("Etsy");
+                if (publishToFacebook) selectedNonEbayNames.push("Facebook");
+              }
 
-              {(() => {
-                const extraChannelCount =
-                  sellOn === "facebook"
-                    ? 0
-                    : (crossListPoshmark ? 1 : 0) +
-                      (crossListMercari ? 1 : 0) +
-                      (crossListDepop ? 1 : 0) +
-                      (crossListEtsy ? 1 : 0) +
-                      (sellOn === "both" ? 1 : 0);
-                return (
-                  <button
-                    type="button"
-                    disabled={isPublishing}
-                    onClick={() => executePublish()}
-                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#0F766E] text-white text-sm font-bold hover:bg-[#0B5B55] disabled:opacity-50 shadow-sm transition cursor-pointer"
-                  >
-                    {isPublishing ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Rocket className="w-4 h-4" />
-                    )}
-                    <span>
-                      {isPublishing
-                        ? statusBanner || "Publishing…"
-                        : sellOn === "facebook"
-                          ? "Save Facebook Local Listing"
-                          : extraChannelCount > 0
-                            ? `Publish Everywhere (eBay + ${extraChannelCount})`
-                            : "Publish Live to eBay"}
+              const toggleEbay = () => {
+                if (publishToEbay) {
+                  if (sellOn === "both") setCrossListFacebook(true);
+                  setSellOn("other");
+                } else {
+                  setSellOn(publishToFacebook ? "both" : "ebay");
+                }
+              };
+
+              const toggleFacebook = () => {
+                if (publishToEbay) {
+                  setSellOn(sellOn === "both" ? "ebay" : "both");
+                } else if (sellOn === "facebook") {
+                  setCrossListFacebook(false);
+                  setSellOn("other");
+                } else {
+                  setCrossListFacebook((v) => !v);
+                }
+              };
+
+              return (
+                <>
+                  {blockedChannels.length > 0 && marketplaceCompliance && (
+                    <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="space-y-0.5 text-[#92400E] min-w-0 flex-1">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                          <span>
+                            Marketplace Policy Guard:{" "}
+                            {blockedChannels
+                              .map((c) => channelLabels[c])
+                              .join(", ")}{" "}
+                            restricted for this item
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#78350F]">
+                          {blockedChannels.map((c) => {
+                            const rule =
+                              marketplaceCompliance[c].issues.find(
+                                (i) => i.severity === "block"
+                              )?.rule || "Policy restricted";
+                            return `${channelLabels[c]} (${rule})`;
+                          }).join(" · ")}
+                          {allowedChannels.length > 0 && (
+                            <>
+                              {" "}
+                              —{" "}
+                              <strong className="text-[#065F46]">
+                                Allowed:{" "}
+                                {allowedChannels
+                                  .map((c) => channelLabels[c])
+                                  .join(", ")}
+                              </strong>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={applyAllowedMarketplacesOnly}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0F766E] hover:bg-[#0B5B55] text-white text-[11px] font-bold shrink-0 cursor-pointer shadow-xs"
+                      >
+                        <Check className="w-3 h-3" />
+                        Select Allowed Only
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold uppercase tracking-wide text-[#5C606B] mr-0.5">
+                      Publish Everywhere:
                     </span>
-                  </button>
-                );
-              })()}
-            </div>
+                    {(
+                      [
+                        {
+                          key: "ebay" as const,
+                          label: "eBay (Live)",
+                          active: publishToEbay,
+                          toggle: toggleEbay,
+                          cls: "bg-[#FEF9C3] text-[#854D0E] border-[#FDE047]",
+                        },
+                        {
+                          key: "poshmark" as const,
+                          label: "Poshmark",
+                          active: sellOn !== "facebook" && crossListPoshmark,
+                          toggle: () => {
+                            if (sellOn === "facebook") {
+                              setSellOn("other");
+                              setCrossListFacebook(true);
+                              setCrossListPoshmark(true);
+                            } else {
+                              setCrossListPoshmark((v) => !v);
+                            }
+                          },
+                          cls: "bg-[#FEF2F2] text-[#9F1239] border-[#FECDD3]",
+                        },
+                        {
+                          key: "mercari" as const,
+                          label: "Mercari",
+                          active: sellOn !== "facebook" && crossListMercari,
+                          toggle: () => {
+                            if (sellOn === "facebook") {
+                              setSellOn("other");
+                              setCrossListFacebook(true);
+                              setCrossListMercari(true);
+                            } else {
+                              setCrossListMercari((v) => !v);
+                            }
+                          },
+                          cls: "bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]",
+                        },
+                        {
+                          key: "depop" as const,
+                          label: "Depop",
+                          active: sellOn !== "facebook" && crossListDepop,
+                          toggle: () => {
+                            if (sellOn === "facebook") {
+                              setSellOn("other");
+                              setCrossListFacebook(true);
+                              setCrossListDepop(true);
+                            } else {
+                              setCrossListDepop((v) => !v);
+                            }
+                          },
+                          cls: "bg-[#FEF2F2] text-[#DC2626] border-[#FECACA]",
+                        },
+                        {
+                          key: "etsy" as const,
+                          label: "Etsy",
+                          active: sellOn !== "facebook" && crossListEtsy,
+                          toggle: () => {
+                            if (sellOn === "facebook") {
+                              setSellOn("other");
+                              setCrossListFacebook(true);
+                              setCrossListEtsy(true);
+                            } else {
+                              setCrossListEtsy((v) => !v);
+                            }
+                          },
+                          cls: "bg-[#FFF7ED] text-[#9A3412] border-[#FDBA74]",
+                        },
+                        {
+                          key: "facebook" as const,
+                          label: "Facebook",
+                          active: publishToFacebook,
+                          toggle: toggleFacebook,
+                          cls: "bg-[#ECFDF5] text-[#0F766E] border-[#A7F3D0]",
+                        },
+                      ]
+                    ).map((ch) => {
+                      const comp = marketplaceCompliance?.[ch.key];
+                      const isBlocked = comp && !comp.allowed;
+                      const blockReason = isBlocked
+                        ? comp.issues.find((i) => i.severity === "block")?.detail
+                        : comp?.issues.find((i) => i.severity === "warning")?.detail;
+                      return (
+                        <button
+                          key={ch.key}
+                          type="button"
+                          onClick={ch.toggle}
+                          title={
+                            blockReason
+                              ? `${ch.label}: ${blockReason}`
+                              : `Toggle ${ch.label}`
+                          }
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                            ch.active
+                              ? isBlocked
+                                ? "bg-[#FEF2F2] text-[#B91C1C] border-[#FCA5A5]"
+                                : ch.cls
+                              : "bg-white text-[#8A8E99] border-[#E4E4DD] hover:border-[#CBD5E1]"
+                          }`}
+                        >
+                          {ch.active ? (
+                            isBlocked ? (
+                              <AlertTriangle className="w-3 h-3 text-[#DC2626]" />
+                            ) : (
+                              <Check className="w-3 h-3" />
+                            )
+                          ) : (
+                            <Plus className="w-3 h-3" />
+                          )}
+                          <span>{ch.label}</span>
+                          {isBlocked && (
+                            <span className="text-[9px] font-bold uppercase px-1 rounded bg-[#FEE2E2] text-[#B91C1C]">
+                              Blocked
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs text-[#5C606B] flex items-center gap-2">
+                      <ImagePlus className="w-4 h-4 text-[#0F766E]" />
+                      <span>
+                        {statusBanner ||
+                          `${photos.length} photo${photos.length === 1 ? "" : "s"} · SKU ${finalSku} · ${
+                            !publishToEbay
+                              ? selectedNonEbayNames.length > 0
+                                ? `Skipping eBay → ${selectedNonEbayNames.join(", ")}`
+                                : "Select at least 1 marketplace above"
+                              : freeShipping
+                                ? "eBay Free Shipping"
+                                : "eBay Buyer Pays Calculated (Ground Advantage / UPS)"
+                          }`}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={
+                        isPublishing ||
+                        (!publishToEbay && selectedNonEbayNames.length === 0)
+                      }
+                      onClick={() => executePublish()}
+                      className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#0F766E] text-white text-sm font-bold hover:bg-[#0B5B55] disabled:opacity-50 shadow-sm transition cursor-pointer"
+                    >
+                      {isPublishing ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Rocket className="w-4 h-4" />
+                      )}
+                      <span>
+                        {isPublishing
+                          ? statusBanner || "Publishing…"
+                          : !publishToEbay
+                            ? sellOn === "facebook"
+                              ? "Save Facebook Local Listing"
+                              : selectedNonEbayNames.length === 0
+                                ? "Select a Marketplace"
+                                : selectedNonEbayNames.length <= 2
+                                  ? `Save & Queue to ${selectedNonEbayNames.join(" + ")} (Skip eBay)`
+                                  : `Save & Queue to ${selectedNonEbayNames.length} Channels (Skip eBay)`
+                            : selectedNonEbayNames.length > 0
+                              ? `Publish Everywhere (eBay + ${selectedNonEbayNames.length})`
+                              : "Publish Live to eBay"}
+                      </span>
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </section>
       )}

@@ -134,7 +134,10 @@ const NEW_CONDITION_RE =
   /\b(new|nwt|nib|nip|nwot|sealed|unopened|brand new|mint in box)\b/i;
 
 const USED_OPENED_RE =
-  /\b(used|pre-owned|preowned|opened|swatched|tested once|partially used|half full|gently used|fair|poor)\b/i;
+  /\b(used|pre-owned|preowned|opened|swatched|tested once|partially used|partially full|half full|gently used|fair|poor|\d{1,2}\s*[-–]\s*\d{1,2}%\s*full|\d{1,2}%\s*full)\b/i;
+
+const PARTIAL_FULL_RE =
+  /\b(partially used|partially full|half full|\d{1,2}\s*[-–]\s*\d{1,2}%\s*full|\d{1,2}%\s*full|level shown|fill line)\b/i;
 
 /**
  * Strips cross-platform marketplace names, URLs, emails, and phone numbers
@@ -256,8 +259,11 @@ export function evaluateMarketplaceCompliance(params: {
   ].join(" ");
 
   const conditionText = `${item.condition || ""} ${item.title}`;
-  const looksNew = NEW_CONDITION_RE.test(conditionText);
-  const looksUsed = USED_OPENED_RE.test(conditionText) && !looksNew;
+  const looksNew =
+    NEW_CONDITION_RE.test(conditionText) && !PARTIAL_FULL_RE.test(fullText);
+  const looksUsed =
+    (USED_OPENED_RE.test(conditionText) || PARTIAL_FULL_RE.test(fullText)) &&
+    !looksNew;
   const looksCraftSupply =
     isSupply === true || CRAFT_SUPPLY_RE.test(productIdentity);
   const isContainerOrAccessory =
@@ -332,6 +338,24 @@ export function evaluateMarketplaceCompliance(params: {
       rule: `Maximum Price ($${limits.maxPrice.toLocaleString()})`,
       detail: `${targetMarketplace} caps standard listings at $${limits.maxPrice.toLocaleString()}.`,
     });
+  }
+
+  // 2b. eBay-Specific Rules
+  if (targetMarketplace === "ebay") {
+    if (
+      !isContainerOrAccessory &&
+      looksUsed &&
+      (POSHMARK_FLAMMABLE_LIQUID_RE.test(productIdentity) ||
+        COSMETICS_RE.test(productIdentity))
+    ) {
+      issues.push({
+        code: "EBAY_USED_COSMETICS_FRAGRANCE",
+        severity: "block",
+        rule: "eBay Used Cosmetics & Fragrances Policy",
+        detail:
+          "eBay prohibits used, opened, or partially full perfumes, colognes, and cosmetics (only new sealed items or empty collectible bottles are allowed). Toggle eBay OFF and list on Mercari, Facebook Marketplace, or Etsy (if 20+ yr vintage) instead.",
+      });
+    }
   }
 
   // 3. Poshmark-Specific Rules
@@ -498,7 +522,13 @@ export function evaluateMarketplaceCompliance(params: {
 
   // 6. Etsy Eligibility Rules (Handmade / Vintage 20+ yrs / Craft Supplies ONLY)
   if (targetMarketplace === "etsy") {
-    const isVintage = VINTAGE_ERAS.has(whenMade);
+    const vintageSpec = String(
+      item.item_specifics?.Vintage ?? item.item_specifics?.vintage ?? ""
+    ).toLowerCase();
+    const isVintage =
+      VINTAGE_ERAS.has(whenMade) ||
+      vintageSpec === "yes" ||
+      /\b(vintage|vtg|19[4-9]\d|19[4-9]0s)\b/i.test(productIdentity);
     const isHandmade = whoMade === "i_did";
 
     if (!isVintage && !looksCraftSupply && !isHandmade) {
