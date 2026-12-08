@@ -537,20 +537,40 @@
 
     const clickControl = async (el) => {
       if (!el) return;
-      el.scrollIntoView({ block: "center" });
-      await sleep(120);
       const inp = findAssociatedInput(el);
-      el.click();
+      // If el is a hidden/styled <input>, prefer scrolling & clicking its visible <label> or parent card first
+      let visualTarget = el;
+      if (el.matches?.('input[type="radio"], input[type="checkbox"]')) {
+        const byFor = el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+        visualTarget =
+          (byFor && isVisibleEl(byFor) ? byFor : null) ||
+          el.closest("label") ||
+          el.parentElement ||
+          el;
+      }
+      visualTarget.scrollIntoView({ block: "center" });
+      await sleep(140);
+      visualTarget.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      visualTarget.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      visualTarget.click();
+      await sleep(160);
       if (inp && !inp.checked) {
         inp.click();
+        await sleep(120);
       }
-      await sleep(480);
+      if (inp && !inp.checked) {
+        const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "checked");
+        if (proto?.set) proto.set.call(inp, true);
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      await sleep(550);
     };
 
     const findSmallestOption = (patterns, scope, rejectRe, minWidth = 36) => {
       const nodes = Array.from(
         (scope || document).querySelectorAll(
-          'label, button, [role="radio"], [role="button"], [role="option"], div[tabindex], div, span'
+          'label, button, [role="radio"], [role="button"], [role="option"], div[tabindex], div, span, p, h2, h3, h4'
         )
       );
       let best = null;
@@ -558,9 +578,9 @@
       for (const el of nodes) {
         if (!isVisibleEl(el) || el.disabled) continue;
         const r = el.getBoundingClientRect();
-        if (r.width < minWidth || r.width > 760 || r.height < 22 || r.height > 180) continue;
+        if (r.width < minWidth || r.width > 1200 || r.height < 14 || r.height > 260) continue;
         const t = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-        if (!t || t.length > 220) continue;
+        if (!t || t.length > 260) continue;
         if (rejectRe && rejectRe.test(t)) continue;
         if (!patterns.some((p) => p.test(t))) continue;
         const area = r.width * r.height;
@@ -772,6 +792,10 @@
 
     const findPrepaidLabelOption = (scope) => {
       if (!scope) return null;
+      const directInput = scope.querySelector(
+        'input[type="radio"][data-testid*="mercariShipping" i], input[type="radio"][name*="mercariShipping" i], input[type="radio"][id*="mercariShipping" i], input[type="radio"][value*="mercariShipping" i]'
+      );
+      if (directInput) return directInput;
       return findSmallestOption(
         [
           /^(?:mercari\s+)?prepaid\s+label\b/i,
@@ -781,28 +805,52 @@
         ],
         scope,
         /ship on your own|local|pick\s*up/i,
-        55
+        40
       );
     };
 
     const enforcePrepaidLabelOption = async (scope) => {
       if (!scope) return false;
       const prepaidOpt = findPrepaidLabelOption(scope);
-      if (!prepaidOpt) return false;
+      if (!prepaidOpt) {
+        debugLog.push("Shipping: Prepaid label radio option not found");
+        return false;
+      }
       if (isControlSelected(prepaidOpt)) return false;
       await clickControl(prepaidOpt);
-      debugLog.push("Shipping: selected Mercari prepaid label");
+      // If clicking the input didn't flip React state, also click the visible Prepaid label card text directly
+      if (!isControlSelected(prepaidOpt)) {
+        const labelCard = findSmallestOption(
+          [/^(?:mercari\s+)?prepaid\s+label\b/i, /\b(?:mercari\s+)?prepaid\s+label\b/i],
+          scope,
+          /ship on your own|local|pick\s*up/i,
+          40
+        );
+        if (labelCard && labelCard !== prepaidOpt) {
+          await clickControl(labelCard);
+        }
+      }
+      debugLog.push(
+        `Shipping: clicked Mercari prepaid label (selected=${isControlSelected(prepaidOpt)})`
+      );
       return true;
     };
 
     const checkSellerPaidOrOwnLabel = (scope) => {
       if (!scope) return { active: true, reason: "no scope" };
 
+      const directOwnInput = scope.querySelector(
+        'input[type="radio"][data-testid*="shipOnYourOwn" i], input[type="radio"][name*="shipOnYourOwn" i], input[type="radio"][id*="shipOnYourOwn" i], input[type="radio"][value*="shipOnYourOwn" i]'
+      );
+      if (directOwnInput && directOwnInput.checked) {
+        return { active: true, reason: "Ship on your own radio selected" };
+      }
+
       const ownOpt = findSmallestOption(
         [/^ship on your own\b/i, /\bship on your own\b/i],
         scope,
         /prepaid|buyer pays/i,
-        55
+        40
       );
       if (ownOpt && isControlSelected(ownOpt)) {
         return { active: true, reason: "Ship on your own radio selected" };
@@ -2659,7 +2707,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.46 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.47 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
