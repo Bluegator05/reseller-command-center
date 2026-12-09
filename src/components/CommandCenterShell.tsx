@@ -42,6 +42,7 @@ import { StaleRadarTable } from "./StaleRadarTable";
 import { WatcherOffersPanel } from "./WatcherOffersPanel";
 import type {
   AutoDelistCascadeResult,
+  ChannelJob,
   CommandCenterPayload,
   EbayActionRequest,
   EbayActionResponse,
@@ -215,9 +216,26 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
     }
   }, [pushToast]);
 
+  const refreshExtensionJobsOnly = useCallback(async () => {
+    try {
+      const res = await fetch("/api/extension/jobs", { cache: "no-store" });
+      if (!res.ok) return;
+      const body = (await res.json()) as { jobs?: ChannelJob[] };
+      if (!Array.isArray(body.jobs)) return;
+      setData((prev) => ({
+        ...prev,
+        extensionJobs: body.jobs!,
+      }));
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
   // Auto-sync live status the instant the Companion Extension finishes publishing on Poshmark / Mercari
+  // Uses lightweight job refresh immediately + debounces full inventory reload to avoid 15× back-to-back Supabase egress during batches
   useEffect(() => {
     if (typeof window === "undefined") return;
+    let invDebounceTimer: number | null = null;
     const handleExtensionMsg = (event: MessageEvent) => {
       if (event.source !== window) return;
       if (event.data?.type === "RCC_JOB_COMPLETED") {
@@ -226,23 +244,29 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
         const price = event.data.listedPrice
           ? ` at $${Number(event.data.listedPrice).toFixed(0)}`
           : "";
-        refreshInventory()
-          .then(() => {
-            pushToast(
-              "success",
-              `Listed Live on ${ch}!`,
-              `${sku}Linked to your Command Center${price}. Green "Listed ↗" badge is now live.`
-            );
-          })
-          .catch(() => {});
+        void refreshExtensionJobsOnly();
+        pushToast(
+          "success",
+          `Listed Live on ${ch}!`,
+          `${sku}Linked to your Command Center${price}.`
+        );
+        if (invDebounceTimer !== null) window.clearTimeout(invDebounceTimer);
+        invDebounceTimer = window.setTimeout(() => {
+          invDebounceTimer = null;
+          void refreshInventory().catch(() => {});
+        }, 12_000);
       }
     };
     window.addEventListener("message", handleExtensionMsg);
-    return () => window.removeEventListener("message", handleExtensionMsg);
-  }, [pushToast, refreshInventory]);
+    return () => {
+      window.removeEventListener("message", handleExtensionMsg);
+      if (invDebounceTimer !== null) window.clearTimeout(invDebounceTimer);
+    };
+  }, [pushToast, refreshInventory, refreshExtensionJobsOnly]);
 
-  // Poll lightweight (~1 KB) job-status summary every 20s while Auto-Pilot jobs are in-flight,
-  // and ONLY reload full /api/inventory when a job actually changes status (cuts Outgoing transfer ~95%!).
+  // Poll lightweight (~1 KB) job-status summary every 30s while Auto-Pilot jobs are in-flight.
+  // While batch is still running (activeCount > 0), only refresh lightweight /api/extension/jobs (~10 KB);
+  // run full /api/inventory reload ONCE when the batch finishes (activeCount === 0) — cuts batch egress ~95%!
   const hasInFlightExtensionJobs = useMemo(
     () =>
       data.extensionJobs.some(
@@ -263,7 +287,10 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           cache: "no-store",
         });
         if (!res.ok) return;
-        const body = (await res.json()) as { sig?: string };
+        const body = (await res.json()) as {
+          sig?: string;
+          activeCount?: number;
+        };
         if (typeof body.sig !== "string") return;
         if (lastSig === null) {
           lastSig = body.sig;
@@ -271,7 +298,11 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
         }
         if (body.sig !== lastSig) {
           lastSig = body.sig;
-          await refreshInventory();
+          if ((body.activeCount ?? 0) > 0) {
+            await refreshExtensionJobsOnly();
+          } else {
+            await refreshInventory();
+          }
         }
       } catch {
         // ignore transient network glitches
@@ -281,12 +312,12 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
     void checkSummary();
     const timer = window.setInterval(() => {
       void checkSummary();
-    }, 20_000);
+    }, 30_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [hasInFlightExtensionJobs, refreshInventory]);
+  }, [hasInFlightExtensionJobs, refreshInventory, refreshExtensionJobsOnly]);
 
   const handleSyncEbay = useCallback(async () => {
     setIsSyncingEbay(true);
@@ -1697,7 +1728,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
                 );
                 return;
               }
-              await refreshInventory();
+              await refreshExtensionJobsOnly();
               const q = result.queuedCount ?? 0;
               const skQueued = result.skippedAlreadyQueued ?? 0;
               const skNoId = result.skippedAlreadyListed ?? 0;

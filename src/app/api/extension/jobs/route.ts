@@ -401,6 +401,24 @@ export async function POST(request: Request) {
           ? rawSpecSize.trim() || null
           : null;
 
+      const slimSpecs: Record<string, unknown> = {};
+      for (const key of [
+        "Size",
+        "size",
+        "US Shoe Size",
+        "Shoe Size",
+        "Waist Size",
+        "Inseam",
+        "Department",
+        "Size Type",
+        "Color",
+        "Brand",
+      ]) {
+        if (specsObj[key] !== undefined && specsObj[key] !== null) {
+          slimSpecs[key] = specsObj[key];
+        }
+      }
+
       const jobPayload = {
         operation: "fix_mercari_shipping",
         sku: String(itemRes.data.sku || ""),
@@ -411,7 +429,7 @@ export async function POST(request: Request) {
         weightOz: itemRes.data.weight_oz ?? null,
         size: derivedSize,
         brand: itemRes.data.brand ?? null,
-        itemSpecifics: itemRes.data.item_specifics ?? null,
+        itemSpecifics: Object.keys(slimSpecs).length > 0 ? slimSpecs : null,
       };
 
       const { data: created, error: insErr } = await supabase

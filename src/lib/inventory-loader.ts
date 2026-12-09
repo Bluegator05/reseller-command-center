@@ -55,7 +55,7 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
       };
 
       const INVENTORY_ITEM_DASHBOARD_COLS =
-        "id, sku, title, description_plain, condition, brand, category_hint, cogs, prep_cost, target_price, floor_price, bin_location, source_location, source_type, payment_method, receipt_ref, tax_category, notes, weight_oz, length_in, width_in, height_in, item_specifics, image_urls, status, acquired_at, created_at, updated_at";
+        "id, sku, title, condition, brand, category_hint, cogs, prep_cost, target_price, floor_price, bin_location, source_location, source_type, payment_method, receipt_ref, tax_category, notes, weight_oz, length_in, width_in, height_in, item_specifics, image_urls, status, acquired_at, created_at, updated_at";
 
       const fetchAllActiveListings = async (): Promise<JoinedListingRecord[]> => {
         // 1. Fetch lightweight marketplace_listings rows WITHOUT duplicating inventory_items(*) per channel
@@ -77,7 +77,7 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
           if (rows.length < pageSize) break;
         }
 
-        // 2. Fetch each unique inventory_item ONCE (omitting bulky description_html never used in dashboard UI)
+        // 2. Fetch each unique inventory_item ONCE (omitting bulky description_html & description_plain never used in dashboard UI)
         const uniqueItemIds = Array.from(
           new Set(
             listings
@@ -95,10 +95,16 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
               .select(INVENTORY_ITEM_DASHBOARD_COLS)
               .in("id", chunk);
             if (error) throw error;
-            return (data ?? []) as Array<Omit<InventoryItem, "description_html">>;
+            return (data ?? []) as Array<
+              Omit<InventoryItem, "description_html" | "description_plain">
+            >;
           });
           for (const it of items) {
-            itemById.set(it.id, { ...it, description_html: null });
+            itemById.set(it.id, {
+              ...it,
+              description_html: null,
+              description_plain: null,
+            });
           }
         }
 
@@ -147,7 +153,9 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
         supabase.from("marketplace_accounts").select("*"),
         supabase
           .from("channel_jobs")
-          .select("*, inventory_items(sku, title)")
+          .select(
+            "id, item_id, listing_id, marketplace, action, execution_mode, status, attempts, error_message, created_at, started_at, completed_at, inventory_items(sku, title)"
+          )
           .order("created_at", { ascending: false })
           .limit(20),
         supabase
