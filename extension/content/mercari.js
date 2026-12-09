@@ -392,15 +392,20 @@
     const findDeliveryScope = () => {
       // 1. Check any open Delivery / Shipping modal or drawer first (NEVER match "My addresses"!)
       const modalCandidates = Array.from(
-        document.querySelectorAll('[role="dialog"], [aria-modal="true"], div')
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"], [data-testid="EditShippingClassModal"], div')
       ).filter((d) => {
         if (!isVisibleEl(d)) return false;
         if (containsNonDeliveryFormField(d)) return false;
         if (isAddressModalEl(d)) return false;
         const r = d.getBoundingClientRect();
         if (r.width < 220 || r.height < 160 || r.height > window.innerHeight + 40) return false;
+        const isEditModalTid =
+          d.getAttribute("data-testid") === "EditShippingClassModal" ||
+          Boolean(d.querySelector?.('[data-testid="EditShippingClassModal"]'));
         const isRoleDialog =
-          d.getAttribute("role") === "dialog" || d.getAttribute("aria-modal") === "true";
+          d.getAttribute("role") === "dialog" ||
+          d.getAttribute("aria-modal") === "true" ||
+          isEditModalTid;
         if (!isRoleDialog) {
           const cs = window.getComputedStyle(d);
           if (cs.position !== "fixed") return false;
@@ -408,8 +413,11 @@
           if (!Number.isFinite(z) || z < 20) return false;
         }
         const txt = (d.innerText || "").replace(/\s+/g, " ");
-        return /offer buyers free shipping|prepaid label|ship on your own|shipping method|delivery method|select (?:a )?(?:shipping|carrier|delivery)|choose (?:a )?(?:shipping|carrier|delivery)|package weight|usps ground|ups ground|fedex ground/i.test(
-          txt
+        return (
+          isEditModalTid ||
+          /how heavy will the package be|fit in a shoebox|check out all our shipping rates|offer buyers free shipping|prepaid label|ship on your own|shipping method|delivery method|select (?:a )?(?:shipping|carrier|delivery)|choose (?:a )?(?:shipping|carrier|delivery)|package weight|usps ground|ups ground|fedex ground/i.test(
+            txt
+          )
         );
       });
       if (modalCandidates.length > 0) {
@@ -2957,17 +2965,7 @@
             debugLog.push(`Size: snapshotted initial "${initialPageSize}"`);
           }
 
-          // Unlock SelectShipping when Mercari edit page clears/deprecates Category or hasn't hydrated yet
-          const getEditSelectShipping = () => document.querySelector('[data-testid="SelectShipping"]');
-          const isEditSelectShippingLocked = () => {
-            const el = getEditSelectShipping();
-            if (!el) return false;
-            const txt = `${el.value || ""} ${el.getAttribute("placeholder") || ""} ${el.textContent || ""}`
-              .replace(/\s+/g, " ")
-              .trim();
-            return /add title and category/i.test(txt) || Boolean(el.disabled);
-          };
-
+          // Unlock SelectShipping ONLY when Mercari actually disabled it or cleared Category
           const getEditCategoryText = () => {
             const direct = document.querySelector(
               '[data-testid="CategoryDropdown"], select[data-testid="CategoryId"], div[data-testid="Category"], input[data-testid="Category"], button[aria-label*="Category" i], input[placeholder*="category" i]'
@@ -2997,6 +2995,22 @@
               }
             }
             return "";
+          };
+
+          const getEditSelectShipping = () => document.querySelector('[data-testid="SelectShipping"]');
+          const isEditSelectShippingLocked = () => {
+            // Never treat as locked if Shipping weight/carrier modal is already open
+            if (/how heavy will the package be|fit in a shoebox/i.test(document.body?.innerText || "")) {
+              return false;
+            }
+            const el = getEditSelectShipping();
+            if (!el) return false;
+            if (el.disabled || el.getAttribute("aria-disabled") === "true") return true;
+            // Mercari sometimes keeps "Add title and category..." as placeholder even when clickable — only treat as locked if Category is actually blank
+            const txt = `${el.value || ""} ${el.getAttribute("placeholder") || ""} ${el.textContent || ""}`
+              .replace(/\s+/g, " ")
+              .trim();
+            return /add title and category/i.test(txt) && !getEditCategoryText();
           };
 
           const finishEditCategoryModal = async () => {
@@ -3493,7 +3507,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.54 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.55 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
