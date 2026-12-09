@@ -337,7 +337,7 @@ export async function POST(request: Request) {
       const [itemRes, mcListingRes, existingJobRes] = await Promise.all([
         supabase
           .from("inventory_items")
-          .select("id, sku, title, weight_oz, brand, item_specifics")
+          .select("id, sku, title, weight_oz, brand, category_hint, item_specifics")
           .eq("id", itemId)
           .maybeSingle(),
         supabase
@@ -429,6 +429,7 @@ export async function POST(request: Request) {
         weightOz: itemRes.data.weight_oz ?? null,
         size: derivedSize,
         brand: itemRes.data.brand ?? null,
+        categoryHint: itemRes.data.category_hint ?? null,
         itemSpecifics: Object.keys(slimSpecs).length > 0 ? slimSpecs : null,
       };
 

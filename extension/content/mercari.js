@@ -1898,67 +1898,104 @@
    * Selects Mercari's Size dropdown ("Select size") when required by the category
    * (Shoes, Clothing, Kids, etc.). Strictly avoids clicking "Use a listing template".
    */
+  function findMercariSizeControl() {
+    const direct = document.querySelector(
+      '[data-testid="SizeDropdown"], select[data-testid="Size"], select[name="size"], input[data-testid="Size"], input[placeholder*="Select size" i], button[aria-label*="Size" i], [data-testid="Size"]'
+    );
+    if (direct && !/template/i.test(direct.textContent || direct.value || "")) {
+      const r = direct.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        // If direct is a wrapper DIV containing an actual <select> or <input>, return the inner interactive control
+        if (direct.tagName === "DIV") {
+          const inner = direct.querySelector('select, input, button, [role="combobox"], [role="button"]');
+          if (inner) return inner;
+        }
+        return direct;
+      }
+    }
+
+    // Find the exact "Size" field label and look inside its immediate field container
+    const sizeLabel = Array.from(
+      document.querySelectorAll("label, p, span, div, h3, h4")
+    ).find((el) => {
+      if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return false;
+      return /^size$/i.test((el.textContent || "").trim());
+    });
+    if (sizeLabel) {
+      let box = sizeLabel.parentElement;
+      for (let d = 0; d < 4 && box; d++) {
+        const ctrl = Array.from(
+          box.querySelectorAll('select, input, button, [role="button"], [role="combobox"], div[tabindex]')
+        ).find((c) => {
+          if (c === sizeLabel || c.contains(sizeLabel) || c.closest("#rcc-companion-hud")) return false;
+          const r = c.getBoundingClientRect();
+          if (r.width < 90 || r.height < 26 || r.height > 84) return false;
+          const t = (c.value || c.textContent || c.getAttribute("placeholder") || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (/template/i.test(t)) return false;
+          return (
+            /^select(?:\s+a)?\s+size$/i.test(t) ||
+            c.tagName === "SELECT" ||
+            c.tagName === "INPUT" ||
+            (t.length > 0 && t.length < 40)
+          );
+        });
+        if (ctrl) return ctrl;
+        box = box.parentElement;
+      }
+    }
+
+    // Fallback: visible control whose exact text or placeholder is "Select size"
+    return (
+      Array.from(
+        document.querySelectorAll('input, button, [role="button"], [role="combobox"], div')
+      ).find((el) => {
+        if (el.closest("#rcc-companion-hud") || el.children.length > 3) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 110 || r.height < 26 || r.height > 84) return false;
+        const txt = (el.value || el.getAttribute("placeholder") || el.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        return /^select(?:\s+a)?\s+size$/i.test(txt);
+      }) || null
+    );
+  }
+
+  function readCurrentMercariSizeText() {
+    const ctrl = findMercariSizeControl();
+    if (!ctrl) return "";
+    let txt = "";
+    if (ctrl.tagName === "SELECT") {
+      const opt = ctrl.options?.[ctrl.selectedIndex];
+      txt = (opt?.textContent || ctrl.value || "").replace(/\s+/g, " ").trim();
+    } else if (ctrl.tagName === "INPUT") {
+      txt = String(ctrl.value || "").replace(/\s+/g, " ").trim();
+    } else {
+      txt = (ctrl.textContent || "").replace(/\s+/g, " ").trim();
+    }
+    if (
+      !txt ||
+      /^(?:select(?:\s+a)?\s+size|choose(?:\s+a)?\s+size|size)$/i.test(txt) ||
+      /can\s*not\s+be\s+empty/i.test(txt)
+    ) {
+      return "";
+    }
+    return txt;
+  }
+
   async function selectMercariSize(rawSize, titleText, itemSpecifics, helpers, debugLog) {
     const { sleep, selectNativeOption } = helpers;
 
-    const findSizeControl = () => {
-      const direct = document.querySelector(
-        '[data-testid="SizeDropdown"], select[data-testid="Size"], select[name="size"], button[aria-label*="Size" i], [data-testid="Size"]'
-      );
-      if (direct && !/template/i.test(direct.textContent || "")) {
-        const r = direct.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) return direct;
-      }
-
-      // Find the exact "Size" field label and look inside its immediate field container
-      const sizeLabel = Array.from(
-        document.querySelectorAll("label, p, span, div, h3, h4")
-      ).find((el) => {
-        if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return false;
-        return /^size$/i.test((el.textContent || "").trim());
-      });
-      if (sizeLabel) {
-        let box = sizeLabel.parentElement;
-        for (let d = 0; d < 3 && box; d++) {
-          const ctrl = Array.from(
-            box.querySelectorAll('select, button, input, [role="button"], [role="combobox"], div[tabindex]')
-          ).find((c) => {
-            if (c === sizeLabel || c.contains(sizeLabel) || c.closest("#rcc-companion-hud")) return false;
-            const r = c.getBoundingClientRect();
-            if (r.width < 100 || r.height < 28 || r.height > 80) return false;
-            const t = (c.textContent || c.value || "").replace(/\s+/g, " ").trim();
-            if (/template/i.test(t)) return false;
-            return /^select size$/i.test(t) || c.tagName === "SELECT" || (t.length > 0 && t.length < 40);
-          });
-          if (ctrl) return ctrl;
-          box = box.parentElement;
-        }
-      }
-
-      // Fallback: visible control whose exact text is "Select size"
-      return (
-        Array.from(document.querySelectorAll('button, [role="button"], [role="combobox"], div')).find((el) => {
-          if (el.closest("#rcc-companion-hud") || el.children.length > 3) return false;
-          const r = el.getBoundingClientRect();
-          if (r.width < 120 || r.height < 28 || r.height > 80) return false;
-          return /^select size$/i.test((el.textContent || "").replace(/\s+/g, " ").trim());
-        }) || null
-      );
-    };
-
-    const ctrl = findSizeControl();
+    const ctrl = findMercariSizeControl();
     if (!ctrl) {
       return true; // Size field not shown for this category
     }
 
-    const currentTxt = (ctrl.value || ctrl.textContent || "").replace(/\s+/g, " ").trim();
-    const isEmptySizeText =
-      !currentTxt ||
-      /^(?:select(?:\s+a)?\s+size|choose(?:\s+a)?\s+size|size)$/i.test(currentTxt) ||
-      /can\s*not\s+be\s+empty/i.test(currentTxt);
-    if (!isEmptySizeText) {
+    const currentTxt = readCurrentMercariSizeText();
+    if (currentTxt) {
       debugLog.push(`Size: already "${currentTxt}"`);
       return true;
     }
@@ -2914,6 +2951,231 @@
             return;
           }
 
+          // Snapshot existing Size BEFORE touching Category or Shipping (Mercari wipes Size on edit!)
+          const initialPageSize = readCurrentMercariSizeText();
+          if (initialPageSize) {
+            debugLog.push(`Size: snapshotted initial "${initialPageSize}"`);
+          }
+
+          // Unlock SelectShipping when Mercari edit page clears/deprecates Category or hasn't hydrated yet
+          const getEditSelectShipping = () => document.querySelector('[data-testid="SelectShipping"]');
+          const isEditSelectShippingLocked = () => {
+            const el = getEditSelectShipping();
+            if (!el) return false;
+            const txt = `${el.value || ""} ${el.getAttribute("placeholder") || ""} ${el.textContent || ""}`
+              .replace(/\s+/g, " ")
+              .trim();
+            return /add title and category/i.test(txt) || Boolean(el.disabled);
+          };
+
+          const getEditCategoryText = () => {
+            const direct = document.querySelector(
+              '[data-testid="CategoryDropdown"], select[data-testid="CategoryId"], div[data-testid="Category"], input[data-testid="Category"], button[aria-label*="Category" i], input[placeholder*="category" i]'
+            );
+            if (direct) {
+              const t = (direct.value || direct.textContent || "").replace(/\s+/g, " ").trim();
+              if (t && !/^select(?:\s+a)?\s+category$/i.test(t) && !/^category$/i.test(t)) return t;
+            }
+            const catLabel = Array.from(document.querySelectorAll("label, p, span, div, h3, h4")).find((el) => {
+              if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
+              return /^category$/i.test((el.textContent || "").trim());
+            });
+            if (catLabel) {
+              let box = catLabel.parentElement;
+              for (let d = 0; d < 3 && box; d++) {
+                const ctrl = Array.from(
+                  box.querySelectorAll('button, input, [role="button"], [role="combobox"], div')
+                ).find((c) => {
+                  if (c === catLabel || c.contains(catLabel) || c.closest("#rcc-companion-hud")) return false;
+                  const r = c.getBoundingClientRect();
+                  if (r.width < 120 || r.height < 26 || r.height > 76) return false;
+                  const t = (c.value || c.textContent || "").replace(/\s+/g, " ").trim();
+                  return t.includes(">") && t.length < 140;
+                });
+                if (ctrl) return (ctrl.value || ctrl.textContent || "").replace(/\s+/g, " ").trim();
+                box = box.parentElement;
+              }
+            }
+            return "";
+          };
+
+          const finishEditCategoryModal = async () => {
+            for (let guard = 0; guard < 4; guard++) {
+              const modalHeader = Array.from(document.querySelectorAll("h1, h2, h3, h4, div, p, span")).find((el) => {
+                if (el.closest("#rcc-companion-hud") || el.children.length > 0) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) return false;
+                return /^category$/i.test((el.textContent || "").trim()) && r.left > 200;
+              });
+              if (!modalHeader) break;
+              let modal = modalHeader.parentElement;
+              for (let up = 0; up < 5 && modal && modal.getBoundingClientRect().height < 260; up++) {
+                modal = modal.parentElement;
+              }
+              if (!modal) break;
+              const rows = Array.from(
+                modal.querySelectorAll('button, li, [role="option"], [role="button"], div')
+              ).filter((el) => {
+                if (el.closest("#rcc-companion-hud") || el.children.length > 3) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < 100 || r.height < 24 || r.height > 72) return false;
+                const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+                return t.length > 0 && t.length < 60 && !/^category$/i.test(t) && !/^back$/i.test(t);
+              });
+              const fallbackRow =
+                rows.find((el) => {
+                  const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+                  return /^other$/i.test(t) || /^all\s+[a-z]/i.test(t);
+                }) || rows[rows.length - 1];
+              if (fallbackRow) {
+                fallbackRow.click();
+                debugLog.push(`CategoryCheck: finished modal via "${(fallbackRow.textContent || "").trim()}"`);
+                await sleep(500);
+              } else {
+                const closeBtn = modal.querySelector('button[aria-label*="close" i], button');
+                if (closeBtn) closeBtn.click();
+                await sleep(400);
+                break;
+              }
+            }
+          };
+
+          const ensureMercariTitleAndCategoryReady = async () => {
+            if (!isEditSelectShippingLocked()) return true;
+
+            // 1. Wait up to 2.5s in case Mercari is still hydrating Category/Title from its API
+            for (let i = 0; i < 5; i++) {
+              await sleep(500);
+              if (!isEditSelectShippingLocked()) {
+                debugLog.push("CategoryCheck: SelectShipping unlocked after hydration wait");
+                return true;
+              }
+            }
+
+            // 2. Verify Title is populated (fill if blank; nudge input event to wake suggested categories)
+            const titleEl = document.querySelector('input[data-testid="Title"], input[name="name"]');
+            const currentTitle = (titleEl?.value || "").trim();
+            if (titleEl && !currentTitle && payload.mappedTitle) {
+              setNativeValue(titleEl, String(payload.mappedTitle).slice(0, 80));
+              debugLog.push("CategoryCheck: restored empty Title");
+              await sleep(600);
+            } else if (titleEl && currentTitle) {
+              titleEl.dispatchEvent(new Event("input", { bubbles: true }));
+              await sleep(500);
+            }
+
+            if (!isEditSelectShippingLocked()) {
+              debugLog.push("CategoryCheck: SelectShipping unlocked after Title refresh");
+              return true;
+            }
+
+            const existingCat = getEditCategoryText();
+            debugLog.push(
+              `CategoryCheck: SelectShipping locked (titleLen=${(titleEl?.value || "").trim().length}, cat="${existingCat.slice(0, 50)}")`
+            );
+
+            // 3. Click a Mercari suggested category chip (e.g. "Men > Shoes > Boots") if shown
+            const suggestedChip = Array.from(
+              document.querySelectorAll('button, [role="button"], [role="option"], li, div')
+            ).find((el) => {
+              if (el.closest("#rcc-companion-hud") || el.children.length > 3) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width < 90 || r.height < 22 || r.height > 72) return false;
+              const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+              if (t.length < 6 || t.length > 120) return false;
+              if (/shipping|delivery|prepaid|template/i.test(t)) return false;
+              if (existingCat && t === existingCat) return false;
+              return /[a-z0-9]\s*(?:>|›)\s*[a-z0-9]/i.test(t);
+            });
+            if (suggestedChip) {
+              suggestedChip.scrollIntoView({ block: "center" });
+              await sleep(150);
+              suggestedChip.click();
+              debugLog.push(
+                `CategoryCheck: clicked suggested chip "${(suggestedChip.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60)}"`
+              );
+              await sleep(900);
+              if (!isEditSelectShippingLocked()) return true;
+            }
+
+            // 4. Open Category dropdown and select matching department/levels (fallback "Other")
+            const liveTitleStr = `${titleEl?.value || ""} ${payload.mappedTitle || ""} ${payload.categoryHint || ""}`.toLowerCase();
+            const hintParts = String(payload.categoryHint || "")
+              .split(/\s*(?:>|›|\/)\s*/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+
+            const inferredTop = [];
+            if (/\b(women|woman|womens|ladies|bra|dress|blouse|skirt|heels|handbag|purse)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Women");
+            }
+            if (/\b(men|mens|man's|necktie|boxers)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Men");
+            }
+            if (/\b(kids|kid|youth|toddler|baby|infant|boys|girls|onesie)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Kids");
+            }
+            if (/\b(perfume|parfum|cologne|makeup|skincare|cosmetic|beauty|fragrance|shampoo|lotion)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Beauty");
+            }
+            if (/\b(electronics|camera|gps|garmin|console|nintendo|playstation|xbox|audio|headphone|speaker|laptop|tablet|phone|router|tv|dvd|vcr|remote)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Electronics");
+            }
+            if (/\b(toy|plush|lego|doll|action figure|funko|pokemon|collectible|board game|puzzle|barbie)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Toys & collectibles");
+            }
+            if (/\b(home|kitchen|mug|cup|glass|bowl|plate|decor|bedding|blanket|towel|candle|lamp|vase|pillow|cookware)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Home");
+            }
+            if (/\b(sport|golf|baseball|basketball|football|camping|hiking|fishing|bike|cycling|fitness|gym|outdoor)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Sports & outdoors");
+            }
+            if (/\b(book|novel|comic|magazine|textbook)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Books");
+            }
+            if (/\b(vintage|antique)\b/i.test(liveTitleStr)) {
+              inferredTop.push("Vintage & collectibles");
+            }
+
+            const topLevelCandidates = Array.from(new Set([...hintParts.slice(0, 2), ...inferredTop, "Other"]));
+            const catSequence = [topLevelCandidates];
+            if (hintParts.length > 1) {
+              for (const seg of hintParts.slice(1, 3)) {
+                catSequence.push([seg, "Other"]);
+              }
+            } else {
+              catSequence.push(["Other"]);
+            }
+
+            await selectDropdownSequence(
+              [
+                '[data-testid="CategoryDropdown"]',
+                'select[data-testid="CategoryId"]',
+                'button[aria-label*="Category" i]',
+                'div[data-testid="Category"]',
+                'input[data-testid="Category"]',
+                'input[placeholder*="category" i]',
+              ],
+              catSequence,
+              [/^select(?:\s+a)?\s+category/i],
+              debugLog
+            );
+            await sleep(450);
+            await finishEditCategoryModal();
+
+            for (let w = 0; w < 5; w++) {
+              await sleep(500);
+              if (!isEditSelectShippingLocked()) {
+                debugLog.push(`CategoryCheck: unlocked SelectShipping (cat="${getEditCategoryText().slice(0, 60)}")`);
+                return true;
+              }
+            }
+            debugLog.push(`CategoryCheck: SelectShipping still locked (cat="${getEditCategoryText().slice(0, 60)}")`);
+            return !isEditSelectShippingLocked();
+          };
+
+          await ensureMercariTitleAndCategoryReady();
+
           let shippingVerified = await ensureMercariShippingSelected(
             payload,
             mercariHelpers,
@@ -2921,6 +3183,7 @@
             false
           );
           if (!shippingVerified) {
+            await ensureMercariTitleAndCategoryReady();
             shippingVerified = await ensureMercariShippingSelected(
               payload,
               mercariHelpers,
@@ -2931,6 +3194,52 @@
 
           await disableMercariSmartPricing(sleep, debugLog);
           await dismissMercariTemplatesModal(sleep, debugLog);
+
+          // Mercari automatically resets Size whenever a listing is edited — proactively restore/fill Size BEFORE clicking Update!
+          const sizeCtrlBeforeUpdate = findMercariSizeControl();
+          if (sizeCtrlBeforeUpdate) {
+            const currentSizeNow = readCurrentMercariSizeText();
+            if (!currentSizeNow) {
+              const liveTitleForSize =
+                document.querySelector('input[data-testid="Title"], input[name="name"]')?.value ||
+                payload.mappedTitle ||
+                "";
+              const preferredSize = initialPageSize || payload.size || "";
+              debugLog.push(
+                `Size: blank before Update — restoring "${preferredSize || "(from title/specifics)"}"`
+              );
+              let restoredSize = await selectMercariSize(
+                preferredSize,
+                liveTitleForSize,
+                payload.itemSpecifics || {},
+                mercariHelpers,
+                debugLog
+              );
+              if (!restoredSize && initialPageSize && payload.size && initialPageSize !== payload.size) {
+                restoredSize = await selectMercariSize(
+                  payload.size,
+                  liveTitleForSize,
+                  payload.itemSpecifics || {},
+                  mercariHelpers,
+                  debugLog
+                );
+              }
+              if (!restoredSize) {
+                restoredSize = await selectMercariSize(
+                  "One Size",
+                  liveTitleForSize,
+                  payload.itemSpecifics || {},
+                  mercariHelpers,
+                  debugLog
+                );
+              }
+              if (restoredSize) {
+                await sleep(400);
+              }
+            } else {
+              debugLog.push(`Size: verified "${currentSizeNow}" before Update`);
+            }
+          }
 
           const isEnabledBtn = (b) =>
             Boolean(b) &&
@@ -3034,7 +3343,7 @@
                       payload.mappedTitle ||
                       "";
                     const pickedSize = await selectMercariSize(
-                      payload.size || "",
+                      initialPageSize || payload.size || "",
                       liveTitle,
                       payload.itemSpecifics || {},
                       mercariHelpers,
@@ -3184,7 +3493,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.53 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.54 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
