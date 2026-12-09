@@ -337,7 +337,7 @@ export async function POST(request: Request) {
       const [itemRes, mcListingRes, existingJobRes] = await Promise.all([
         supabase
           .from("inventory_items")
-          .select("id, sku, title, weight_oz, size, brand, item_specifics")
+          .select("id, sku, title, weight_oz, brand, item_specifics")
           .eq("id", itemId)
           .maybeSingle(),
         supabase
@@ -358,6 +358,12 @@ export async function POST(request: Request) {
           .maybeSingle(),
       ]);
 
+      if (itemRes.error) {
+        console.error(
+          "[/api/extension/jobs] fix_mercari_shipping item lookup error:",
+          itemRes.error.message
+        );
+      }
       if (!itemRes.data || !mcListingRes.data) {
         skippedAlreadyListed += 1;
         continue;
@@ -377,6 +383,24 @@ export async function POST(request: Request) {
         continue;
       }
 
+      const specsObj =
+        itemRes.data.item_specifics &&
+        typeof itemRes.data.item_specifics === "object"
+          ? (itemRes.data.item_specifics as Record<string, unknown>)
+          : {};
+      const rawSpecSize =
+        specsObj["Size"] ??
+        specsObj["size"] ??
+        specsObj["US Shoe Size"] ??
+        specsObj["Shoe Size"] ??
+        specsObj["Waist Size"] ??
+        null;
+      const derivedSize = Array.isArray(rawSpecSize)
+        ? String(rawSpecSize[0] || "").trim() || null
+        : typeof rawSpecSize === "string"
+          ? rawSpecSize.trim() || null
+          : null;
+
       const jobPayload = {
         operation: "fix_mercari_shipping",
         sku: String(itemRes.data.sku || ""),
@@ -385,7 +409,7 @@ export async function POST(request: Request) {
         externalUrl: extUrl || `https://www.mercari.com/us/item/${extId}/`,
         suggestedPrice: Number(mcListingRes.data.listed_price || 0) || 0,
         weightOz: itemRes.data.weight_oz ?? null,
-        size: itemRes.data.size ?? null,
+        size: derivedSize,
         brand: itemRes.data.brand ?? null,
         itemSpecifics: itemRes.data.item_specifics ?? null,
       };
@@ -405,7 +429,12 @@ export async function POST(request: Request) {
         .select("*")
         .single();
 
-      if (!insErr && created) {
+      if (insErr) {
+        console.error(
+          "[/api/extension/jobs] fix_mercari_shipping insert error:",
+          insErr.message
+        );
+      } else if (created) {
         queuedJobs.push({
           ...(created as ChannelJob),
           item_sku: String(itemRes.data.sku || ""),
