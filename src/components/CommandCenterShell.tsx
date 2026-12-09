@@ -1699,14 +1699,22 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               }
               await refreshInventory();
               const q = result.queuedCount ?? 0;
+              const skQueued = result.skippedAlreadyQueued ?? 0;
+              const skNoId = result.skippedAlreadyListed ?? 0;
+              const skipParts = [
+                skQueued > 0 ? `${skQueued} already queued` : null,
+                skNoId > 0 ? `${skNoId} missing live Mercari ID` : null,
+              ].filter(Boolean);
               pushToast(
                 q > 0 ? "success" : "info",
                 q > 0
                   ? `Queued ${q} Mercari Prepaid Label Fix${q === 1 ? "" : "es"}`
                   : "No New Mercari Fix Jobs Queued",
                 q > 0
-                  ? "Chrome Extension will open each Mercari edit page, switch to Prepaid label + Buyer pays, and click Update."
-                  : "Selected items were either already queued or missing a direct Mercari listing ID."
+                  ? `Chrome Extension will open each Mercari edit page, switch to Prepaid label + Buyer pays, and click Update.${skipParts.length > 0 ? ` (Skipped: ${skipParts.join(", ")})` : ""}`
+                  : skipParts.length > 0
+                    ? `Skipped: ${skipParts.join(", ")}. Run Sync Mercari Listings in the Chrome Extension to link any unlinked listings.`
+                    : "Selected items were either already queued or missing a direct Mercari listing ID."
               );
             }}
             onSetMercariShippingStatus={async ({ itemId, status }) => {

@@ -1222,12 +1222,35 @@ export function StaleRadarTable({
 
         {/* Mercari Prepaid Label Audit Tracker Banner */}
         {activeFilter === "mercari_shipping" && (() => {
-          const batchCandidates = filteredItems
-            .filter(
-              (r) =>
-                r.mercari_shipping_status !== "prepaid_verified" &&
-                !mercariFixJobByItemId.has(r.item_id)
-            )
+          const isRealMercariListing = (r: StaleRadarRow) => {
+            const mc = r.cross_listings.find(
+              (c) => c.marketplace === "mercari" && c.status === "active"
+            );
+            if (!mc) return false;
+            const extId = String(mc.external_listing_id || "").trim();
+            const extUrl = String(mc.external_url || "").trim();
+            return (
+              /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extId) ||
+              /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extUrl)
+            );
+          };
+
+          const allUnfixed = filteredItems.filter(
+            (r) =>
+              r.mercari_shipping_status !== "prepaid_verified" &&
+              !mercariFixJobByItemId.has(r.item_id)
+          );
+          const fixableUnfixed = allUnfixed
+            .filter(isRealMercariListing)
+            .sort((a, b) => {
+              // Prioritize confirmed Free / Ship-on-Own items before Unchecked items
+              const aPrio = a.mercari_shipping_status === "free_or_own" ? 0 : 1;
+              const bPrio = b.mercari_shipping_status === "free_or_own" ? 0 : 1;
+              return aPrio - bPrio;
+            });
+          const missingMercariIdCount =
+            allUnfixed.length - fixableUnfixed.length;
+          const batchCandidates = fixableUnfixed
             .slice(0, 15)
             .map((r) => r.item_id);
           const pct =
@@ -1252,6 +1275,14 @@ export function StaleRadarTable({
                   {metrics.mercariUncheckedCount > 0 && (
                     <span className="px-2 py-0.5 rounded bg-white text-[#4338CA] border border-[#C7D2FE] font-mono">
                       {metrics.mercariUncheckedCount} not yet audited
+                    </span>
+                  )}
+                  {missingMercariIdCount > 0 && (
+                    <span
+                      className="px-2 py-0.5 rounded bg-[#FFFBEB] text-[#92400E] border border-[#FDE68A] font-mono"
+                      title="These rows are Mercari drafts or missing a live Mercari item ID — run Sync Mercari Listings in the Chrome Extension to link them"
+                    >
+                      {missingMercariIdCount} missing live Mercari ID
                     </span>
                   )}
                 </div>

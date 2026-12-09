@@ -376,8 +376,8 @@ export async function POST(request: Request) {
       const extId = String(mcListingRes.data.external_listing_id || "").trim();
       const extUrl = String(mcListingRes.data.external_url || "").trim();
       const hasRealMercariId =
-        /(?:^|[^a-z0-9])m\d{9,13}(?:$|[^a-z0-9])/i.test(extId) ||
-        /(?:^|[^a-z0-9])m\d{9,13}(?:$|[^a-z0-9])/i.test(extUrl);
+        /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extId) ||
+        /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extUrl);
       if (!hasRealMercariId) {
         skippedAlreadyListed += 1;
         continue;
