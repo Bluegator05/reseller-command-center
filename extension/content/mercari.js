@@ -2926,21 +2926,64 @@
             tone: "info",
           });
 
-          // Wait for /sell/edit/ form to finish rendering
-          await waitForSelector(
-            [
-              'input[data-testid="Title"]',
-              'input[data-testid="Price"]',
-              'button[data-testid="UpdateButton"]',
-              'input[name="price"]',
-            ],
-            8000
-          );
-          await sleep(1200);
+          // Wait up to 25s for Mercari's /sell/edit/ SPA to finish hydrating (early exit on 404 or login wall)
+          let editFormReady = false;
+          let hit404 = false;
+          let hitLogin = false;
+          const loadStart = Date.now();
+          for (let waitTick = 0; waitTick < 50; waitTick++) {
+            const hasForm = Boolean(
+              document.querySelector(
+                'input[data-testid="Title"], input[data-testid="Price"], [data-testid="SelectShipping"], button[data-testid="UpdateButton"], button[data-testid="ListButton"], input[name="price"]'
+              )
+            );
+            if (hasForm) {
+              editFormReady = true;
+              break;
+            }
+            const txtNow = (document.body?.innerText || "").toLowerCase();
+            if (
+              /sign in to mercari|log in to mercari/i.test(txtNow) ||
+              window.location.pathname.includes("/login")
+            ) {
+              hitLogin = true;
+              break;
+            }
+            if (/404 error|sorry this page couldn.?t be found/i.test(txtNow)) {
+              hit404 = true;
+              break;
+            }
+            if (waitTick === 10) {
+              showRccHud({
+                title: `${isAutoPilot ? "Auto-Pilot · " : ""}Mercari Prepaid Fix (${payload.sku || "SKU"})`,
+                message: "Waiting for Mercari edit page to finish loading...",
+                tone: "info",
+              });
+            }
+            await sleep(500);
+          }
+
+          if (editFormReady) {
+            debugLog.push(`EditForm: hydrated in ${Math.round((Date.now() - loadStart) / 100) / 10}s`);
+            // Wait up to 6s more for Delivery/Shipping section to render inside the edit form
+            for (let shipWait = 0; shipWait < 12; shipWait++) {
+              const hasShipDom =
+                Boolean(document.querySelector('[data-testid="SelectShipping"], [data-testid*="Shipping" i], [data-testid*="Delivery" i]')) ||
+                /shipping method|prepaid label|ship on your own|offer buyers free shipping/i.test(
+                  document.body?.innerText || ""
+                );
+              if (hasShipDom) break;
+              await sleep(500);
+            }
+            await sleep(800);
+          } else {
+            debugLog.push(`EditForm: not ready after ${Math.round((Date.now() - loadStart) / 100) / 10}s (404=${hit404}, login=${hitLogin})`);
+          }
           await dismissMercariTemplatesModal(sleep, debugLog);
 
           const bodyLower = (document.body?.innerText || "").toLowerCase();
           if (
+            hitLogin ||
             /sign in to mercari|log in to mercari/i.test(bodyLower) ||
             window.location.pathname.includes("/login")
           ) {
@@ -2956,6 +2999,24 @@
               tone: "error",
             });
             sendResponse({ ok: false, error: "Mercari login required" });
+            return;
+          }
+
+          if (hit404 || /404 error|sorry this page couldn.?t be found/i.test(bodyLower)) {
+            const msg404 =
+              "Mercari returned 404 Not Found for this listing ID — it may have been deleted or relisted under a new Mercari ID.";
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "needs_user_confirm",
+              extra: { errorMessage: msg404 },
+            });
+            showRccHud({
+              title: `Mercari 404 (${payload.sku || "SKU"})`,
+              message: msg404,
+              tone: "error",
+            });
+            sendResponse({ ok: false, error: msg404 });
             return;
           }
 
@@ -3507,7 +3568,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.55 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.56 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
