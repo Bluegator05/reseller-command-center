@@ -887,35 +887,142 @@
       return;
     }
 
-    // If on the public product page (/products/<slug>), click Edit or navigate to /products/edit/<slug>/
-    const slug = extractDepopSlugFromUrl(window.location.href);
-    if (slug && !window.location.pathname.includes("/edit/")) {
-      const editClicked = await clickButtonByText([/^edit(?:\s+listing|\s+item)?$/i], helpers);
-      if (!editClicked) {
-        // Try Delete or Mark as sold right from the product page menu first
-        const directSold = await clickButtonByText([/^mark as sold$/i, /^delete(?:\s+listing|\s+item)?$/i], helpers);
-        if (!directSold) {
-          window.location.href = `https://www.depop.com/products/edit/${slug}/`;
-          await sleep(2500);
+    const findDepopDeleteButton = () => {
+      const allBtns = Array.from(
+        document.querySelectorAll('button, [role="button"], a[role="button"]')
+      ).filter((el) => isVisible(el) && !el.disabled && !el.closest("#rcc-companion-hud"));
+
+      // 1. Direct aria-label / title / data-testid match (Depop's trash-can icon button on /manage/)
+      const byAttr = allBtns.find((el) => {
+        const meta = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("title") || ""} ${el.getAttribute("data-testid") || ""} ${el.getAttribute("name") || ""}`.toLowerCase();
+        if (!meta.trim() || /copy|cancel|close|like|save|favorite|heart/i.test(meta)) return false;
+        return /\b(?:delete|remove|trash)\b/i.test(meta);
+      });
+      if (byAttr) return byAttr;
+
+      // 2. Sibling icon button right next to "Copy listing" on /products/<slug>/manage/
+      const copyBtn = allBtns.find((el) =>
+        /^copy\s+listing$/i.test((el.textContent || "").replace(/\s+/g, " ").trim())
+      );
+      if (copyBtn) {
+        const copyRect = copyBtn.getBoundingClientRect();
+        let container = copyBtn.parentElement;
+        for (let up = 0; up < 3 && container; up++) {
+          const siblingIconBtn = Array.from(
+            container.querySelectorAll('button, [role="button"]')
+          ).find((el) => {
+            if (el === copyBtn || el.contains(copyBtn) || copyBtn.contains(el)) return false;
+            if (!isVisible(el) || el.disabled || el.closest("#rcc-companion-hud")) return false;
+            const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+            if (/edit|copy|sell|share|like|save/i.test(t)) return false;
+            const r = el.getBoundingClientRect();
+            const sameRow = Math.abs((r.top + r.height / 2) - (copyRect.top + copyRect.height / 2)) <= 24;
+            const toTheRight = r.left >= copyRect.right - 8;
+            return sameRow && toTheRight && (Boolean(el.querySelector("svg")) || /^delete/i.test(t));
+          });
+          if (siblingIconBtn) return siblingIconBtn;
+          container = container.parentElement;
         }
-      } else {
-        await sleep(1500);
       }
+
+      // 3. Icon-only button positioned directly below the "Edit" button in the right action column
+      const editBtn = allBtns.find((el) =>
+        /^edit(?:\s+listing|\s+item)?$/i.test((el.textContent || "").replace(/\s+/g, " ").trim())
+      );
+      if (editBtn) {
+        const editRect = editBtn.getBoundingClientRect();
+        const belowEditTrash = allBtns.find((el) => {
+          if (el === editBtn || el.contains(editBtn)) return false;
+          const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+          if (t.length > 0 && !/^delete(?:\s+listing|\s+item)?$/i.test(t)) return false;
+          if (!el.querySelector("svg") && !/^delete/i.test(t)) return false;
+          const r = el.getBoundingClientRect();
+          return (
+            r.top >= editRect.bottom - 4 &&
+            r.top <= editRect.bottom + 90 &&
+            r.left >= editRect.left - 12 &&
+            r.right <= editRect.right + 12
+          );
+        });
+        if (belowEditTrash) return belowEditTrash;
+      }
+
+      // 4. Text button fallback ("Delete", "Delete listing", "Delete product")
+      return (
+        allBtns.find((el) =>
+          /^(?:delete(?:\s+listing|\s+item|\s+product)?|remove\s+listing)$/i.test(
+            (el.textContent || "").replace(/\s+/g, " ").trim()
+          )
+        ) || null
+      );
+    };
+
+    const clickDeleteAndConfirm = async () => {
+      const delBtn = findDepopDeleteButton();
+      if (!delBtn) return false;
+
+      const beforeUrl = window.location.href;
+      const beforeButtons = new Set(
+        Array.from(document.querySelectorAll('button, [role="button"]'))
+      );
+
+      delBtn.scrollIntoView({ block: "center" });
+      await sleep(180);
+      delBtn.click();
+      await sleep(700);
+
+      // Wait up to 2.5s for Depop's confirmation modal ("Delete" / "Yes, delete" / "Confirm")
+      for (let tick = 0; tick < 5; tick++) {
+        const dialogRoot =
+          document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
+        const confirmCandidates = Array.from(
+          dialogRoot.querySelectorAll('button, [role="button"]')
+        ).filter((el) => {
+          if (el === delBtn || !isVisible(el) || el.disabled || el.closest("#rcc-companion-hud")) {
+            return false;
+          }
+          const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+          if (!t || /cancel|keep|back|close|no\b/i.test(t)) return false;
+          const inModal = Boolean(el.closest('[role="dialog"], [aria-modal="true"]'));
+          const isNew = !beforeButtons.has(el);
+          if (!inModal && !isNew) return false;
+          return /^(?:yes,?\s*)?delete(?:\s+(?:listing|item|product))?$|^confirm$|^remove$|^yes$/i.test(t);
+        });
+        if (confirmCandidates[0]) {
+          confirmCandidates[0].scrollIntoView({ block: "center" });
+          await sleep(150);
+          confirmCandidates[0].click();
+          await sleep(1400);
+          break;
+        }
+        if (window.location.href !== beforeUrl) break;
+        await sleep(450);
+      }
+
+      // Wait briefly for redirect or deletion confirmation
+      for (let w = 0; w < 6; w++) {
+        const nowText = (document.body?.innerText || "").toLowerCase();
+        if (
+          window.location.href !== beforeUrl ||
+          /listing.*deleted|product.*deleted|item.*deleted|not found|404/i.test(nowText) ||
+          !findDepopDeleteButton()
+        ) {
+          break;
+        }
+        await sleep(450);
+      }
+      return true;
+    };
+
+    // Wait up to 4s for Depop's /manage/ buttons (Edit / Copy listing / Trash icon) to render
+    const slug = extractDepopSlugFromUrl(window.location.href);
+    for (let w = 0; w < 8; w++) {
+      if (findDepopDeleteButton()) break;
+      await sleep(500);
     }
 
-    // Scroll to bottom where Depop places Delete / Mark as sold controls
-    window.scrollTo(0, document.body.scrollHeight);
-    await sleep(600);
-
-    // 1. Try Delete button + modal confirm
-    const deleteClicked = await clickButtonByText(
-      [/^delete(?:\s+listing|\s+item)?$/i, /delete product/i],
-      helpers
-    );
-    if (deleteClicked) {
-      await sleep(700);
-      await clickButtonByText([/^delete$/i, /^yes,?\s*delete/i, /^confirm$/i], helpers);
-      await sleep(1500);
+    // 1. Try clicking the Delete (trash can) button RIGHT HERE on /products/<slug>/manage/ FIRST!
+    if (await clickDeleteAndConfirm()) {
       await chrome.runtime.sendMessage({
         type: "RCC_JOB_STATUS_UPDATE",
         jobId: job.id,
@@ -930,7 +1037,44 @@
       return;
     }
 
-    // 2. Fallback: Mark as sold
+    // 2. If we're on a non-manage public product URL (/products/<slug>/), go to /manage/ (NOT /edit/)
+    if (slug && !window.location.pathname.includes("/manage") && !window.location.pathname.includes("/edit/")) {
+      window.location.href = `https://www.depop.com/products/${slug}/manage/`;
+      await sleep(2500);
+      if (await clickDeleteAndConfirm()) {
+        await chrome.runtime.sendMessage({
+          type: "RCC_JOB_STATUS_UPDATE",
+          jobId: job.id,
+          status: "completed",
+          extra: { note: "Deleted on Depop" },
+        });
+        showRccHud({
+          title: "Depop Listing Deleted",
+          message: `"${title.slice(0, 48)}" removed from Depop.`,
+          tone: "success",
+        });
+        return;
+      }
+    }
+
+    // 3. Fallback: scroll to bottom and try Delete text or Mark as sold
+    window.scrollTo(0, document.body.scrollHeight);
+    await sleep(600);
+    if (await clickDeleteAndConfirm()) {
+      await chrome.runtime.sendMessage({
+        type: "RCC_JOB_STATUS_UPDATE",
+        jobId: job.id,
+        status: "completed",
+        extra: { note: "Deleted on Depop" },
+      });
+      showRccHud({
+        title: "Depop Listing Deleted",
+        message: `"${title.slice(0, 48)}" removed from Depop.`,
+        tone: "success",
+      });
+      return;
+    }
+
     const soldClicked = await clickButtonByText([/^mark as sold$/i], helpers);
     if (soldClicked) {
       await sleep(700);
