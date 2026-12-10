@@ -7,6 +7,7 @@ import {
   ArrowUpDown,
   ArrowUpRight,
   Boxes,
+  CheckCircle2,
   Eye,
   Heart,
   LayoutGrid,
@@ -337,6 +338,11 @@ export function StaleRadarTable({
   const [isAssigningBulkBuy, setIsAssigningBulkBuy] = useState(false);
   const [isMarkingStandalone, setIsMarkingStandalone] = useState(false);
   const [isQueuingMercariFix, setIsQueuingMercariFix] = useState(false);
+  const [isBulkMarkingMercariPrepaid, setIsBulkMarkingMercariPrepaid] =
+    useState(false);
+  const [confirmUnlinkMissingMercari, setConfirmUnlinkMissingMercari] =
+    useState(false);
+  const [isBulkUnlinkingMercari, setIsBulkUnlinkingMercari] = useState(false);
   const [mercariAuditShowAll, setMercariAuditShowAll] = useState(false);
   const [bulkCrossListTarget, setBulkCrossListTarget] =
     useState<CrossListTarget>("poshmark");
@@ -446,6 +452,55 @@ export function StaleRadarTable({
     }
     return map;
   }, [extensionJobs]);
+
+  const hasRealMercariListingId = (r: StaleRadarRow) => {
+    const mc = r.cross_listings.find(
+      (c) => c.marketplace === "mercari" && c.status === "active"
+    );
+    if (!mc) return false;
+    const extId = String(mc.external_listing_id || "").trim();
+    const extUrl = String(mc.external_url || "").trim();
+    return (
+      /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extId) ||
+      /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extUrl)
+    );
+  };
+
+  const runBulkMarkMercariPrepaid = async (itemIds: string[]) => {
+    if (!onSetMercariShippingStatus || itemIds.length === 0) return;
+    setIsBulkMarkingMercariPrepaid(true);
+    try {
+      for (let i = 0; i < itemIds.length; i += 4) {
+        const chunk = itemIds.slice(i, i + 4);
+        await Promise.all(
+          chunk.map((itemId) =>
+            onSetMercariShippingStatus({
+              itemId,
+              status: "prepaid_verified",
+            })
+          )
+        );
+      }
+    } finally {
+      setIsBulkMarkingMercariPrepaid(false);
+    }
+  };
+
+  const runBulkUnlinkMercari = async (itemIds: string[]) => {
+    if (!onUnlinkMarketplace || itemIds.length === 0) return;
+    setIsBulkUnlinkingMercari(true);
+    try {
+      for (let i = 0; i < itemIds.length; i += 4) {
+        const chunk = itemIds.slice(i, i + 4);
+        await Promise.all(
+          chunk.map((itemId) => onUnlinkMarketplace(itemId, "mercari"))
+        );
+      }
+      setConfirmUnlinkMissingMercari(false);
+    } finally {
+      setIsBulkUnlinkingMercari(false);
+    }
+  };
 
   const metrics = useMemo(() => {
     const newlyListedItems = items.filter((i) => i.is_newly_listed);
@@ -1222,37 +1277,34 @@ export function StaleRadarTable({
 
         {/* Mercari Prepaid Label Audit Tracker Banner */}
         {activeFilter === "mercari_shipping" && (() => {
-          const isRealMercariListing = (r: StaleRadarRow) => {
-            const mc = r.cross_listings.find(
-              (c) => c.marketplace === "mercari" && c.status === "active"
-            );
-            if (!mc) return false;
-            const extId = String(mc.external_listing_id || "").trim();
-            const extUrl = String(mc.external_url || "").trim();
-            return (
-              /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extId) ||
-              /(?:^|[^a-z0-9])m\d{8,15}(?:$|[^a-z0-9])/i.test(extUrl)
-            );
-          };
-
-          const allUnfixed = filteredItems.filter(
-            (r) =>
-              r.mercari_shipping_status !== "prepaid_verified" &&
-              !mercariFixJobByItemId.has(r.item_id)
+          const unverifiedShown = filteredItems.filter(
+            (r) => r.mercari_shipping_status !== "prepaid_verified"
+          );
+          const inFlightFixItems = unverifiedShown.filter((r) =>
+            mercariFixJobByItemId.has(r.item_id)
+          );
+          const allUnfixed = unverifiedShown.filter(
+            (r) => !mercariFixJobByItemId.has(r.item_id)
           );
           const fixableUnfixed = allUnfixed
-            .filter(isRealMercariListing)
+            .filter(hasRealMercariListingId)
             .sort((a, b) => {
               // Prioritize confirmed Free / Ship-on-Own items before Unchecked items
               const aPrio = a.mercari_shipping_status === "free_or_own" ? 0 : 1;
               const bPrio = b.mercari_shipping_status === "free_or_own" ? 0 : 1;
               return aPrio - bPrio;
             });
-          const missingMercariIdCount =
-            allUnfixed.length - fixableUnfixed.length;
+          const missingIdItems = allUnfixed.filter(
+            (r) => !hasRealMercariListingId(r)
+          );
+          const missingMercariIdCount = missingIdItems.length;
           const batchCandidates = fixableUnfixed
             .slice(0, 15)
             .map((r) => r.item_id);
+          const markPrepaidTargets =
+            missingIdItems.length > 0
+              ? missingIdItems.map((r) => r.item_id)
+              : unverifiedShown.map((r) => r.item_id);
           const pct =
             metrics.mercariTotalCount > 0
               ? Math.round(
@@ -1277,17 +1329,37 @@ export function StaleRadarTable({
                       {metrics.mercariUncheckedCount} not yet audited
                     </span>
                   )}
+                  {inFlightFixItems.length > 0 && (
+                    <span
+                      className="px-2 py-0.5 rounded bg-[#E0E7FF] text-[#3730A3] border border-[#A5B4FC] font-mono"
+                      title="These items already have an open Fix Mercari Shipping job in the Extension Queue tab"
+                    >
+                      {inFlightFixItems.length} in Extension Queue
+                    </span>
+                  )}
                   {missingMercariIdCount > 0 && (
                     <span
                       className="px-2 py-0.5 rounded bg-[#FFFBEB] text-[#92400E] border border-[#FDE68A] font-mono"
-                      title="These rows are Mercari drafts or missing a live Mercari item ID — run Sync Mercari Listings in the Chrome Extension to link them"
+                      title="These rows are Mercari drafts or missing a live m... Mercari item ID — run Sync Active Marketplace Listings in the Chrome Extension to link live IDs, mark them Prepaid ✓, or unlink stale Mercari badges"
                     >
-                      {missingMercariIdCount} missing live Mercari ID
+                      {missingMercariIdCount} draft / missing live Mercari ID
                     </span>
                   )}
                 </div>
                 <p className="text-[11px] text-[#4338CA]">
-                  Run <strong>Audit Mercari Shipping</strong> in the Chrome Extension popup to auto-flag Free/Ship-on-Own listings, then click <strong>Fix Next 15</strong> (or select specific rows) to switch them to Buyer-pays Prepaid Labels automatically — or click <strong>✓</strong> on any item you already fixed manually.
+                  {batchCandidates.length === 0 && missingMercariIdCount > 0 ? (
+                    <>
+                      These <strong>{missingMercariIdCount}</strong> items are Mercari drafts or missing a live <code className="px-1 rounded bg-white/80">m…</code> Mercari ID, so auto-fix can&apos;t open their edit URL yet. Run <strong>Sync Active Marketplace Listings</strong> in the Chrome Extension to link live IDs, click <strong>Mark Prepaid ✓</strong> if they&apos;re drafts/already fixed, or <strong>Unlink Missing-ID</strong> if they&apos;re no longer live on Mercari.
+                    </>
+                  ) : batchCandidates.length === 0 && inFlightFixItems.length > 0 ? (
+                    <>
+                      These <strong>{inFlightFixItems.length}</strong> items already have open fix jobs in the <strong>Extension Queue</strong> tab — finish/retry them there, or click <strong>Mark Prepaid ✓</strong> below if you already updated them.
+                    </>
+                  ) : (
+                    <>
+                      Run <strong>Audit Mercari Shipping</strong> in the Chrome Extension popup to auto-flag Free/Ship-on-Own listings, then click <strong>Fix Next 15</strong> (or select specific rows) to switch them to Buyer-pays Prepaid Labels automatically — or click <strong>✓</strong> on any item you already fixed manually.
+                    </>
+                  )}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1319,6 +1391,76 @@ export function StaleRadarTable({
                     )}
                     <span>Fix Next {batchCandidates.length} → Prepaid</span>
                   </button>
+                )}
+                {onSetMercariShippingStatus &&
+                  markPrepaidTargets.length > 0 &&
+                  (batchCandidates.length === 0 || missingMercariIdCount > 0) && (
+                    <button
+                      type="button"
+                      disabled={
+                        isBulkMarkingMercariPrepaid ||
+                        isBulkUnlinkingMercari ||
+                        isBulkBusy
+                      }
+                      onClick={() => runBulkMarkMercariPrepaid(markPrepaidTargets)}
+                      title="Mark these items as verified Mercari Prepaid (reversible anytime via × on any row)"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#0F766E] hover:bg-[#0D655E] text-white text-[11px] font-bold disabled:opacity-50 transition cursor-pointer"
+                    >
+                      {isBulkMarkingMercariPrepaid ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        Mark{" "}
+                        {missingMercariIdCount > 0
+                          ? `${missingMercariIdCount} Draft/No-ID`
+                          : `${markPrepaidTargets.length} Shown`}{" "}
+                        Prepaid ✓
+                      </span>
+                    </button>
+                  )}
+                {onUnlinkMarketplace && missingMercariIdCount > 0 && (
+                  confirmUnlinkMissingMercari ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={isBulkUnlinkingMercari || isBulkBusy}
+                        onClick={() =>
+                          runBulkUnlinkMercari(
+                            missingIdItems.map((r) => r.item_id)
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#B91C1C] hover:bg-[#991B1B] text-white text-[11px] font-bold disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {isBulkUnlinkingMercari ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <X className="w-3.5 h-3.5" />
+                        )}
+                        <span>Confirm Unlink {missingMercariIdCount}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBulkUnlinkingMercari}
+                        onClick={() => setConfirmUnlinkMissingMercari(false)}
+                        className="px-2 py-1.5 rounded-md border border-[#C7D2FE] bg-white text-[#4B5563] text-[11px] font-semibold hover:bg-[#F3F4F6] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isBulkMarkingMercariPrepaid || isBulkBusy}
+                      onClick={() => setConfirmUnlinkMissingMercari(true)}
+                      title="Remove stale Mercari links that have no live Mercari ID so you can cross-list them fresh"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#B91C1C] text-[11px] font-semibold disabled:opacity-50 transition cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Unlink {missingMercariIdCount} Missing-ID</span>
+                    </button>
+                  )
                 )}
               </div>
             </div>
@@ -1552,7 +1694,7 @@ export function StaleRadarTable({
                 const mcSelectedIds = selectedRows
                   .filter(
                     (r) =>
-                      r.cross_listings.some((c) => c.marketplace === "mercari") &&
+                      hasRealMercariListingId(r) &&
                       !mercariFixJobByItemId.has(r.item_id)
                   )
                   .map((r) => r.item_id);
@@ -1579,6 +1721,35 @@ export function StaleRadarTable({
                       <Sparkles className="w-3.5 h-3.5" />
                     )}
                     <span>Fix Mercari Prepaid ({mcSelectedIds.length})</span>
+                  </button>
+                );
+              })()}
+              {onSetMercariShippingStatus && (() => {
+                const mcMarkIds = selectedRows
+                  .filter(
+                    (r) =>
+                      r.cross_listings.some((c) => c.marketplace === "mercari") &&
+                      r.mercari_shipping_status !== "prepaid_verified"
+                  )
+                  .map((r) => r.item_id);
+                if (mcMarkIds.length === 0) return null;
+                return (
+                  <button
+                    type="button"
+                    disabled={isBulkBusy || isBulkMarkingMercariPrepaid}
+                    title={`Mark ${mcMarkIds.length} selected Mercari item${mcMarkIds.length === 1 ? "" : "s"} as Prepaid Verified ✓`}
+                    onClick={async () => {
+                      await runBulkMarkMercariPrepaid(mcMarkIds);
+                      setSelectedIds(new Set());
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#0D655E] disabled:opacity-50 cursor-pointer"
+                  >
+                    {isBulkMarkingMercariPrepaid ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>Mark Prepaid ✓ ({mcMarkIds.length})</span>
                   </button>
                 );
               })()}
@@ -2514,12 +2685,29 @@ export function StaleRadarTable({
                                 const fixJob = mercariFixJobByItemId.get(row.item_id);
                                 if (fixJob) {
                                   return (
-                                    <div className="w-full max-w-[126px] text-center px-1.5 py-0.5 rounded bg-[#EEF2FF] border border-[#C7D2FE] text-[10px] font-semibold text-[#4338CA] truncate">
-                                      {fixJob.status === "processing"
-                                        ? "Fixing Prepaid…"
-                                        : fixJob.status === "needs_user_confirm"
-                                          ? "Check Mercari Tab"
-                                          : "Queued → Prepaid"}
+                                    <div className="w-full max-w-[126px] flex items-center justify-between gap-1 px-1.5 py-0.5 rounded bg-[#EEF2FF] border border-[#C7D2FE] text-[10px] font-semibold text-[#4338CA]">
+                                      <span className="truncate">
+                                        {fixJob.status === "processing"
+                                          ? "Fixing Prepaid…"
+                                          : fixJob.status === "needs_user_confirm"
+                                            ? "Check Mercari Tab"
+                                            : "Queued → Prepaid"}
+                                      </span>
+                                      {onSetMercariShippingStatus && (
+                                        <button
+                                          type="button"
+                                          title="Mark as already switched to Mercari Prepaid Label"
+                                          onClick={() =>
+                                            onSetMercariShippingStatus({
+                                              itemId: row.item_id,
+                                              status: "prepaid_verified",
+                                            })
+                                          }
+                                          className="px-1 py-0.2 rounded bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#0F766E] border border-[#A7F3D0] text-[9px] font-bold shrink-0 cursor-pointer"
+                                        >
+                                          ✓
+                                        </button>
+                                      )}
                                     </div>
                                   );
                                 }
@@ -2551,27 +2739,36 @@ export function StaleRadarTable({
                                     </div>
                                   );
                                 }
+                                const hasLiveMcId = hasRealMercariListingId(row);
                                 return (
                                   <div
                                     className={`w-full max-w-[126px] flex items-center justify-between gap-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
                                       st === "free_or_own"
                                         ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
-                                        : "bg-[#F8FAFC] border-[#E2E8F0] text-[#475569]"
+                                        : !hasLiveMcId
+                                          ? "bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]"
+                                          : "bg-[#F8FAFC] border-[#E2E8F0] text-[#475569]"
                                     }`}
                                   >
                                     <span
                                       className="truncate"
                                       title={
-                                        row.mercari_shipping_detail ||
-                                        (st === "free_or_own"
-                                          ? "Free shipping / Ship on your own — click Fix to switch to Prepaid label"
-                                          : "Not yet audited for Mercari prepaid label")
+                                        !hasLiveMcId
+                                          ? "Mercari draft or missing live m... ID — run Sync in Chrome Extension to link, click ✓ if already Prepaid, or × above to unlink"
+                                          : row.mercari_shipping_detail ||
+                                            (st === "free_or_own"
+                                              ? "Free shipping / Ship on your own — click Fix to switch to Prepaid label"
+                                              : "Not yet audited for Mercari prepaid label")
                                       }
                                     >
-                                      {st === "free_or_own" ? "Free/Own ⚠️" : "Unchecked"}
+                                      {!hasLiveMcId
+                                        ? "Draft / No ID"
+                                        : st === "free_or_own"
+                                          ? "Free/Own ⚠️"
+                                          : "Unchecked"}
                                     </span>
                                     <div className="flex items-center gap-0.5 shrink-0">
-                                      {onQueueFixMercariShipping && (
+                                      {onQueueFixMercariShipping && hasLiveMcId && (
                                         <button
                                           type="button"
                                           title="Auto-switch this Mercari listing to Buyer-pays Prepaid Label"
