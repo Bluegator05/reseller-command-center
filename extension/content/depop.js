@@ -1319,7 +1319,7 @@
         // 7. Shipping package size (US Depop Shipping prepaid USPS tier)
         const parcelCandidates = inferDepopParcelTier(
           payload.weightOz,
-          `${payload.mappedTitle || ""} ${cat} ${subcat}`
+          `${payload.mappedTitle || ""} ${sc.category || ""} ${sc.subcategory || ""}`
         );
         // Ensure "Depop Shipping" radio/tab is selected if present
         await clickButtonByText([/^depop shipping$/i, /ship with depop/i], helpers);

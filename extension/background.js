@@ -231,6 +231,22 @@ async function pruneStaleWatchedTabs() {
   }
 }
 
+const consecutiveFailuresByMarketplace = new Map();
+const pausedMarketplacesUntil = new Map();
+
+function isMarketplaceAutoPilotPaused(marketplace) {
+  const mkt = String(marketplace || "").toLowerCase();
+  if (!mkt) return false;
+  const until = pausedMarketplacesUntil.get(mkt) || 0;
+  if (until > Date.now()) return true;
+  if (until > 0) pausedMarketplacesUntil.delete(mkt);
+  return false;
+}
+
+async function runAutoPilotTick() {
+  return refreshJobsCache(true);
+}
+
 async function runAutoPilotCycle(jobs, config) {
   if (!config?.autoPilot) return;
   const now = Date.now();
@@ -266,6 +282,7 @@ async function runAutoPilotCycle(jobs, config) {
         .filter(
           (j) =>
             j.status === "pending" &&
+            !isMarketplaceAutoPilotPaused(j.marketplace) &&
             ((j.action === "create" &&
               (j.marketplace === "poshmark" ||
                 j.marketplace === "mercari" ||
@@ -5444,7 +5461,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           await updateJobStatus(message.jobId, message.status, message.extra || {});
           await refreshJobsCache(false);
+          const tabUrlLower = (sender?.tab?.url || "").toLowerCase();
+          const inferredMkt = String(
+            message.extra?.marketplace ||
+              (tabUrlLower.includes("depop.com")
+                ? "depop"
+                : tabUrlLower.includes("mercari.com")
+                  ? "mercari"
+                  : tabUrlLower.includes("poshmark.com")
+                    ? "poshmark"
+                    : "")
+          ).toLowerCase();
+
+          let circuitTripped = false;
           if (message.status === "completed") {
+            if (inferredMkt) {
+              consecutiveFailuresByMarketplace.set(inferredMkt, 0);
+              pausedMarketplacesUntil.delete(inferredMkt);
+            }
             await broadcastToCommandCenterTabs({
               type: "RCC_JOB_COMPLETED",
               jobId: message.jobId,
@@ -5459,14 +5493,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 true
               );
             }
+          } else if (message.status === "failed" && inferredMkt) {
+            const nextFailCount =
+              (consecutiveFailuresByMarketplace.get(inferredMkt) || 0) + 1;
+            consecutiveFailuresByMarketplace.set(inferredMkt, nextFailCount);
+            if (nextFailCount >= 3) {
+              circuitTripped = true;
+              pausedMarketplacesUntil.set(inferredMkt, Date.now() + 15 * 60 * 1000);
+              const errNote = `Auto-Pilot paused for ${inferredMkt} after ${nextFailCount} consecutive errors: ${message.extra?.errorMessage || "unknown error"}`;
+              await chrome.storage.local.set({ rccLastError: errNote });
+              await chrome.action.setBadgeText({ text: "ERR" }).catch(() => {});
+              await chrome.action
+                .setBadgeBackgroundColor({ color: "#B91C1C" })
+                .catch(() => {});
+            }
           }
           // Keep Auto-Pilot moving smoothly through the queue when a job finishes, saves draft, or pauses for review!
-          if (message.status !== "processing") {
+          if (message.status !== "processing" && !circuitTripped) {
             const cfg = await getConfig();
             if (cfg.autoPilot) {
-              const isDepopTab =
-                message.extra?.marketplace === "depop" ||
-                (sender?.tab?.url || "").includes("depop.com");
+              const isDepopTab = inferredMkt === "depop";
               const nextDelayMs = isDepopTab ? 9000 : 4500;
               setTimeout(() => {
                 refreshJobsCache(true);
