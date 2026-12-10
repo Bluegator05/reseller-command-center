@@ -1104,6 +1104,12 @@ export function analyzeAmazonProfit(
 
   // Risk warnings
   const warnings: string[] = [];
+  const isUnranked = velocity.bsr === null;
+  if (isUnranked) {
+    warnings.push(
+      "No Amazon Sales Rank (BSR) returned — listing may have zero recent sales. Verify real demand on Keepa before buying and do NOT send unranked items to FBA."
+    );
+  }
   if (input.amazonOnListing) {
     warnings.push(
       "Amazon Retail is selling on this listing — check Keepa to see if Amazon shares the Buy Box before buying."
@@ -1161,13 +1167,19 @@ export function analyzeAmazonProfit(
       verdict = "GATED_APPLY";
       verdictLabel = "GATED — Worth Ungating";
       verdictReason = `Profitable (${fbaMeetsTargets ? `FBA $${fba.netProfit.toFixed(2)} / ${fba.roiPct}% ROI` : `FBM $${fbm.netProfit.toFixed(2)} / ${fbm.roiPct}% ROI`}), but approval is required. Test 1-click auto-ungate or submit a 10-unit authorized distributor invoice.`;
-      recommendedChannel = fbaMeetsTargets && !isSlowForFba ? "fba" : "fbm";
+      recommendedChannel =
+        fbaMeetsTargets && !isSlowForFba && !isUnranked ? "fba" : "fbm";
     } else {
       verdict = "PASS";
       verdictLabel = "PASS — Gated & Low Margin";
       verdictReason =
         "Requires category/brand approval AND misses profit/ROI targets.";
     }
+  } else if (isUnranked && (fbaMeetsTargets || fbmMeetsTargets)) {
+    verdict = "FBM_ONLY";
+    verdictLabel = "UNRANKED — Verify Keepa";
+    verdictReason = `Margins look strong (FBA $${fba.netProfit.toFixed(2)} / FBM $${fbm.netProfit.toFixed(2)}), but Amazon returned NO sales rank (possible zero-sales listing). Check Keepa before ordering and avoid FBA storage.`;
+    recommendedChannel = "fbm";
   } else if (fbaMeetsTargets && !isSlowForFba) {
     if (fbmMeetsTargets && fbm.netProfit > fba.netProfit + 3 && sizeTier.isOversize) {
       verdict = "FBM_ONLY";
@@ -1201,16 +1213,17 @@ export function analyzeAmazonProfit(
     verdictReason = `Loses money after Amazon fees (FBA $${fba.netProfit.toFixed(2)} / FBM $${fbm.netProfit.toFixed(2)}).`;
   }
 
-  // Test order quantity sizing (conservative 30-45 day velocity test batch, capped for safety)
+  // Test order quantity sizing (conservative 30-45 day velocity test batch, capped safely for Order #1)
   let recommendedTestOrderQty = 0;
   if (recommendedChannel === "fba") {
     const sharePerMonth =
       velocity.estMonthlySalesMid && velocity.estDaysToSell
         ? Math.max(1, Math.round(30 / velocity.estDaysToSell))
-        : 10;
-    recommendedTestOrderQty = Math.min(48, Math.max(10, Math.round(sharePerMonth * 1.25)));
+        : 6;
+    recommendedTestOrderQty = Math.min(18, Math.max(6, Math.round(sharePerMonth * 1.1)));
   } else if (recommendedChannel === "fbm") {
-    recommendedTestOrderQty = velocity.grade === "very_slow_fbm" ? 2 : 5;
+    recommendedTestOrderQty =
+      isUnranked || velocity.grade === "very_slow_fbm" ? 2 : 4;
   }
 
   const recommendedTestOrderSpend = round2(

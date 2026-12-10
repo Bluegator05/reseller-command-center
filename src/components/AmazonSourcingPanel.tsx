@@ -442,7 +442,8 @@ export function AmazonSourcingPanel({
   const [bulkResults, setBulkResults] = useState<BulkScanResultRow[]>([]);
   const [bulkFilter, setBulkFilter] = useState<
     "all" | "winners" | "fba" | "fbm" | "gated"
-  >("all");
+  >("winners");
+  const [hideUnranked, setHideUnranked] = useState(true);
   const [bulkSearch, setBulkSearch] = useState("");
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [isParsingSheet, setIsParsingSheet] = useState(false);
@@ -994,29 +995,56 @@ export function AmazonSourcingPanel({
 
   const filteredBulkResults = useMemo(() => {
     const q = bulkSearch.trim().toLowerCase();
-    return bulkResults.filter((r) => {
-      if (bulkFilter === "winners" && r.verdict !== "FBA_BUY" && r.verdict !== "FBM_ONLY") {
-        return false;
-      }
-      if (bulkFilter === "fba" && r.verdict !== "FBA_BUY") return false;
-      if (bulkFilter === "fbm" && r.verdict !== "FBM_ONLY") return false;
-      if (bulkFilter === "gated" && r.verdict !== "GATED_APPLY") return false;
-      if (
-        q &&
-        !r.title.toLowerCase().includes(q) &&
-        !r.identifier.toLowerCase().includes(q) &&
-        !(r.asin || "").toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [bulkResults, bulkFilter, bulkSearch]);
+    const verdictRank: Record<AmazonVerdict, number> = {
+      FBA_BUY: 0,
+      FBM_ONLY: 1,
+      GATED_APPLY: 2,
+      LOW_MARGIN: 3,
+      PASS: 4,
+    };
+
+    return bulkResults
+      .filter((r) => {
+        if (hideUnranked && r.bsr === null && r.mode === "live_sp_api") {
+          return false;
+        }
+        if (
+          bulkFilter === "winners" &&
+          r.verdict !== "FBA_BUY" &&
+          r.verdict !== "FBM_ONLY"
+        ) {
+          return false;
+        }
+        if (bulkFilter === "fba" && r.verdict !== "FBA_BUY") return false;
+        if (bulkFilter === "fbm" && r.verdict !== "FBM_ONLY") return false;
+        if (bulkFilter === "gated" && r.verdict !== "GATED_APPLY") return false;
+        if (
+          q &&
+          !r.title.toLowerCase().includes(q) &&
+          !r.identifier.toLowerCase().includes(q) &&
+          !(r.asin || "").toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const vr = verdictRank[a.verdict] - verdictRank[b.verdict];
+        if (vr !== 0) return vr;
+        const bsrA = a.bsr ?? 99_999_999;
+        const bsrB = b.bsr ?? 99_999_999;
+        if (bsrA !== bsrB) return bsrA - bsrB;
+        return b.fbaNetProfit - a.fbaNetProfit;
+      });
+  }, [bulkResults, bulkFilter, hideUnranked, bulkSearch]);
 
   const bulkSummary = useMemo(() => {
-    const fbaBuys = bulkResults.filter((r) => r.verdict === "FBA_BUY");
-    const fbmOnly = bulkResults.filter((r) => r.verdict === "FBM_ONLY");
-    const gated = bulkResults.filter((r) => r.verdict === "GATED_APPLY");
+    const pool = bulkResults.filter(
+      (r) => !(hideUnranked && r.bsr === null && r.mode === "live_sp_api")
+    );
+    const fbaBuys = pool.filter((r) => r.verdict === "FBA_BUY");
+    const fbmOnly = pool.filter((r) => r.verdict === "FBM_ONLY");
+    const gated = pool.filter((r) => r.verdict === "GATED_APPLY");
     const winners = [...fbaBuys, ...fbmOnly];
     const totalTestSpend = winners.reduce(
       (sum, r) => sum + r.recommendedTestOrderSpend,
@@ -1039,7 +1067,7 @@ export function AmazonSourcingPanel({
       totalTestSpend,
       avgWinnerRoi,
     };
-  }, [bulkResults]);
+  }, [bulkResults, hideUnranked]);
 
   const exportBulkWinnersCsv = () => {
     const rowsToExport =
@@ -2769,7 +2797,15 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                     ))}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#374151] cursor-pointer px-2 py-1 rounded-lg bg-[#F8F9F8] border border-[#E5E8E6]">
+                      <input
+                        type="checkbox"
+                        checked={hideUnranked}
+                        onChange={(e) => setHideUnranked(e.target.checked)}
+                      />
+                      Hide Unranked (No BSR)
+                    </label>
                     <input
                       type="text"
                       value={bulkSearch}
@@ -2795,11 +2831,15 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                         <th className="text-left py-2.5 px-3">Product / UPC</th>
                         <th className="text-right py-2.5 px-3">Cost</th>
                         <th className="text-right py-2.5 px-3">Sale</th>
-                        <th className="text-right py-2.5 px-3">BSR / Sales</th>
+                        <th className="text-right py-2.5 px-3">
+                          BSR / Competition
+                        </th>
                         <th className="text-right py-2.5 px-3">FBA Net / ROI</th>
                         <th className="text-right py-2.5 px-3">FBM Net / ROI</th>
                         <th className="text-right py-2.5 px-3">Max Buy</th>
-                        <th className="text-left py-2.5 px-3">Verdict</th>
+                        <th className="text-left py-2.5 px-3">
+                          Verdict / Gate
+                        </th>
                         <th className="text-right py-2.5 px-3">Verify</th>
                       </tr>
                     </thead>
@@ -2821,6 +2861,11 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                                 setPackSize(String(row.packSize));
                                 setSalePrice(String(row.salePrice));
                                 setBsr(row.bsr ? String(row.bsr) : "");
+                                setFbaSellerCount(
+                                  row.fbaSellerCount !== null
+                                    ? String(row.fbaSellerCount)
+                                    : ""
+                                );
                                 setManualGating(row.gatingStatus);
                                 setAmazonOnListing(row.amazonOnListing);
                                 setSubTab("single");
@@ -2844,13 +2889,30 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                             <div>
-                              {row.bsr ? `#${fmtInt(row.bsr)}` : "—"}
+                              {row.bsr ? `#${fmtInt(row.bsr)}` : "Unranked"}
                             </div>
                             <div className="text-[10px] text-[#5F666D]">
                               {row.estMonthlySalesMid !== null
                                 ? `~${row.estMonthlySalesMid}/mo`
-                                : "—"}
+                                : "No rank"}
+                              {row.fbaSellerCount !== null && (
+                                <span
+                                  className={`ml-1 font-semibold ${
+                                    row.fbaSellerCount === 1 ||
+                                    row.fbaSellerCount >= 20
+                                      ? "text-[#B91C1C]"
+                                      : "text-[#374151]"
+                                  }`}
+                                >
+                                  · {row.fbaSellerCount} FBA
+                                </span>
+                              )}
                             </div>
+                            {row.amazonOnListing && (
+                              <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA] text-[9px] font-bold font-sans">
+                                Amz Retail
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                             <div
@@ -2888,13 +2950,38 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                             {fmtMoney(row.maxBuyCost)}
                           </td>
                           <td className="py-2.5 px-3">
-                            <span
-                              className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${getVerdictBadgeClasses(
-                                row.verdict
-                              )}`}
-                            >
-                              {row.verdict.replace("_", " ")}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  row.bsr === null && row.mode === "live_sp_api"
+                                    ? "bg-[#F3F4F6] text-[#4B5563] border-[#D1D5DB]"
+                                    : getVerdictBadgeClasses(row.verdict)
+                                }`}
+                              >
+                                {row.bsr === null && row.mode === "live_sp_api"
+                                  ? "UNRANKED"
+                                  : row.verdict.replace("_", " ")}
+                              </span>
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded-full text-[9px] font-bold border ${
+                                  row.gatingStatus === "ungated"
+                                    ? "bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]"
+                                    : row.gatingStatus === "approval_required"
+                                    ? "bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]"
+                                    : row.gatingStatus === "not_eligible"
+                                    ? "bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]"
+                                    : "bg-[#F3F4F6] text-[#6B7280] border-[#E5E7EB]"
+                                }`}
+                              >
+                                {row.gatingStatus === "ungated"
+                                  ? "✓ Ungated"
+                                  : row.gatingStatus === "approval_required"
+                                  ? "Gated"
+                                  : row.gatingStatus === "not_eligible"
+                                  ? "Blocked"
+                                  : "Check Gate"}
+                              </span>
+                            </div>
                             {row.recommendedTestOrderQty > 0 && (
                               <div className="text-[10px] text-[#5F666D] mt-0.5 font-mono">
                                 Test: {row.recommendedTestOrderQty}u (
