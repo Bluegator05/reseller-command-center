@@ -446,6 +446,7 @@ export function AmazonSourcingPanel({
   const [bulkSearch, setBulkSearch] = useState("");
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [isParsingSheet, setIsParsingSheet] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [eeItems, setEeItems] = useState<ParsedDistributorItem[] | null>(null);
   const [eeStats, setEeStats] = useState<ParseSheetResponse["eeStats"] | null>(
     null
@@ -831,6 +832,12 @@ export function AmazonSourcingPanel({
   const handleSheetFileUpload = async (file: File) => {
     setBulkError(null);
     const lower = file.name.toLowerCase();
+    if (!lower.endsWith(".xlsx") && !lower.endsWith(".csv") && !lower.endsWith(".txt")) {
+      setBulkError(
+        `Unsupported file "${file.name}". Please upload an Excel (.xlsx) or CSV (.csv) distributor price sheet.`
+      );
+      return;
+    }
     if (lower.endsWith(".xlsx")) {
       setIsParsingSheet(true);
       try {
@@ -2440,7 +2447,6 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                 <input
                   ref={csvFileInputRef}
                   type="file"
-                  accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -2448,6 +2454,45 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                     e.target.value = "";
                   }}
                 />
+              </div>
+            </div>
+
+            {/* Drag-and-Drop Upload Zone (macOS/Safari-friendly — never greys out .xlsx) */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingFile(true);
+              }}
+              onDragLeave={() => setIsDraggingFile(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingFile(false);
+                const f = e.dataTransfer.files?.[0];
+                if (f) void handleSheetFileUpload(f);
+              }}
+              onClick={() => csvFileInputRef.current?.click()}
+              className={`rounded-xl border-2 border-dashed px-4 py-4 text-center transition cursor-pointer ${
+                isDraggingFile
+                  ? "border-[#0F766E] bg-[#ECFDF5]"
+                  : "border-[#DCE1DF] bg-[#F8F9F8] hover:border-[#0F766E]/60 hover:bg-[#ECFDF5]/40"
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-2 text-xs text-[#4B5563]">
+                <Upload className="w-4 h-4 text-[#0F766E]" />
+                <span>
+                  <strong>Drag &amp; drop</strong> your{" "}
+                  <code className="px-1 py-0.5 rounded bg-white border border-[#E5E8E6] font-mono text-[11px]">
+                    .xlsx
+                  </code>{" "}
+                  or{" "}
+                  <code className="px-1 py-0.5 rounded bg-white border border-[#E5E8E6] font-mono text-[11px]">
+                    .csv
+                  </code>{" "}
+                  distributor catalog here, or{" "}
+                  <span className="text-[#0F766E] font-semibold underline">
+                    click to browse
+                  </span>
+                </span>
               </div>
             </div>
 
