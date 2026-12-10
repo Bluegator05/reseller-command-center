@@ -50,6 +50,14 @@ import type {
   ParsedDistributorItem,
   ParseSheetResponse,
 } from "@/app/api/amazon/parse-sheet/route";
+import {
+  clearCachedBulkScan,
+  clearCachedSheet,
+  loadCachedBulkScan,
+  loadCachedSheet,
+  saveCachedBulkScan,
+  saveCachedSheet,
+} from "@/lib/amazon-cache";
 import type { QuickAddItemRequest } from "@/lib/types";
 
 interface AmazonSourcingPanelProps {
@@ -457,6 +465,8 @@ export function AmazonSourcingPanel({
   const [eeSolidOnly, setEeSolidOnly] = useState(true);
   const [eeSaleOnly, setEeSaleOnly] = useState(true);
   const [eeBrandFilter, setEeBrandFilter] = useState<string>("ALL");
+  const [lastScannedAt, setLastScannedAt] = useState<string | null>(null);
+  const hasHydratedCacheRef = useRef(false);
 
   // Playbook checklist & copy feedback
   const [completedChecklist, setCompletedChecklist] = useState<string[]>(() => {
@@ -484,6 +494,120 @@ export function AmazonSourcingPanel({
       cancelled = true;
     };
   }, []);
+
+  // Restore last uploaded wholesale spreadsheet & last SP-API scan from IndexedDB
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([loadCachedSheet(), loadCachedBulkScan()])
+      .then(([sheet, scan]) => {
+        if (cancelled) return;
+        if (sheet) {
+          setCsvFileName(sheet.fileName);
+          setEeItems(sheet.eeItems);
+          setEeStats(sheet.eeStats);
+          setCsvHeaders(sheet.csvHeaders);
+          setCsvRows(sheet.csvRows);
+          setColId(sheet.colMap.colId);
+          setColTitle(sheet.colMap.colTitle);
+          setColCost(sheet.colMap.colCost);
+          setColPrice(sheet.colMap.colPrice);
+          setColBsr(sheet.colMap.colBsr);
+          setColCategory(sheet.colMap.colCategory);
+          setColWeight(sheet.colMap.colWeight);
+          setColPack(sheet.colMap.colPack);
+          setEeInStockOnly(sheet.eeFilters.inStockOnly);
+          setEeAmazonOkOnly(sheet.eeFilters.amazonOkOnly);
+          setEeSolidOnly(sheet.eeFilters.solidOnly);
+          setEeSaleOnly(sheet.eeFilters.saleOnly);
+          setEeBrandFilter(sheet.eeFilters.brandFilter);
+        }
+        if (scan && Array.isArray(scan.results) && scan.results.length > 0) {
+          setBulkResults(scan.results);
+          setLastScannedAt(scan.scannedAt);
+        }
+        hasHydratedCacheRef.current = true;
+      })
+      .catch(() => {
+        hasHydratedCacheRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Auto-save uploaded spreadsheet & filter choices to IndexedDB
+  useEffect(() => {
+    if (!hasHydratedCacheRef.current) return;
+    if (!csvFileName || (!eeItems && csvRows.length === 0)) return;
+    void saveCachedSheet({
+      fileName: csvFileName,
+      savedAt: new Date().toISOString(),
+      eeItems,
+      eeStats,
+      csvHeaders,
+      csvRows,
+      colMap: {
+        colId,
+        colTitle,
+        colCost,
+        colPrice,
+        colBsr,
+        colCategory,
+        colWeight,
+        colPack,
+      },
+      eeFilters: {
+        inStockOnly: eeInStockOnly,
+        amazonOkOnly: eeAmazonOkOnly,
+        solidOnly: eeSolidOnly,
+        saleOnly: eeSaleOnly,
+        brandFilter: eeBrandFilter,
+      },
+    });
+  }, [
+    csvFileName,
+    eeItems,
+    eeStats,
+    csvHeaders,
+    csvRows,
+    colId,
+    colTitle,
+    colCost,
+    colPrice,
+    colBsr,
+    colCategory,
+    colWeight,
+    colPack,
+    eeInStockOnly,
+    eeAmazonOkOnly,
+    eeSolidOnly,
+    eeSaleOnly,
+    eeBrandFilter,
+  ]);
+
+  // Auto-save bulk SP-API scan results to IndexedDB so reloads never lose a scan
+  useEffect(() => {
+    if (!hasHydratedCacheRef.current) return;
+    if (bulkResults.length === 0) return;
+    const nowIso = new Date().toISOString();
+    void saveCachedBulkScan({
+      fileName: csvFileName,
+      scannedAt: nowIso,
+      results: bulkResults,
+    });
+  }, [bulkResults, csvFileName]);
+
+  const handleClearSavedWorkspace = async () => {
+    setCsvFileName(null);
+    setEeItems(null);
+    setEeStats(null);
+    setCsvHeaders([]);
+    setCsvRows([]);
+    setBulkResults([]);
+    setLastScannedAt(null);
+    setBulkError(null);
+    await Promise.all([clearCachedSheet(), clearCachedBulkScan()]);
+  };
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -983,6 +1107,9 @@ export function AmazonSourcingPanel({
           done: Math.min(inputRows.length, i + chunk.length),
           total: inputRows.length,
         });
+      }
+      if (accumulated.length > 0) {
+        setLastScannedAt(new Date().toISOString());
       }
     } catch (err: unknown) {
       setBulkError(
@@ -2430,9 +2557,22 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
           <div className="bg-white border border-[#E5E8E6] rounded-2xl p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 className="text-sm font-bold text-[#171A1D]">
-                  Bulk Wholesale Price Sheet &amp; Manifest Scanner
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-[#171A1D]">
+                    Bulk Wholesale Price Sheet &amp; Manifest Scanner
+                  </h3>
+                  {(eeItems || csvRows.length > 0 || bulkResults.length > 0) && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#ECFDF5] text-[#047857] border border-[#A7F3D0] text-[10px] font-semibold">
+                      Auto-saved locally
+                      {lastScannedAt
+                        ? ` · ${new Date(lastScannedAt).toLocaleTimeString([], {
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })}`
+                        : ""}
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-[#5F666D] mt-0.5">
                   Upload any distributor <strong>.xlsx</strong> or{" "}
                   <strong>.csv</strong> catalog (auto-detects{" "}
@@ -2444,6 +2584,16 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {(eeItems || csvRows.length > 0 || bulkResults.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearSavedWorkspace()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] hover:bg-[#FEE2E2] transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clear Saved
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
