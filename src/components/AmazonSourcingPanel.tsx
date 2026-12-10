@@ -46,6 +46,10 @@ import type {
   BulkScanResultRow,
 } from "@/app/api/amazon/bulk-scan/route";
 import type { AmazonPhotoScanResponse } from "@/app/api/amazon/scan-photo/route";
+import type {
+  ParsedDistributorItem,
+  ParseSheetResponse,
+} from "@/app/api/amazon/parse-sheet/route";
 import type { QuickAddItemRequest } from "@/lib/types";
 
 interface AmazonSourcingPanelProps {
@@ -441,6 +445,16 @@ export function AmazonSourcingPanel({
   >("all");
   const [bulkSearch, setBulkSearch] = useState("");
   const [bulkError, setBulkError] = useState<string | null>(null);
+  const [isParsingSheet, setIsParsingSheet] = useState(false);
+  const [eeItems, setEeItems] = useState<ParsedDistributorItem[] | null>(null);
+  const [eeStats, setEeStats] = useState<ParseSheetResponse["eeStats"] | null>(
+    null
+  );
+  const [eeInStockOnly, setEeInStockOnly] = useState(true);
+  const [eeAmazonOkOnly, setEeAmazonOkOnly] = useState(true);
+  const [eeSolidOnly, setEeSolidOnly] = useState(true);
+  const [eeSaleOnly, setEeSaleOnly] = useState(true);
+  const [eeBrandFilter, setEeBrandFilter] = useState<string>("ALL");
 
   // Playbook checklist & copy feedback
   const [completedChecklist, setCompletedChecklist] = useState<string[]>(() => {
@@ -769,20 +783,25 @@ export function AmazonSourcingPanel({
   };
 
   // CSV ingestion & auto-column detection
-  const ingestCsvString = (name: string, text: string) => {
-    const parsed = parseCsvText(text);
-    if (parsed.headers.length === 0 || parsed.rows.length === 0) {
-      setBulkError("CSV appears empty — expected header row plus data rows.");
+  const ingestParsedTable = (
+    name: string,
+    headers: string[],
+    rows: string[][]
+  ) => {
+    if (headers.length === 0 || rows.length === 0) {
+      setBulkError("File appears empty — expected header row plus data rows.");
       return;
     }
     setBulkError(null);
+    setEeItems(null);
+    setEeStats(null);
     setCsvFileName(name);
-    setCsvHeaders(parsed.headers);
-    setCsvRows(parsed.rows);
+    setCsvHeaders(headers);
+    setCsvRows(rows);
     setBulkResults([]);
 
     const findCol = (patterns: RegExp[], fallback: number): number => {
-      const idx = parsed.headers.findIndex((h) =>
+      const idx = headers.findIndex((h) =>
         patterns.some((rx) => rx.test(h.toLowerCase()))
       );
       return idx >= 0 ? idx : fallback;
@@ -790,37 +809,131 @@ export function AmazonSourcingPanel({
 
     setColId(findCol([/asin/, /upc/, /ean/, /isbn/, /barcode/, /gtin/], 0));
     setColTitle(
-      findCol([/title/, /name/, /desc/, /product/, /item/], Math.min(1, parsed.headers.length - 1))
+      findCol([/title/, /name/, /desc/, /product/, /item/], Math.min(1, headers.length - 1))
     );
     setColCost(
-      findCol([/cost/, /wholesale/, /unit.?price/, /buy/, /net/], Math.min(2, parsed.headers.length - 1))
+      findCol([/sale.?price/, /cost/, /wholesale/, /price.?per.?piece/, /unit.?price/, /buy/, /net/], Math.min(2, headers.length - 1))
     );
     setColPrice(
       findCol([/amazon/, /msrp/, /retail/, /sell/, /buy.?box/, /list/], -1)
     );
     setColBsr(findCol([/bsr/, /rank/], -1));
-    setColCategory(findCol([/cat/, /dept/, /group/], -1));
+    setColCategory(findCol([/cat/, /dept/, /group/, /product.?type/], -1));
     setColWeight(findCol([/weight/, /oz/, /lb/], -1));
     setColPack(findCol([/pack/, /case/, /qty/, /count/], -1));
   };
 
+  const ingestCsvString = (name: string, text: string) => {
+    const parsed = parseCsvText(text);
+    ingestParsedTable(name, parsed.headers, parsed.rows);
+  };
+
+  const handleSheetFileUpload = async (file: File) => {
+    setBulkError(null);
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".xlsx")) {
+      setIsParsingSheet(true);
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        const res = await fetch("/api/amazon/parse-sheet", {
+          method: "POST",
+          body: fd,
+        });
+        const json = (await res.json()) as ParseSheetResponse & {
+          error?: string;
+        };
+        if (!res.ok) {
+          setBulkError(json.error || "Failed to parse XLSX spreadsheet.");
+          return;
+        }
+        if (json.format === "ee_distribution" && json.eeItems) {
+          setCsvFileName(json.fileName);
+          setCsvHeaders([]);
+          setCsvRows([]);
+          setBulkResults([]);
+          setEeItems(json.eeItems);
+          setEeStats(json.eeStats ?? null);
+          setEeBrandFilter("ALL");
+          setEeInStockOnly(true);
+          setEeAmazonOkOnly(true);
+          setEeSolidOnly(true);
+          setEeSaleOnly(true);
+        } else {
+          ingestParsedTable(json.fileName, json.headers, json.rows);
+        }
+      } catch (err: unknown) {
+        setBulkError(
+          err instanceof Error ? err.message : "Failed to upload XLSX file."
+        );
+      } finally {
+        setIsParsingSheet(false);
+      }
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => ingestCsvString(file.name, String(reader.result || ""));
+    reader.readAsText(file);
+  };
+
+  const filteredEeItems = useMemo(() => {
+    if (!eeItems) return [];
+    return eeItems
+      .filter((it) => {
+        if (!it.upc) return false;
+        if (eeInStockOnly && !it.isInStock) return false;
+        if (eeAmazonOkOnly && !it.isAmazonPermitted) return false;
+        if (eeSolidOnly && it.isAssortment) return false;
+        if (eeSaleOnly && (it.discountPct < 20 || it.priceAnomalyWarning)) {
+          return false;
+        }
+        if (eeBrandFilter !== "ALL" && it.brand !== eeBrandFilter) return false;
+        return true;
+      })
+      .sort((a, b) => b.discountPct - a.discountPct);
+  }, [
+    eeItems,
+    eeInStockOnly,
+    eeAmazonOkOnly,
+    eeSolidOnly,
+    eeSaleOnly,
+    eeBrandFilter,
+  ]);
+
   const handleBulkScanRun = async () => {
-    if (csvRows.length === 0) return;
+    const isEeMode = eeItems !== null;
+    if (!isEeMode && csvRows.length === 0) return;
+    if (isEeMode && filteredEeItems.length === 0) return;
+
     setIsBulkScanning(true);
     setBulkError(null);
     setBulkResults([]);
 
-    const inputRows: BulkScanInputRow[] = csvRows.map((cells, idx) => ({
-      rowId: `row-${idx + 1}`,
-      identifier: colId >= 0 ? cells[colId] || "" : "",
-      title: colTitle >= 0 ? cells[colTitle] || "" : "",
-      unitCost: colCost >= 0 ? parseNum(cells[colCost]) : 0,
-      estSalePrice: colPrice >= 0 ? parseNum(cells[colPrice]) : 0,
-      bsr: colBsr >= 0 ? parseNum(cells[colBsr]) || null : null,
-      category: colCategory >= 0 ? cells[colCategory] || undefined : undefined,
-      weightOz: colWeight >= 0 ? parseNum(cells[colWeight]) || undefined : undefined,
-      packSize: colPack >= 0 ? Math.max(1, parseNum(cells[colPack]) || 1) : 1,
-    }));
+    const inputRows: BulkScanInputRow[] = isEeMode
+      ? filteredEeItems.map((it, idx) => ({
+          rowId: `ee-${idx + 1}-${it.itemNo}`,
+          identifier: it.upc,
+          title: `${it.brand} · ${it.title}${it.discountPct >= 20 ? ` (${it.discountPct}% OFF)` : ""} [Case ${it.casePack} = $${it.minCaseCost.toFixed(2)}]`,
+          unitCost: it.effectiveUnitCost,
+          // When SP-API is live, pass 0 so Amazon pulls real Buy Box; offline uses 2x keystone retail estimate for triage
+          estSalePrice: spStatus?.configured ? 0 : it.estKeystoneRetail,
+          bsr: null,
+          category: "Toys & Games",
+          weightOz: 14,
+          packSize: 1,
+        }))
+      : csvRows.map((cells, idx) => ({
+          rowId: `row-${idx + 1}`,
+          identifier: colId >= 0 ? cells[colId] || "" : "",
+          title: colTitle >= 0 ? cells[colTitle] || "" : "",
+          unitCost: colCost >= 0 ? parseNum(cells[colCost]) : 0,
+          estSalePrice: colPrice >= 0 ? parseNum(cells[colPrice]) : 0,
+          bsr: colBsr >= 0 ? parseNum(cells[colBsr]) || null : null,
+          category: colCategory >= 0 ? cells[colCategory] || undefined : undefined,
+          weightOz: colWeight >= 0 ? parseNum(cells[colWeight]) || undefined : undefined,
+          packSize: colPack >= 0 ? Math.max(1, parseNum(cells[colPack]) || 1) : 1,
+        }));
 
     setBulkProgress({ done: 0, total: inputRows.length });
 
@@ -2286,11 +2399,13 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                   Bulk Wholesale Price Sheet &amp; Manifest Scanner
                 </h3>
                 <p className="text-xs text-[#5F666D] mt-0.5">
-                  Upload any distributor CSV (UPCs/ASINs + wholesale unit
-                  costs).{" "}
+                  Upload any distributor <strong>.xlsx</strong> or{" "}
+                  <strong>.csv</strong> catalog (auto-detects{" "}
+                  <strong>EE Distribution</strong> feeds — stripping out-of-stock,
+                  Amazon-restricted, and assortment cases automatically).{" "}
                   {spStatus?.configured
                     ? "SP-API is live — each row will automatically pull Amazon Buy Box, BSR, your gating status, and exact FBA/FBM fees."
-                    : "In Estimator Mode, include an Estimated Price / MSRP column (or load the sample sheet below) to test batch scoring immediately."}
+                    : "Before SP-API is connected, EE Distribution sheets use keystone 2× wholesale retail estimates so you can immediately rank deep-sale SKUs and click Keepa/Gate links."}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -2305,28 +2420,31 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DCE1DF] bg-[#F8F9F8] text-xs font-semibold text-[#171A1D] hover:border-[#0F766E] hover:text-[#0F766E] transition cursor-pointer"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  Load Sample 10-SKU Wholesale Sheet
+                  Load Sample Sheet
                 </button>
                 <button
                   type="button"
                   onClick={() => csvFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0F766E] text-white text-xs font-semibold hover:bg-[#0D655E] transition cursor-pointer"
+                  disabled={isParsingSheet}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0F766E] text-white text-xs font-semibold hover:bg-[#0D655E] disabled:opacity-50 transition cursor-pointer"
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  Upload Supplier CSV
+                  {isParsingSheet ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  {isParsingSheet
+                    ? "Parsing Spreadsheet..."
+                    : "Upload Supplier XLSX / CSV"}
                 </button>
                 <input
                   ref={csvFileInputRef}
                   type="file"
-                  accept=".csv,text/csv"
+                  accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (!f) return;
-                    const reader = new FileReader();
-                    reader.onload = () =>
-                      ingestCsvString(f.name, String(reader.result || ""));
-                    reader.readAsText(f);
+                    if (f) void handleSheetFileUpload(f);
                     e.target.value = "";
                   }}
                 />
@@ -2336,6 +2454,105 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
             {bulkError && (
               <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#B91C1C]">
                 {bulkError}
+              </div>
+            )}
+
+            {/* EE Distribution Auto-Detected Smart Filter Panel */}
+            {eeItems && eeStats && (
+              <div className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5]/60 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="px-2 py-0.5 rounded-full bg-[#0F766E] text-white text-[10px] font-bold uppercase tracking-wider">
+                        EE Distribution Feed Detected
+                      </span>
+                      <span className="text-xs font-semibold text-[#171A1D] font-mono">
+                        {csvFileName}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#065F46] mt-1">
+                      Parsed <strong>{eeStats.totalRaw.toLocaleString()}</strong>{" "}
+                      raw SKUs → automatically flagged{" "}
+                      <strong>{eeStats.outOfStockRemoved}</strong> out-of-stock
+                      &amp;{" "}
+                      <strong>{eeStats.amazonRestrictedRemoved}</strong>{" "}
+                      Amazon-restricted rows →{" "}
+                      <strong>{eeStats.solidAmazonInStockCount}</strong> solid
+                      in-stock Amazon-permitted SKUs (
+                      <strong>{eeStats.onSaleCount}</strong> on ≥20% wholesale
+                      sale).
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleBulkScanRun()}
+                    disabled={isBulkScanning || filteredEeItems.length === 0}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F766E] text-white text-xs font-semibold hover:bg-[#0D655E] disabled:opacity-50 transition cursor-pointer shrink-0"
+                  >
+                    {isBulkScanning ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Scanning {bulkProgress.done}/{bulkProgress.total}...
+                      </>
+                    ) : (
+                      <>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                        Scan {filteredEeItems.length} Filtered SKUs
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-[#A7F3D0]/70 text-xs">
+                  <label className="inline-flex items-center gap-1.5 font-medium text-[#171A1D] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={eeInStockOnly}
+                      onChange={(e) => setEeInStockOnly(e.target.checked)}
+                    />
+                    In Stock Only
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 font-medium text-[#171A1D] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={eeAmazonOkOnly}
+                      onChange={(e) => setEeAmazonOkOnly(e.target.checked)}
+                    />
+                    Amazon-Permitted Only
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 font-medium text-[#171A1D] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={eeSolidOnly}
+                      onChange={(e) => setEeSolidOnly(e.target.checked)}
+                    />
+                    Solid Cases Only (Skip Assortments)
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-[#047857] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={eeSaleOnly}
+                      onChange={(e) => setEeSaleOnly(e.target.checked)}
+                    />
+                    Wholesale Sale ≥20% Off Only
+                  </label>
+
+                  <select
+                    value={eeBrandFilter}
+                    onChange={(e) => setEeBrandFilter(e.target.value)}
+                    className="ml-auto px-2.5 py-1.5 rounded-lg border border-[#A7F3D0] bg-white text-xs font-medium text-[#171A1D]"
+                  >
+                    <option value="ALL">
+                      All Brands ({eeStats.brands.length})
+                    </option>
+                    {eeStats.brands.slice(0, 40).map((b) => (
+                      <option key={b.name} value={b.name}>
+                        {b.name} ({b.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             )}
 
@@ -2642,6 +2859,15 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                           </td>
                           <td className="py-2.5 px-3 text-right">
                             <div className="inline-flex items-center gap-1">
+                              <a
+                                href={row.links.amazonUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                title="View on Amazon"
+                                className="px-2 py-1 rounded-md bg-[#F8F9F8] text-[#171A1D] border border-[#DCE1DF] text-[10px] font-semibold hover:bg-[#ECFDF5] hover:text-[#0F766E]"
+                              >
+                                Amz
+                              </a>
                               <a
                                 href={
                                   row.gatingApprovalUrl ||
