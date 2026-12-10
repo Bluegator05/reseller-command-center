@@ -654,8 +654,14 @@
       pushUnique(step3Candidates, "Midi", "Mini", "Maxi", "Casual", "Other");
     }
     if (/\b(sweater|cardigan|knit|jumper|pullover|turtleneck)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
-      pushUnique(step2Candidates, "Tops", "Jumpers & sweaters", "Sweaters", "Knitwear");
-      pushUnique(step3Candidates, "Sweaters", "Cardigans", "Jumpers", "Knitwear", "Long sleeve tops", "Other");
+      const isCardigan = /\bcardigan\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`);
+      if (isCardigan) {
+        pushUnique(step2Candidates, "Cardigans", "Sweaters", "Jumpers & sweaters", "Jumpers", "Knitwear", "Tops");
+        pushUnique(step3Candidates, "Cardigans", "Sweaters", "Jumpers", "Knitwear", "Long sleeve tops", "Other");
+      } else {
+        pushUnique(step2Candidates, "Sweaters", "Jumpers & sweaters", "Cardigans", "Jumpers", "Knitwear", "Tops");
+        pushUnique(step3Candidates, "Sweaters", "Cardigans", "Jumpers", "Knitwear", "Long sleeve tops", "Other");
+      }
     }
     if (/\b(blouse|tunic|tank|camisole|crop top|bodysuit|shirt|tee|t shirt|polo|top)\b/.test(`${titleNorm} ${norm(cat)} ${norm(subcat)}`)) {
       pushUnique(step2Candidates, "Tops", "Shirts", "T-shirts");
@@ -688,8 +694,47 @@
     pushUnique(step2Candidates, cat, subcat, "Tops", "Other");
     pushUnique(step3Candidates, subcat, cat, "Other");
 
+    // Inspect both the option's own text AND any enclosing group / preceding section header ("Men" / "Women" / "Kids")
+    const getOptionContextText = (el) => {
+      if (!el) return "";
+      const own = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const group = el.closest?.('[role="group"], optgroup');
+      let groupLabel = group?.getAttribute?.("aria-label") || group?.getAttribute?.("label") || "";
+      if (!groupLabel && group) {
+        const lblId = group.getAttribute("aria-labelledby");
+        if (lblId) {
+          groupLabel = (document.getElementById(lblId)?.textContent || "").trim();
+        } else {
+          const firstHeading = group.querySelector("h1, h2, h3, h4, p, span, div");
+          const ht = (firstHeading?.textContent || "").replace(/\s+/g, " ").trim();
+          if (/^(?:men(?:'s)?|menswear|women(?:'s)?|womenswear|kids'?)$/i.test(ht)) {
+            groupLabel = ht;
+          }
+        }
+      }
+      if (!groupLabel) {
+        // Walk previous siblings (and parent's previous siblings) to detect flat list section headers like "Men" / "Women"
+        let node = el;
+        for (let up = 0; up < 2 && node && !groupLabel; up++) {
+          let prev = node.previousElementSibling;
+          let steps = 0;
+          while (prev && steps < 40) {
+            const pt = (prev.textContent || "").replace(/\s+/g, " ").trim();
+            if (/^(?:men(?:'s)?|menswear|women(?:'s)?|womenswear|kids'?)$/i.test(pt)) {
+              groupLabel = pt;
+              break;
+            }
+            prev = prev.previousElementSibling;
+            steps++;
+          }
+          node = node.parentElement;
+        }
+      }
+      return `${groupLabel} ${own}`.trim();
+    };
+
     const rejectWrongGender = (el) =>
-      isOptionWrongGender(el?.textContent || "", targetGender);
+      isOptionWrongGender(getOptionContextText(el), targetGender);
 
     // 2b. If Depop renders a separate Department / Gender dropdown before Category, fill it first!
     if (depopDept) {
@@ -729,42 +774,59 @@
       return false;
     }
 
-    const { triggerEl, toggleBtn } = catControl;
+    const { triggerEl, toggleBtn, container: catContainer } = catControl;
 
-    // If Depop already auto-filled a valid Category matching targetGender, keep it!
+    const clearCategoryControl = async () => {
+      const clearBtn = catContainer
+        ? Array.from(catContainer.querySelectorAll('button, [role="button"]')).find(
+            (b) => isVisible(b) && b !== triggerEl && isClearButton(b)
+          )
+        : null;
+      if (clearBtn) {
+        clickElementRobust(clearBtn);
+        await sleep(300);
+      }
+      if (triggerEl.tagName === "INPUT" && !triggerEl.readOnly && getControlCurrentValue(triggerEl)) {
+        setNativeValue(triggerEl, "");
+        await sleep(250);
+      }
+    };
+
+    // If Depop already auto-filled a valid Category matching targetGender, keep it; if wrong gender, clear it!
     const existingCatVal = getControlCurrentValue(triggerEl);
-    if (
-      existingCatVal &&
-      !/^(?:select|choose|search)/i.test(existingCatVal) &&
-      (!targetGender || !isOptionWrongGender(existingCatVal, targetGender))
-    ) {
-      debugLog.push(`Category: kept Depop auto-fill "${existingCatVal.slice(0, 56)}"`);
-      return true;
+    if (existingCatVal && !/^(?:select|choose|search)/i.test(existingCatVal)) {
+      if (!targetGender || !isOptionWrongGender(existingCatVal, targetGender)) {
+        debugLog.push(`Category: kept Depop auto-fill "${existingCatVal.slice(0, 56)}"`);
+        return true;
+      }
+      debugLog.push(`Category: clearing wrong-gender auto-fill "${existingCatVal.slice(0, 56)}"`);
+      await clearCategoryControl();
     }
 
-    triggerEl.scrollIntoView({ block: "center" });
-    await sleep(160);
-    clickElementRobust(triggerEl);
-    await sleep(400);
-
-    let menuOpts = collectOpenMenuOptions(triggerEl);
-    if (menuOpts.length === 0 && toggleBtn) {
-      clickElementRobust(toggleBtn);
+    const openCategoryMenu = async () => {
+      triggerEl.scrollIntoView({ block: "center" });
+      await sleep(160);
+      clickElementRobust(triggerEl);
       await sleep(400);
-      menuOpts = collectOpenMenuOptions(triggerEl);
-    }
-    if (menuOpts.length === 0) {
-      triggerEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-      await sleep(400);
-      menuOpts = collectOpenMenuOptions(triggerEl);
-    }
+      let opts = collectOpenMenuOptions(triggerEl);
+      if (opts.length === 0 && toggleBtn) {
+        clickElementRobust(toggleBtn);
+        await sleep(400);
+        opts = collectOpenMenuOptions(triggerEl);
+      }
+      if (opts.length === 0) {
+        triggerEl.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+        await sleep(400);
+        opts = collectOpenMenuOptions(triggerEl);
+      }
+      return opts;
+    };
 
     const finishCategoryCascade = async (stepLabel) => {
       for (let depth = 0; depth < 3; depth++) {
         await sleep(450);
         const subOpts = collectOpenMenuOptions(triggerEl);
         if (subOpts.length === 0) break;
-        // Stop if we're still looking at top-level Women/Men options (menu didn't advance)
         const stillTopGender =
           subOpts.some((o) => /^(?:women(?:'s)?|womenswear)\b/i.test((o.textContent || "").trim())) &&
           subOpts.some((o) => /^(?:men(?:'s)?|menswear)\b/i.test((o.textContent || "").trim()));
@@ -773,6 +835,7 @@
         const cands = depth === 0 ? [...step2Candidates, ...step3Candidates] : [...step3Candidates, ...step2Candidates];
         const subHit =
           matchOptionElement(subOpts, cands, rejectWrongGender) ||
+          subOpts.find((o) => !rejectWrongGender(o) && /^other$/i.test((o.textContent || "").trim())) ||
           subOpts.find((o) => !rejectWrongGender(o));
         if (!subHit) break;
         subHit.scrollIntoView({ block: "center" });
@@ -782,111 +845,176 @@
       }
     };
 
-    // 3. Cascading Category Menu check (Step 1 has top-level "Women" / "Women's" / "Men" / "Men's" / "Kids" options)
-    const hasTopLevelGenderOpts =
-      depopDept &&
-      menuOpts.some((o) => /^(?:women(?:'s)?|womenswear)\b/i.test((o.textContent || "").trim())) &&
-      menuOpts.some((o) => /^(?:men(?:'s)?|menswear)\b/i.test((o.textContent || "").trim()));
+    const trySelectCategoryOnce = async (requireExplicitGenderPrefix = false) => {
+      let menuOpts = await openCategoryMenu();
 
-    if (hasTopLevelGenderOpts) {
-      const deptOpt = matchOptionElement(
-        menuOpts,
-        [depopDept, `${depopDept}'s`, `${depopDept}s`, altDept],
-        rejectWrongGender
-      );
-      if (deptOpt) {
-        deptOpt.scrollIntoView({ block: "center" });
-        await sleep(120);
-        clickElementRobust(deptOpt);
-        debugLog.push(`Category cascade step 1: "${(deptOpt.textContent || "").replace(/\s+/g, " ").trim()}"`);
-        await finishCategoryCascade("cascade");
-        return true;
+      // If open dropdown has a clickable Women/Men/Kids tab or section button, click target gender tab first!
+      if (depopDept && menuOpts.length > 0) {
+        const menuContainer =
+          menuOpts[0].closest?.('[role="listbox"], [role="dialog"], [role="menu"], ul')
+            ?.parentElement || menuOpts[0].parentElement;
+        if (menuContainer) {
+          const genderTab = Array.from(
+            menuContainer.querySelectorAll('button, [role="tab"], [role="menuitem"], [role="option"], li')
+          ).find((el) => {
+            if (!isVisible(el) || el.disabled) return false;
+            const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+            return (
+              new RegExp(`^(?:${depopDept}(?:'s)?|${altDept})$`, "i").test(t) &&
+              !isOptionWrongGender(t, targetGender)
+            );
+          });
+          if (genderTab && !menuOpts.includes(genderTab)) {
+            clickElementRobust(genderTab);
+            await sleep(450);
+            debugLog.push(`Category: switched gender tab -> "${(genderTab.textContent || "").trim()}"`);
+            menuOpts = collectOpenMenuOptions(triggerEl);
+          }
+        }
       }
-    }
 
-    // 3b. Direct category menu (when Department was selected separately or Category menu lists Tops/Dresses/Shoes directly)
-    const directCatHit = matchOptionElement(
-      menuOpts,
-      [...step2Candidates, ...step3Candidates],
-      rejectWrongGender
-    );
-    if (directCatHit) {
-      directCatHit.scrollIntoView({ block: "center" });
-      await sleep(120);
-      clickElementRobust(directCatHit);
-      debugLog.push(
-        `Category: selected direct "${(directCatHit.textContent || "").replace(/\s+/g, " ").trim().slice(0, 56)}"`
-      );
-      await finishCategoryCascade("sub");
-      return true;
-    }
+      // 3. Cascading Category Menu check (Step 1 has top-level "Women" / "Women's" / "Men" / "Men's" / "Kids" options)
+      const hasTopLevelGenderOpts =
+        depopDept &&
+        menuOpts.some((o) => /^(?:women(?:'s)?|womenswear)\b/i.test((o.textContent || "").trim())) &&
+        menuOpts.some((o) => /^(?:men(?:'s)?|menswear)\b/i.test((o.textContent || "").trim()));
 
-    // 4. Flat / searchable Category combobox — use clean queries (no literal "/" which breaks Depop search!)
-    const flatCandidates = [];
-    if (depopDept) {
-      for (const s of [...step3Candidates.slice(0, 2), ...step2Candidates.slice(0, 3)]) {
-        pushUnique(flatCandidates, `${depopDept} ${s}`, `${depopDept} / ${s}`);
-      }
-      pushUnique(flatCandidates, depopDept, `${depopDept}'s`, altDept);
-    }
-    pushUnique(flatCandidates, ...step3Candidates.slice(0, 2), ...step2Candidates.slice(0, 2));
-
-    let hit = matchOptionElement(menuOpts, flatCandidates, rejectWrongGender);
-    if (!hit && triggerEl.tagName === "INPUT" && !triggerEl.readOnly) {
-      const searchQueries = [];
-      if (depopDept) {
-        pushUnique(
-          searchQueries,
-          `${depopDept} ${step3Candidates[0] || ""}`.trim(),
-          `${depopDept} ${step2Candidates[0] || ""}`.trim(),
-          step3Candidates[0],
-          step2Candidates[0],
-          depopDept
+      if (hasTopLevelGenderOpts) {
+        const deptOpt = matchOptionElement(
+          menuOpts,
+          [depopDept, `${depopDept}'s`, `${depopDept}s`, altDept],
+          rejectWrongGender
         );
-      } else {
-        pushUnique(searchQueries, step3Candidates[0], step2Candidates[0], "Other");
+        if (deptOpt) {
+          deptOpt.scrollIntoView({ block: "center" });
+          await sleep(120);
+          clickElementRobust(deptOpt);
+          debugLog.push(`Category cascade step 1: "${(deptOpt.textContent || "").replace(/\s+/g, " ").trim()}"`);
+          await finishCategoryCascade("cascade");
+          return true;
+        }
       }
 
-      for (const query of searchQueries.slice(0, 5)) {
-        setNativeValue(triggerEl, query);
-        await sleep(600);
-        menuOpts = collectOpenMenuOptions(triggerEl);
-        const genderStrictReject = (o) => {
-          const txt = (o?.textContent || "").trim();
+      // 3b. Direct category menu (only when option context isn't wrong gender, and not forcing explicit prefix retry)
+      if (!requireExplicitGenderPrefix) {
+        const directReject = (o) => {
           if (rejectWrongGender(o)) return true;
-          if (targetGender && !isTextGenderMatch(txt, targetGender) && /[\/›>-]/.test(txt)) {
+          const ctx = getOptionContextText(o);
+          if (targetGender && /[\/›>-]/.test(ctx) && !isTextGenderMatch(ctx, targetGender)) {
             return true;
           }
           return false;
         };
-        hit =
-          matchOptionElement(menuOpts, [query, ...flatCandidates], genderStrictReject) ||
-          menuOpts.find((o) => !genderStrictReject(o));
-        if (hit) break;
+        const directCatHit = matchOptionElement(
+          menuOpts,
+          [...step2Candidates, ...step3Candidates],
+          directReject
+        );
+        if (directCatHit) {
+          directCatHit.scrollIntoView({ block: "center" });
+          await sleep(120);
+          clickElementRobust(directCatHit);
+          debugLog.push(
+            `Category: selected direct "${getOptionContextText(directCatHit).slice(0, 56)}"`
+          );
+          await finishCategoryCascade("sub");
+          return true;
+        }
+      }
+
+      // 4. Flat / searchable Category combobox — use clean queries (no literal "/" which breaks Depop search!)
+      const flatCandidates = [];
+      if (depopDept) {
+        for (const s of [...step2Candidates.slice(0, 3), ...step3Candidates.slice(0, 2)]) {
+          pushUnique(flatCandidates, `${depopDept} > ${s}`, `${depopDept} ${s}`, `${depopDept} / ${s}`);
+        }
+        pushUnique(flatCandidates, depopDept, `${depopDept}'s`, altDept);
+      }
+      if (!requireExplicitGenderPrefix) {
+        pushUnique(flatCandidates, ...step2Candidates.slice(0, 2), ...step3Candidates.slice(0, 2));
+      }
+
+      const genderStrictReject = (o) => {
+        const ctx = getOptionContextText(o);
+        if (rejectWrongGender(o)) return true;
+        if (targetGender && (requireExplicitGenderPrefix || /[\/›>-]/.test(ctx))) {
+          if (!isTextGenderMatch(ctx, targetGender)) return true;
+        }
+        return false;
+      };
+
+      let hit = matchOptionElement(menuOpts, flatCandidates, genderStrictReject);
+      if (!hit && triggerEl.tagName === "INPUT" && !triggerEl.readOnly) {
+        const searchQueries = [];
+        if (depopDept) {
+          pushUnique(
+            searchQueries,
+            `${depopDept} ${step2Candidates[0] || ""}`.trim(),
+            `${depopDept} ${step3Candidates[0] || ""}`.trim(),
+            `${depopDept} > ${step2Candidates[0] || ""}`.trim(),
+            depopDept,
+            step2Candidates[0],
+            step3Candidates[0]
+          );
+        } else {
+          pushUnique(searchQueries, step2Candidates[0], step3Candidates[0], "Other");
+        }
+
+        for (const query of searchQueries.slice(0, 6)) {
+          setNativeValue(triggerEl, query);
+          await sleep(600);
+          menuOpts = collectOpenMenuOptions(triggerEl);
+          hit =
+            matchOptionElement(menuOpts, [query, ...flatCandidates], genderStrictReject) ||
+            menuOpts.find((o) => !genderStrictReject(o));
+          if (hit) break;
+        }
+      }
+
+      if (hit) {
+        hit.scrollIntoView({ block: "center" });
+        await sleep(120);
+        clickElementRobust(hit);
+        debugLog.push(
+          `Category: selected "${getOptionContextText(hit).slice(0, 56)}"`
+        );
+        await finishCategoryCascade("post-search");
+        return true;
+      }
+
+      const seenSample = menuOpts
+        .slice(0, 8)
+        .map((o) => getOptionContextText(o).slice(0, 28))
+        .filter(Boolean);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await sleep(150);
+      debugLog.push(
+        `Category: no ${depopDept || "matching"} option found (ctrl=${triggerEl.tagName}${triggerEl.readOnly ? ":ro" : ""}, opts=${menuOpts.length}, saw=[${seenSample.join(" | ")}])`
+      );
+      return false;
+    };
+
+    // Attempt 1 (normal) + hard post-selection gender guard with auto-clear & strict Women/Men retry!
+    let selected = await trySelectCategoryOnce(false);
+    await sleep(350);
+    let chosenVal = getControlCurrentValue(triggerEl);
+    if (selected && targetGender && chosenVal && isOptionWrongGender(chosenVal, targetGender)) {
+      debugLog.push(
+        `Category: REJECTED wrong-gender "${chosenVal}" (wanted ${depopDept}) — clearing & retrying strictly`
+      );
+      await clearCategoryControl();
+      selected = await trySelectCategoryOnce(true);
+      await sleep(350);
+      chosenVal = getControlCurrentValue(triggerEl);
+      if (selected && chosenVal && isOptionWrongGender(chosenVal, targetGender)) {
+        debugLog.push(
+          `Category: still wrong-gender "${chosenVal}" after retry — clearing so user can pick ${depopDept}`
+        );
+        await clearCategoryControl();
+        return false;
       }
     }
-
-    if (hit) {
-      hit.scrollIntoView({ block: "center" });
-      await sleep(120);
-      clickElementRobust(hit);
-      debugLog.push(
-        `Category: selected "${(hit.textContent || "").replace(/\s+/g, " ").trim().slice(0, 56)}"`
-      );
-      await finishCategoryCascade("post-search");
-      return true;
-    }
-
-    const seenSample = menuOpts
-      .slice(0, 8)
-      .map((o) => (o.textContent || "").replace(/\s+/g, " ").trim().slice(0, 28))
-      .filter(Boolean);
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    await sleep(150);
-    debugLog.push(
-      `Category: no ${depopDept || "matching"} option found (ctrl=${triggerEl.tagName}${triggerEl.readOnly ? ":ro" : ""}, opts=${menuOpts.length}, saw=[${seenSample.join(" | ")}])`
-    );
-    return false;
+    return selected;
   }
 
   async function clickButtonByText(patterns, helpers) {
@@ -1759,7 +1887,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.59 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.60 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {
