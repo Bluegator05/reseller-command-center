@@ -1789,7 +1789,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             }}
             onListEverywhere={async (row) => {
               const missing = (
-                ["etsy", "poshmark", "mercari", "depop", "facebook"] as Array<
+                ["poshmark", "mercari", "depop"] as Array<
                   Exclude<MarketplaceType, "ebay">
                 >
               ).filter(
@@ -1800,45 +1800,23 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
               const dispatchedChannels: string[] = [];
               const blockedChannels: string[] = [];
               for (const ch of missing) {
-                if (ch === "etsy") {
-                  const res = await fetch("/api/etsy/crosslist", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      itemId: row.item_id,
-                      publishImmediately: true,
-                    }),
-                  });
-                  const data = (await res.json()) as {
-                    results?: unknown[];
-                    errors?: Array<{ error?: string }>;
-                  };
-                  if (res.ok && (data.results?.length ?? 0) > 0) {
-                    dispatchedChannels.push("Etsy");
-                  } else {
-                    blockedChannels.push(
-                      `Etsy (${data.errors?.[0]?.error ? "policy blocked" : "skipped"})`
-                    );
-                  }
-                } else {
-                  const res = await fetch("/api/extension/jobs", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      itemId: row.item_id,
-                      marketplace: ch,
-                      action: "create",
-                    }),
-                  });
-                  if (res.ok) {
-                    dispatchedChannels.push(
-                      ch.charAt(0).toUpperCase() + ch.slice(1)
-                    );
-                  } else if (res.status === 422) {
-                    blockedChannels.push(
-                      `${ch.charAt(0).toUpperCase() + ch.slice(1)} (policy blocked)`
-                    );
-                  }
+                const res = await fetch("/api/extension/jobs", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    itemId: row.item_id,
+                    marketplace: ch,
+                    action: "create",
+                  }),
+                });
+                if (res.ok) {
+                  dispatchedChannels.push(
+                    ch.charAt(0).toUpperCase() + ch.slice(1)
+                  );
+                } else if (res.status === 422) {
+                  blockedChannels.push(
+                    `${ch.charAt(0).toUpperCase() + ch.slice(1)} (policy blocked)`
+                  );
                 }
               }
               await refreshInventory();
@@ -1849,7 +1827,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
                   : `${row.sku} Blocked on Remaining Channels`,
                 blockedChannels.length > 0
                   ? `Policy Guardrail skipped: ${blockedChannels.join(" · ")}.`
-                  : `Queued across ${dispatchedChannels.length} compliant marketplace${dispatchedChannels.length === 1 ? "" : "s"}.`
+                  : `Queued across ${dispatchedChannels.length} marketplace${dispatchedChannels.length === 1 ? "" : "s"} (Poshmark / Mercari / Depop).`
               );
             }}
             onUpdateExtensionJob={handleUpdateExtensionJob}

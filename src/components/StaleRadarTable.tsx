@@ -2119,7 +2119,7 @@ export function StaleRadarTable({
                       .length;
 
                   const missingChannels = (
-                    ["poshmark", "mercari", "etsy", "facebook"] as CrossListTarget[]
+                    ["poshmark", "mercari", "depop"] as CrossListTarget[]
                   ).filter(
                     (ch) =>
                       !row.cross_listings.some((c) => c.marketplace === ch) &&
@@ -2530,7 +2530,9 @@ export function StaleRadarTable({
                               <button
                                 type="button"
                                 disabled={isBusy}
-                                title={`1-Click List Everywhere (${missingChannels.length} remaining channels)`}
+                                title={`1-Click List Everywhere (${missingChannels
+                                  .map((c) => c.charAt(0).toUpperCase() + c.slice(1))
+                                  .join(", ")})`}
                                 onClick={() => handleRowListAll(row)}
                                 className="p-1 rounded-md text-[#0F766E] hover:bg-[#ECFDF5] transition cursor-pointer disabled:opacity-40"
                               >
