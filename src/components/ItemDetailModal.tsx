@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { estimateShippingRates } from "@/lib/shipping";
+import { applyBinLocationToSku, parseShelfBinLocation } from "@/lib/sku-bin";
 import { printThermalSkuLabels } from "@/lib/thermal-label";
 import { LiveProfitPreview } from "./LiveProfitPreview";
 import { MarketplaceIcon } from "./MarketplaceIcons";
@@ -406,16 +407,18 @@ function ItemDetailModalInner({
   }, [row]);
 
   const shelfMismatch = useMemo(() => {
-    const binMatch = binLocation.trim().match(/^Shelf\s+([A-Z])$/i);
-    const skuMatch = sku.match(/\bShelf\s+([A-Z])\b/i);
-    if (!binMatch || !skuMatch) return null;
-    const targetLetter = binMatch[1].toUpperCase();
-    const currentLetter = skuMatch[1].toUpperCase();
-    if (targetLetter === currentLetter) return null;
+    const parsedBin = parseShelfBinLocation(binLocation);
+    if (!parsedBin) return null;
+    const nextSku = applyBinLocationToSku(sku, binLocation);
+    if (!nextSku || nextSku === sku.trim()) return null;
+    const toLabel = parsedBin.subBin
+      ? `Shelf ${parsedBin.shelfId} Bin ${parsedBin.subBin}`
+      : `Shelf ${parsedBin.shelfId}`;
+    const existingShelfMatch = sku.match(/\bShelf\s+[A-Za-z0-9]+(?:\s+Bin\s+[A-Za-z0-9]+)?/i);
     return {
-      fromLabel: skuMatch[0],
-      toLabel: `Shelf ${targetLetter}`,
-      nextSku: sku.replace(/\bShelf\s+[A-Z]\b/i, `Shelf ${targetLetter}`),
+      fromLabel: existingShelfMatch ? existingShelfMatch[0] : "SKU",
+      toLabel,
+      nextSku,
     };
   }, [binLocation, sku]);
 

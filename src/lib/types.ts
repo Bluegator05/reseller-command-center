@@ -161,6 +161,7 @@ export interface ItemDetailUpdateRequest {
   quantity_available?: number;
   forceSyncSkuToEbay?: boolean;
   forceSyncQtyToEbay?: boolean;
+  syncSkuToBin?: boolean;
   forceReclaimDuplicateSku?: boolean;
   refreshPhotosFromEbay?: boolean;
   mercariShippingStatus?: "prepaid_verified" | "free_or_own" | null;

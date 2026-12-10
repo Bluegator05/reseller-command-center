@@ -40,6 +40,7 @@ import { SalesOrderDetailModal } from "./SalesOrderDetailModal";
 import { SourcingCompsPanel } from "./SourcingCompsPanel";
 import { StaleRadarTable } from "./StaleRadarTable";
 import { WatcherOffersPanel } from "./WatcherOffersPanel";
+import { applyBinLocationToSku } from "@/lib/sku-bin";
 import type {
   AutoDelistCascadeResult,
   ChannelJob,
@@ -1495,23 +1496,96 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             auditHistory={data.auditHistory ?? []}
             onOpenItemDetail={(row) => setDetailModalItemId(row.item_id)}
             onSetBinLocation={async (itemId, nextBin) => {
+              const existingActive = data.items.find((it) => it.item_id === itemId);
+              const existingDraft = data.draftItems.find((d) => d.id === itemId);
+              const prevSku = existingActive?.sku || existingDraft?.sku || "";
+              const optimisticSku = prevSku
+                ? applyBinLocationToSku(prevSku, nextBin)
+                : prevSku;
               setData((prev) => ({
                 ...prev,
                 items: prev.items.map((it) =>
-                  it.item_id === itemId ? { ...it, bin_location: nextBin } : it
+                  it.item_id === itemId
+                    ? {
+                        ...it,
+                        bin_location: nextBin,
+                        sku: optimisticSku || it.sku,
+                      }
+                    : it
                 ),
                 draftItems: prev.draftItems.map((d) =>
-                  d.id === itemId ? { ...d, bin_location: nextBin } : d
+                  d.id === itemId
+                    ? {
+                        ...d,
+                        bin_location: nextBin,
+                        sku: optimisticSku || d.sku,
+                      }
+                    : d
+                ),
+                salesOrders: prev.salesOrders.map((o) =>
+                  o.item_id === itemId
+                    ? {
+                        ...o,
+                        bin_location: nextBin,
+                        sku: optimisticSku || o.sku,
+                      }
+                    : o
                 ),
               }));
               try {
                 const res = await fetch("/api/inventory", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ itemId, bin_location: nextBin }),
+                  body: JSON.stringify({
+                    itemId,
+                    bin_location: nextBin,
+                    syncSkuToBin: true,
+                  }),
                 });
+                const payload = (await res.json()) as {
+                  item?: { sku?: string; bin_location?: string | null };
+                  ebaySkuSync?: {
+                    attempted?: boolean;
+                    synced?: boolean;
+                    method?: string;
+                    warning?: string;
+                  };
+                  error?: string;
+                };
                 if (!res.ok) {
-                  throw new Error("Could not update bin location");
+                  throw new Error(
+                    payload.error || "Could not update bin location"
+                  );
+                }
+                const savedSku = payload.item?.sku || optimisticSku;
+                if (savedSku && savedSku !== optimisticSku) {
+                  setData((prev) => ({
+                    ...prev,
+                    items: prev.items.map((it) =>
+                      it.item_id === itemId ? { ...it, sku: savedSku } : it
+                    ),
+                    draftItems: prev.draftItems.map((d) =>
+                      d.id === itemId ? { ...d, sku: savedSku } : d
+                    ),
+                    salesOrders: prev.salesOrders.map((o) =>
+                      o.item_id === itemId ? { ...o, sku: savedSku } : o
+                    ),
+                  }));
+                }
+                if (savedSku && savedSku !== prevSku) {
+                  if (payload.ebaySkuSync?.synced) {
+                    pushToast(
+                      "success",
+                      `Updated SKU → ${savedSku}`,
+                      `Saved ${nextBin} in Command Center & synced new SKU to eBay.`
+                    );
+                  } else if (payload.ebaySkuSync?.attempted) {
+                    pushToast(
+                      "info",
+                      `Updated Command Center SKU → ${savedSku}`,
+                      `Saved ${nextBin} in Command Center (eBay locked this SKU from editing, so your Command Center & Pick List will still show it).`
+                    );
+                  }
                 }
               } catch (err) {
                 pushToast(

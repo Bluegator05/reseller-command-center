@@ -298,8 +298,22 @@ export async function POST() {
             updated_at: syncedAt,
           };
 
-          // Sync Seller Hub SKU renames cleanly without crashing on unique constraint
-          if (offer.sku && offer.sku !== existingSku) {
+          // Sync Seller Hub SKU renames cleanly without crashing on unique constraint,
+          // while preserving Command Center local SKU overrides (e.g. Shelf Bin tags on REST-locked eBay listings).
+          const localSkuOverride =
+            typeof existingSpecs.local_sku_override === "string"
+              ? existingSpecs.local_sku_override.trim()
+              : "";
+          const lockedEbaySku =
+            typeof existingSpecs.ebay_locked_sku === "string"
+              ? existingSpecs.ebay_locked_sku.trim()
+              : "";
+          const preserveLocalSku =
+            Boolean(localSkuOverride) &&
+            localSkuOverride === existingSku &&
+            (!lockedEbaySku || offer.sku === lockedEbaySku);
+
+          if (offer.sku && offer.sku !== existingSku && !preserveLocalSku) {
             const occupant = skuToExisting.get(offer.sku);
             if (!occupant) {
               patch.sku = offer.sku;

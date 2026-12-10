@@ -22,6 +22,7 @@ import {
   clearPolicyBlockInSpecs,
   CROSS_LIST_MARKETPLACES,
 } from "@/lib/marketplace-compliance";
+import { applyBinLocationToSku } from "@/lib/sku-bin";
 import { getEnvReadiness, getSupabaseServerClient } from "@/lib/supabase";
 import type {
   CrossListMarketplace,
@@ -1152,10 +1153,16 @@ export async function PATCH(request: Request) {
       let previousSku: string | null = null;
       let previousQty: number | null = null;
       let existingSpecs: Record<string, unknown> = {};
-      const requestedSku =
+      let requestedSku =
         typeof updates.sku === "string" && updates.sku.length > 0
           ? updates.sku
           : null;
+      let autoDerivedSkuFromBin = false;
+      const wantsBinSkuSync =
+        Boolean(body.syncSkuToBin) &&
+        !requestedSku &&
+        typeof updates.bin_location === "string" &&
+        updates.bin_location.trim().length > 0;
       const requestedQty =
         typeof body.quantity_available === "number" &&
         Number.isFinite(body.quantity_available) &&
@@ -1165,7 +1172,12 @@ export async function PATCH(request: Request) {
 
       const hasMercariShippingPatch = body.mercariShippingStatus !== undefined;
 
-      if (requestedSku || requestedQty !== null || hasMercariShippingPatch) {
+      if (
+        requestedSku ||
+        wantsBinSkuSync ||
+        requestedQty !== null ||
+        hasMercariShippingPatch
+      ) {
         const { data: prevRow } = await supabase
           .from("inventory_items")
           .select("sku, item_specifics")
@@ -1182,6 +1194,18 @@ export async function PATCH(request: Request) {
           Number.isFinite(parsedPrevQty) && parsedPrevQty >= 1
             ? Math.floor(parsedPrevQty)
             : 1;
+
+        if (wantsBinSkuSync && previousSku) {
+          const derived = applyBinLocationToSku(
+            previousSku,
+            updates.bin_location as string
+          );
+          if (derived && derived !== previousSku) {
+            updates.sku = derived;
+            requestedSku = derived;
+            autoDerivedSkuFromBin = true;
+          }
+        }
       }
 
       if (requestedQty !== null || hasMercariShippingPatch) {
@@ -1226,7 +1250,11 @@ export async function PATCH(request: Request) {
           .neq("id", body.itemId)
           .maybeSingle();
 
-        if (conflictRow?.id) {
+        if (conflictRow?.id && autoDerivedSkuFromBin) {
+          // Don't fail the bin assignment if another item already has the exact derived SKU
+          delete updates.sku;
+          requestedSku = null;
+        } else if (conflictRow?.id) {
           const { count: activeListingCount } = await supabase
             .from("marketplace_listings")
             .select("id", { count: "exact", head: true })
@@ -1435,6 +1463,33 @@ export async function PATCH(request: Request) {
             }
           }
         }
+      }
+
+      // If SKU changed in Command Center, record a local_sku_override whenever eBay couldn't update
+      // (e.g. Sell Inventory REST-locked listings) so future Sync eBay runs never revert the SKU back!
+      if (skuChanged && effectiveSku) {
+        const baseSpecs: Record<string, unknown> =
+          data?.item_specifics && typeof data.item_specifics === "object"
+            ? { ...(data.item_specifics as Record<string, unknown>) }
+            : { ...existingSpecs };
+        if (ebaySkuSync?.synced) {
+          delete baseSpecs.local_sku_override;
+          delete baseSpecs.ebay_locked_sku;
+        } else {
+          const origLocked =
+            typeof baseSpecs.ebay_locked_sku === "string" &&
+            baseSpecs.ebay_locked_sku.trim()
+              ? baseSpecs.ebay_locked_sku.trim()
+              : previousSku || "";
+          baseSpecs.local_sku_override = effectiveSku;
+          if (origLocked) {
+            baseSpecs.ebay_locked_sku = origLocked;
+          }
+        }
+        await supabase
+          .from("inventory_items")
+          .update({ item_specifics: baseSpecs })
+          .eq("id", body.itemId);
       }
 
       let ebayPhotoSync:
