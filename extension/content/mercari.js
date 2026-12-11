@@ -2820,13 +2820,17 @@
 
             let matchedActive = collectActiveMatches();
 
-            // Try Mercari's Active Listings search box (fastest way to find items past page 1!)
+            // Try Mercari's My Listings table search box (NEVER the top global header search bar!)
             if (!matchedActive && targetTitles[0]) {
               const searchInput = Array.from(
                 document.querySelectorAll(
-                  'input[type="search"], input[placeholder*="search" i], input[aria-label*="search" i]'
+                  'input[type="search"], input[type="text"], input[placeholder*="search" i], input[aria-label*="search" i]'
                 )
-              ).find((el) => isVisibleEl(el) && !el.closest("#rcc-companion-hud"));
+              ).find((el) => {
+                if (!isVisibleEl(el) || el.closest("#rcc-companion-hud, header, nav")) return false;
+                const r = el.getBoundingClientRect();
+                return r.top > 75 && r.left > window.innerWidth * 0.35 && r.width >= 120;
+              });
 
               if (searchInput) {
                 const rawWords = targetTitles[0]
@@ -2931,6 +2935,24 @@
               return r.width > 40 && r.height > 20 && /^deactivate$/i.test((b.textContent || "").trim());
             });
 
+          const isMercari404Page = (textLower) => {
+            const t = (document.title || "").toLowerCase();
+            return (
+              t.includes("404") ||
+              t.includes("not found") ||
+              textLower.includes("page not found") ||
+              textLower.includes("item is no longer available") ||
+              textLower.includes("can't seem to find") ||
+              textLower.includes("couldn't find") ||
+              textLower.includes("cannot find") ||
+              textLower.includes("doesn't exist") ||
+              textLower.includes("does not exist") ||
+              textLower.includes("page you're looking for") ||
+              textLower.includes("something went wrong") ||
+              /\b404\b/.test(textLower)
+            );
+          };
+
           // Wait up to 4.5s for Mercari's React edit/item page to render
           const mcLoadStart = Date.now();
           while (Date.now() - mcLoadStart < 4500) {
@@ -2951,9 +2973,8 @@
               findDeactivateBtn() ||
               document.querySelector('a[href*="/sell/edit/"]') ||
               bodyLowerNow.includes("this item has sold") ||
-              bodyLowerNow.includes("item is no longer available") ||
-              bodyLowerNow.includes("page not found") ||
-              bodyLowerNow.includes("listing was deleted")
+              bodyLowerNow.includes("listing was deleted") ||
+              isMercari404Page(bodyLowerNow)
             ) {
               break;
             }
@@ -2986,13 +3007,12 @@
             return;
           }
 
-          // If this URL showed "page not found" / "no longer available",
-          // check Mercari Active Listings (and Drafts) before assuming it's gone!
+          // If this URL showed a Mercari 404 / "no longer available" page,
+          // search Mercari Active Listings (and Drafts) by title before giving up!
           if (
-            (bodyLower.includes("page not found") ||
-              bodyLower.includes("item is no longer available")) &&
+            isMercari404Page(bodyLower) &&
             !job._checkedActive &&
-            Number(job._redirectAttempt || 0) < 3
+            Number(job._redirectAttempt || 0) < 4
           ) {
             await chrome.runtime.sendMessage({
               type: "RCC_REDIRECT_DELIST_TAB",
@@ -3758,7 +3778,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.64 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.65 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
