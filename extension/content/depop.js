@@ -1887,7 +1887,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.66 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.67 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {

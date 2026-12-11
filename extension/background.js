@@ -4553,6 +4553,114 @@ async function importMarketplaceSales(marketplace, options = {}) {
       sales = injected?.[0]?.result || [];
     }
 
+    // Helper: hydrate Depop Selling Hub order detail pages in a live tab so React renders
+    // the actual /products/<slug> link, then fetch the SSR product page for the exact custom SKU & title!
+    const enrichGenericDepopOrdersInTab = async (tabId, orderList) => {
+      if (!tabId || !Array.isArray(orderList) || orderList.length === 0) return;
+      const isGeneric = (t) =>
+        /^\d+\s+items?\s+sold\s+to\b|^sold\s+to\s+@/i.test(String(t || "").trim());
+      const needsHydration = orderList
+        .filter((o) => (isGeneric(o.title) || (!o.sku && !o.externalListingId)) && /^DEPOP-\d{6,}$/.test(String(o.externalOrderId || "")))
+        .slice(0, 6);
+
+      for (const ord of needsHydration) {
+        const rawOrderId = String(ord.externalOrderId).replace(/^DEPOP-/, "");
+        const detailUrl = `https://www.depop.com/sellinghub/sold-items/${rawOrderId}`;
+        try {
+          await chrome.tabs.update(tabId, { url: detailUrl });
+          await waitForTabLoad(tabId, 1600, 12000);
+          const detailRes = await chrome.scripting.executeScript({
+            target: { tabId },
+            func: async () => {
+              const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+              const extractSku = (txt) => {
+                const m = String(txt || "").match(
+                  /\bSKU\s*[:#]\s*([A-Za-z0-9][A-Za-z0-9._\-\/\s]{2,55}?)(?=\s*(?:\r?\n|\\n|<|"|'|,|\||$))/i
+                );
+                return m ? m[1].replace(/\s+/g, " ").trim() : null;
+              };
+
+              let slug = null;
+              let sku = null;
+              let title = "";
+
+              const waitStart = Date.now();
+              while (Date.now() - waitStart < 5000) {
+                const prodLinks = Array.from(document.querySelectorAll('a[href*="/products/"]'));
+                for (const a of prodLinks) {
+                  const m = (a.getAttribute("href") || "").match(
+                    /\/products\/(?:edit\/|manage\/)?([a-z0-9][a-z0-9_-]{4,120})/i
+                  );
+                  if (m && !/^(create|new|drafts?|edit|manage)$/i.test(m[1])) {
+                    slug = m[1].replace(/\/+$/, "");
+                    const linkTxt = (a.innerText || a.textContent || "").replace(/\s+/g, " ").trim();
+                    if (linkTxt.length >= 4 && !/^(view|item|product|edit|manage)$/i.test(linkTxt)) {
+                      title = linkTxt.slice(0, 120);
+                    }
+                    break;
+                  }
+                }
+                const bodyTxt = document.body?.innerText || "";
+                if (!sku) sku = extractSku(bodyTxt);
+                if (slug || sku) break;
+                await sleep(350);
+              }
+
+              // Fetch SSR product page JSON-LD to grab exact custom SKU & full description title
+              if (slug && (!sku || !title)) {
+                try {
+                  const pRes = await fetch(`https://www.depop.com/products/${slug}/`, {
+                    credentials: "include",
+                  });
+                  if (pRes.ok) {
+                    const pHtml = await pRes.text();
+                    const ldMatches = pHtml.matchAll(
+                      /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+                    );
+                    for (const m of ldMatches) {
+                      try {
+                        const parsed = JSON.parse(m[1].trim());
+                        const objs = Array.isArray(parsed) ? parsed : [parsed];
+                        for (const o of objs) {
+                          if (o && typeof o.description === "string" && o.description.trim()) {
+                            if (!sku) sku = extractSku(o.description);
+                            if (!title) {
+                              const firstLine = o.description
+                                .split(/\r?\n/)
+                                .map((s) => s.trim())
+                                .find((s) => s.length >= 4 && !/^sku\s*[:#]/i.test(s));
+                              if (firstLine) title = firstLine.slice(0, 120);
+                            }
+                          }
+                        }
+                      } catch {
+                        // ignore malformed JSON-LD
+                      }
+                    }
+                    if (!sku) sku = extractSku(pHtml);
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+
+              return { slug, sku, title };
+            },
+          });
+          const enriched = detailRes?.[0]?.result;
+          if (enriched?.slug) ord.externalListingId = enriched.slug;
+          if (enriched?.sku) ord.sku = enriched.sku;
+          if (enriched?.title) {
+            ord.title = enriched.title;
+          } else if (enriched?.slug && isGeneric(ord.title)) {
+            ord.title = enriched.slug.replace(/[-_]+/g, " ").trim().slice(0, 120);
+          }
+        } catch {
+          // continue to next order
+        }
+      }
+    };
+
     // Step 1: Try Depop's actual Seller Hub Sold Items page first (sorted newest-first at top, no scrolling 180+ active items!)
     if (sales.length === 0) {
       const soldHubUrl = "https://www.depop.com/sellinghub/sold-items/";
@@ -4564,7 +4672,7 @@ async function importMarketplaceSales(marketplace, options = {}) {
         await showSalesHudOnTab(
           createdHub.id,
           "RCC · Scanning DEPOP Sold Items...",
-          "Reading newest sold orders from Depop Selling Hub...",
+          "Reading newest sold orders & custom SKUs from Depop Selling Hub...",
           "info"
         );
         const injected = await chrome.scripting.executeScript({
@@ -4573,11 +4681,14 @@ async function importMarketplaceSales(marketplace, options = {}) {
           args: ["depop"],
         });
         sales = injected?.[0]?.result || [];
+        await enrichGenericDepopOrdersInTab(createdHub.id, sales);
       } finally {
         if (createdTempTab && createdHub?.id) {
           chrome.tabs.remove(createdHub.id).catch(() => {});
         }
       }
+    } else if (targetTab?.id) {
+      await enrichGenericDepopOrdersInTab(targetTab.id, sales);
     }
 
     // Step 2 (Fallback): Open Depop public shop quietly and run 3-layer SOLD detection!
