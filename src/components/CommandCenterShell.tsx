@@ -12,6 +12,7 @@ import {
   CircleDollarSign,
   ClipboardList,
   Compass,
+  Copy,
   Info,
   Lock,
   Plus,
@@ -31,6 +32,7 @@ import { BuildRoadmapPanel } from "./BuildRoadmapPanel";
 import { BulkBuysPanel } from "./BulkBuysPanel";
 import { ChannelStatusStrip } from "./ChannelStatusStrip";
 import { CrossListDrawer } from "./CrossListDrawer";
+import { DuplicateAuditModal } from "./DuplicateAuditModal";
 import { ExtensionQueuePanel } from "./ExtensionQueuePanel";
 import { ItemDetailModal } from "./ItemDetailModal";
 import { ListingStudioPanel } from "./ListingStudioPanel";
@@ -175,6 +177,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
     null
   );
   const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [duplicateAuditOpen, setDuplicateAuditOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const pushToast = useCallback(
@@ -1346,6 +1349,19 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
                 </button>
               )}
 
+              {(activeTab === "radar" || activeTab === "bins") && (
+                <button
+                  id="btn-header-find-duplicates"
+                  type="button"
+                  onClick={() => setDuplicateAuditOpen(true)}
+                  title="Scan inventory for duplicate SKUs and active copies of recently sold items"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold border border-[#DCE1DE] bg-white text-[#14151A] hover:border-[#B45309] hover:text-[#B45309] transition cursor-pointer whitespace-nowrap"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Find Duplicates</span>
+                </button>
+              )}
+
               {activeTab === "radar" && (
                 <button
                   id="btn-header-sync-ebay"
@@ -2513,6 +2529,13 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
             "Updated across Sales Ledger, Bulk Buys, and Buyer Map."
           );
         }}
+      />
+
+      <DuplicateAuditModal
+        open={duplicateAuditOpen}
+        onClose={() => setDuplicateAuditOpen(false)}
+        onMutated={refreshInventory}
+        pushToast={pushToast}
       />
 
       <QuickAddItemModal
