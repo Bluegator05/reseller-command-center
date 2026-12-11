@@ -873,7 +873,25 @@ export async function POST(request: Request) {
           if (row.item_id) otherActiveIds.add(String(row.item_id));
         }
       }
-      const markSoldInvIds = paidSoldItemIds.filter((id) => !otherActiveIds.has(id));
+      const candidateMarkSoldIds = paidSoldItemIds.filter((id) => !otherActiveIds.has(id));
+      const multiQtySkipIds = new Set<string>();
+      for (let i = 0; i < candidateMarkSoldIds.length; i += 100) {
+        const { data: qtyCheckRows } = await supabase
+          .from("inventory_items")
+          .select("id, item_specifics")
+          .in("id", candidateMarkSoldIds.slice(i, i + 100));
+        for (const r of qtyCheckRows ?? []) {
+          const specs =
+            r.item_specifics && typeof r.item_specifics === "object"
+              ? (r.item_specifics as Record<string, unknown>)
+              : {};
+          const q = Number(specs.quantity_available);
+          if (Number.isFinite(q) && q > 1) {
+            multiQtySkipIds.add(String(r.id));
+          }
+        }
+      }
+      const markSoldInvIds = candidateMarkSoldIds.filter((id) => !multiQtySkipIds.has(id));
       for (let i = 0; i < markSoldInvIds.length; i += 100) {
         await supabase
           .from("inventory_items")

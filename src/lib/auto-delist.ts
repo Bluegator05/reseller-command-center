@@ -3,7 +3,11 @@ import {
   recordDemoJob,
   recordDemoSaleAndDelist,
 } from "./demo-store";
-import { isEbayConfigured, withdrawEbayOffer } from "./ebay";
+import {
+  isEbayConfigured,
+  updateEbayListingQuantity,
+  withdrawEbayOffer,
+} from "./ebay";
 import { deactivateEtsyListing, isEtsyConfigured } from "./etsy";
 import { roundCurrency } from "./stale-engine";
 import { getSupabaseServerClient, isSupabaseConfigured } from "./supabase";
@@ -120,13 +124,71 @@ export async function processSaleAndCascadeDelist(
   const marketplaceFees = roundCurrency(grossPrice * (feePct / 100));
   const shippingCost = roundCurrency(Number(input.shippingCost ?? 0));
 
-  // 2. Mark master item sold & update selling marketplace listing
-  await supabase
-    .from("inventory_items")
-    .update({ status: "sold", updated_at: nowIso })
-    .eq("id", item.id);
+  // 2. Check multi-quantity stock: if remaining units > 0, decrement qty & keep active instead of delisting!
+  const itemSpecs =
+    item.item_specifics && typeof item.item_specifics === "object"
+      ? { ...(item.item_specifics as Record<string, unknown>) }
+      : {};
+  const rawQtyAvail = Number(itemSpecs.quantity_available);
+  const qtyAvail =
+    Number.isFinite(rawQtyAvail) && rawQtyAvail > 1
+      ? Math.floor(rawQtyAvail)
+      : 1;
+  const hasRemainingStock = qtyAvail > 1;
+  const orderExtId =
+    input.externalOrderId || `ORD-${Date.now().toString().slice(-6)}`;
 
-  if (soldListing) {
+  if (hasRemainingStock) {
+    const prevDecremented = Array.isArray(itemSpecs.decremented_order_ids)
+      ? itemSpecs.decremented_order_ids.map(String)
+      : [];
+    const alreadyDecremented = prevDecremented.includes(orderExtId);
+    const nextQty = alreadyDecremented ? qtyAvail : Math.max(1, qtyAvail - 1);
+    const nextSpecs: Record<string, unknown> = {
+      ...itemSpecs,
+      quantity_available: String(nextQty),
+      decremented_order_ids: alreadyDecremented
+        ? prevDecremented
+        : [...prevDecremented.slice(-49), orderExtId],
+    };
+    await supabase
+      .from("inventory_items")
+      .update({
+        status: "active",
+        item_specifics: nextSpecs,
+        updated_at: nowIso,
+      })
+      .eq("id", item.id);
+
+    // Sync decremented quantity to eBay without ending the listing!
+    if (!alreadyDecremented && input.marketplace !== "ebay" && isEbayConfigured()) {
+      const ebayListing = itemListings.find(
+        (l) =>
+          l.marketplace === "ebay" &&
+          l.external_listing_id &&
+          (l.status === "active" || l.status === "draft")
+      );
+      if (ebayListing?.external_listing_id) {
+        await updateEbayListingQuantity({
+          listingId: ebayListing.external_listing_id,
+          sku: item.sku,
+          newQuantity: nextQty,
+        }).catch((err) => {
+          console.warn(
+            `[auto-delist] Failed decrementing eBay qty for ${item.sku} to ${nextQty}:`,
+            err
+          );
+        });
+      }
+    }
+  } else {
+    await supabase
+      .from("inventory_items")
+      .update({ status: "sold", updated_at: nowIso })
+      .eq("id", item.id);
+  }
+
+  if (soldListing && (!hasRemainingStock || input.marketplace !== "ebay")) {
     await supabase
       .from("marketplace_listings")
       .update({ status: "sold", last_synced_at: nowIso })
@@ -139,8 +201,7 @@ export async function processSaleAndCascadeDelist(
     .insert({
       item_id: item.id,
       marketplace: input.marketplace,
-      external_order_id:
-        input.externalOrderId || `ORD-${Date.now().toString().slice(-6)}`,
+      external_order_id: orderExtId,
       gross_sale_price: grossPrice,
       marketplace_fees: marketplaceFees,
       shipping_cost: shippingCost,
@@ -153,12 +214,14 @@ export async function processSaleAndCascadeDelist(
     throw orderError || new Error("Failed to insert sales_orders row");
   }
 
-  // 4. Cascade delist across all OTHER active/draft listings
-  const otherListings = itemListings.filter(
-    (l) =>
-      l.marketplace !== input.marketplace &&
-      (l.status === "active" || l.status === "draft")
-  );
+  // 4. Cascade delist across all OTHER active/draft listings (ONLY if out of stock!)
+  const otherListings = hasRemainingStock
+    ? []
+    : itemListings.filter(
+        (l) =>
+          l.marketplace !== input.marketplace &&
+          (l.status === "active" || l.status === "draft")
+      );
 
   const cascadedDelists: AutoDelistCascadeItem[] = [];
 
@@ -350,6 +413,7 @@ export async function cascadeDelistOtherChannelsForSoldItem(params: {
   externalOrderId: string;
   sku?: string;
   title?: string;
+  soldQuantity?: number;
   _includeSiblings?: boolean;
 }): Promise<AutoDelistCascadeItem[]> {
   const supabase = getSupabaseServerClient();
@@ -363,7 +427,7 @@ export async function cascadeDelistOtherChannelsForSoldItem(params: {
       .eq("item_id", params.itemId),
     supabase
       .from("inventory_items")
-      .select("sku, title")
+      .select("sku, title, item_specifics")
       .eq("id", params.itemId)
       .maybeSingle(),
   ]);
@@ -373,15 +437,87 @@ export async function cascadeDelistOtherChannelsForSoldItem(params: {
 
   const itemListings = (listingsData ?? []) as MarketplaceListing[];
 
-  // Mark selling channel's listing sold
+  // Multi-quantity protection: if this item has >1 units available in stock, NEVER delist
+  // other channels when 1 unit sells — instead decrement quantity_available & sync eBay qty!
+  const itemSpecs =
+    itemRow?.item_specifics && typeof itemRow.item_specifics === "object"
+      ? { ...(itemRow.item_specifics as Record<string, unknown>) }
+      : {};
+  const rawQtyAvail = Number(itemSpecs.quantity_available);
+  const qtyAvail =
+    Number.isFinite(rawQtyAvail) && rawQtyAvail > 1
+      ? Math.floor(rawQtyAvail)
+      : 1;
+  const soldQty = Math.max(1, Math.floor(Number(params.soldQuantity ?? 1) || 1));
+
+  // Mark selling channel's listing sold (only for single-unit channels when multi-qty, or always when out of stock)
   const soldListing = itemListings.find(
     (l) => l.marketplace === params.soldOnMarketplace
   );
-  if (soldListing && soldListing.status !== "sold") {
+  if (
+    soldListing &&
+    soldListing.status !== "sold" &&
+    (qtyAvail <= soldQty || params.soldOnMarketplace !== "ebay")
+  ) {
     await supabase
       .from("marketplace_listings")
       .update({ status: "sold", last_synced_at: nowIso })
       .eq("id", soldListing.id);
+  }
+
+  if (qtyAvail > soldQty) {
+    const orderKey = String(params.externalOrderId || "").trim();
+    const prevDecremented = Array.isArray(itemSpecs.decremented_order_ids)
+      ? itemSpecs.decremented_order_ids.map(String)
+      : [];
+    const alreadyDecremented = Boolean(
+      orderKey && prevDecremented.includes(orderKey)
+    );
+    const nextQty = alreadyDecremented
+      ? qtyAvail
+      : Math.max(1, qtyAvail - soldQty);
+
+    if (!alreadyDecremented) {
+      const nextSpecs: Record<string, unknown> = {
+        ...itemSpecs,
+        quantity_available: String(nextQty),
+        ...(orderKey
+          ? { decremented_order_ids: [...prevDecremented.slice(-49), orderKey] }
+          : {}),
+      };
+      await supabase
+        .from("inventory_items")
+        .update({
+          status: "active",
+          item_specifics: nextSpecs,
+          updated_at: nowIso,
+        })
+        .eq("id", params.itemId);
+
+      // Decrement live eBay quantity by soldQty without ending the listing!
+      if (params.soldOnMarketplace !== "ebay" && isEbayConfigured()) {
+        const ebayListing = itemListings.find(
+          (l) =>
+            l.marketplace === "ebay" &&
+            l.external_listing_id &&
+            (l.status === "active" || l.status === "draft")
+        );
+        if (ebayListing?.external_listing_id) {
+          await updateEbayListingQuantity({
+            listingId: ebayListing.external_listing_id,
+            sku: resolvedSku,
+            newQuantity: nextQty,
+          }).catch((err) => {
+            console.warn(
+              `[auto-delist] Failed decrementing eBay qty for multi-qty ${resolvedSku} to ${nextQty}:`,
+              err
+            );
+          });
+        }
+      }
+    }
+
+    return [];
   }
 
   const otherListings = itemListings.filter(
