@@ -764,8 +764,12 @@
           };
 
           const hasExplicitPoshmark404 = () => {
+            const title = (document.title || "").toLowerCase();
             const text = (document.body?.innerText || "").toLowerCase();
             return (
+              title.includes("page not found") ||
+              text.includes("the page you are looking for could not be found") ||
+              text.includes("could not be found") ||
               text.includes("page not found") ||
               text.includes("listing not found") ||
               text.includes("this listing has been deleted") ||
@@ -1207,6 +1211,7 @@
                 }
                 const checkHtml = (await checkRes.text()).toLowerCase();
                 if (
+                  checkHtml.includes("the page you are looking for could not be found") ||
                   checkHtml.includes("page not found") ||
                   checkHtml.includes("listing not found") ||
                   checkHtml.includes("this listing has been deleted") ||
