@@ -1106,7 +1106,8 @@
           let verifiedDeleted = false;
           let deleteBlockReason = null;
           const verifyStart = Date.now();
-          while (Date.now() - verifyStart < 7500) {
+          let lastApiCheckAt = 0;
+          while (Date.now() - verifyStart < 12000) {
             await sleep(450);
 
             if (/\/login\b|\/signin\b/i.test(window.location.pathname)) {
@@ -1133,16 +1134,59 @@
             const bodyNow = (document.body?.innerText || "").toLowerCase();
             if (
               bodyNow.includes("listing has been deleted") ||
+              bodyNow.includes("your listing has been deleted") ||
+              bodyNow.includes("listing was deleted") ||
               bodyNow.includes("successfully deleted") ||
               bodyNow.includes("listing deleted") ||
+              bodyNow.includes("listing removed") ||
               hasExplicitPoshmark404()
             ) {
               verifiedDeleted = true;
               break;
             }
 
-            // Proof C (after 4s): Delete button disappeared AND direct fetch confirms listing is gone
-            if (Date.now() - verifyStart > 4000 && realListingId && !findVisibleDeleteListingBtn()) {
+            // Proof C (after 3s, every 2.5s): Confirm directly via Poshmark's JSON API or listing URL
+            // (handles Vue SPA staying on /edit-listing or returning HTTP 200 shell / redirect after delete!)
+            const elapsed = Date.now() - verifyStart;
+            if (elapsed > 3000 && Date.now() - lastApiCheckAt > 2500 && realListingId) {
+              lastApiCheckAt = Date.now();
+              // 1. Check Poshmark's same-origin JSON endpoint first
+              try {
+                const apiRes = await fetch(
+                  `https://poshmark.com/vm-rest/posts/${realListingId}`,
+                  {
+                    credentials: "include",
+                    headers: { Accept: "application/json" },
+                  }
+                );
+                if (apiRes.status === 404 || apiRes.status === 410) {
+                  verifiedDeleted = true;
+                  break;
+                }
+                if (apiRes.ok) {
+                  const apiJson = await apiRes.json().catch(() => null);
+                  const invStatus = String(
+                    apiJson?.data?.inventory?.status ||
+                      apiJson?.inventory?.status ||
+                      apiJson?.data?.status ||
+                      ""
+                  ).toLowerCase();
+                  if (
+                    invStatus === "deleted" ||
+                    invStatus === "removed" ||
+                    invStatus === "not_for_sale" ||
+                    invStatus === "sold_out" ||
+                    apiJson?.data?.deleted === true
+                  ) {
+                    verifiedDeleted = true;
+                    break;
+                  }
+                }
+              } catch {
+                // fall through to HTML check
+              }
+
+              // 2. Fallback: Check listing page status, redirect away from listingId, or 404 text
               try {
                 const checkRes = await fetch(
                   `https://poshmark.com/listing/${realListingId}`,
@@ -1152,11 +1196,22 @@
                   verifiedDeleted = true;
                   break;
                 }
+                if (
+                  checkRes.redirected &&
+                  checkRes.url &&
+                  !checkRes.url.includes(realListingId) &&
+                  !/\/login\b|\/signin\b/i.test(checkRes.url)
+                ) {
+                  verifiedDeleted = true;
+                  break;
+                }
                 const checkHtml = (await checkRes.text()).toLowerCase();
                 if (
                   checkHtml.includes("page not found") ||
                   checkHtml.includes("listing not found") ||
-                  checkHtml.includes("this listing has been deleted")
+                  checkHtml.includes("this listing has been deleted") ||
+                  checkHtml.includes('"status":"deleted"') ||
+                  checkHtml.includes('"status":"not_for_sale"')
                 ) {
                   verifiedDeleted = true;
                   break;
@@ -1176,6 +1231,11 @@
           }
 
           if (verifiedDeleted) {
+            try {
+              await chrome.runtime.sendMessage({ type: "RCC_CLEAR_DELIST_WATCH" });
+            } catch {
+              // ignore
+            }
             await chrome.runtime.sendMessage({
               type: "RCC_JOB_STATUS_UPDATE",
               jobId: job.id,

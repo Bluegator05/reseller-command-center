@@ -5273,7 +5273,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       url.includes("poshmark.com") &&
       !url.includes("/edit-listing") &&
       (!delistWatch.listingId || !url.includes(delistWatch.listingId)) &&
-      (url.includes("/closet/") || url.includes("/feed") || /poshmark\.com\/?(\?|$)/i.test(url));
+      (url.includes("/closet/") ||
+        url.includes("/feed") ||
+        url.includes("/seller-hub") ||
+        url.includes("/my-listings") ||
+        url.includes("/shop") ||
+        /poshmark\.com\/?(\?|$)/i.test(url));
     confirmedNavigatedAway = leftEditPage;
   } else if (delistWatch.marketplace === "mercari") {
     const leftEditPage =
