@@ -35,9 +35,10 @@ export const DEFAULT_MAPPER_MODELS = [
 ] as const;
 
 export const DEFAULT_IMAGE_EDIT_MODELS = [
+  "gemini-nano-banana-3",
+  "gemini-nano-banana-2.1",
   "gemini-3.1-flash-image",
   "gemini-3.1-flash-image-preview",
-  "gemini-nano-banana-2.1",
   "gemini-3.1-flash-lite-image",
   "gemini-2.5-flash-image",
 ] as const;
@@ -326,7 +327,7 @@ export async function generateGeminiImageEdit(params: {
         }
         errors.push(detail);
 
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) {
           throw new Error(detail);
         }
         continue;
