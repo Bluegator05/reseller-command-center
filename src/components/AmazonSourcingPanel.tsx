@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Ban,
   BarChart3,
   BookOpen,
   Calculator,
@@ -58,6 +59,15 @@ import {
   saveCachedBulkScan,
   saveCachedSheet,
 } from "@/lib/amazon-cache";
+import {
+  findGatingMatch,
+  GATING_STATUS_META,
+  useGatingTracker,
+} from "@/lib/amazon-gating-tracker";
+import AmazonGatingTrackerTab from "@/components/AmazonGatingTrackerTab";
+import AmazonGatingQuickModal, {
+  type GatingModalDraft,
+} from "@/components/AmazonGatingQuickModal";
 import type { QuickAddItemRequest } from "@/lib/types";
 
 interface AmazonSourcingPanelProps {
@@ -374,7 +384,18 @@ export function AmazonSourcingPanel({
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const csvFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [subTab, setSubTab] = useState<"single" | "bulk" | "playbook">("single");
+  const [subTab, setSubTab] = useState<
+    "single" | "bulk" | "gating" | "playbook"
+  >("single");
+  const {
+    entries: gatingEntries,
+    upsertEntry: upsertGatingEntry,
+    updateEntry: updateGatingEntry,
+    removeEntry: removeGatingEntry,
+  } = useGatingTracker();
+  const [gatingModalDraft, setGatingModalDraft] =
+    useState<GatingModalDraft | null>(null);
+  const [hideBlocked, setHideBlocked] = useState(true);
   const [spStatus, setSpStatus] = useState<AmazonSpApiStatus | null>(null);
   const [showSpSetupModal, setShowSpSetupModal] = useState(false);
 
@@ -1135,6 +1156,18 @@ export function AmazonSourcingPanel({
         if (hideUnranked && r.bsr === null && r.mode === "live_sp_api") {
           return false;
         }
+        const trackerMatch = findGatingMatch(gatingEntries, {
+          asin: r.asin,
+          identifier: r.identifier,
+          brand: r.brand,
+        });
+        const isRowBlocked =
+          trackerMatch?.status === "blocked" ||
+          (r.gatingStatus === "not_eligible" &&
+            trackerMatch?.status !== "ungated");
+        if (hideBlocked && isRowBlocked) {
+          return false;
+        }
         if (
           bulkFilter === "winners" &&
           r.verdict !== "FBA_BUY" &&
@@ -1149,7 +1182,8 @@ export function AmazonSourcingPanel({
           q &&
           !r.title.toLowerCase().includes(q) &&
           !r.identifier.toLowerCase().includes(q) &&
-          !(r.asin || "").toLowerCase().includes(q)
+          !(r.asin || "").toLowerCase().includes(q) &&
+          !(r.brand || "").toLowerCase().includes(q)
         ) {
           return false;
         }
@@ -1163,12 +1197,26 @@ export function AmazonSourcingPanel({
         if (bsrA !== bsrB) return bsrA - bsrB;
         return b.fbaNetProfit - a.fbaNetProfit;
       });
-  }, [bulkResults, bulkFilter, hideUnranked, bulkSearch]);
+  }, [bulkResults, bulkFilter, hideUnranked, hideBlocked, gatingEntries, bulkSearch]);
 
   const bulkSummary = useMemo(() => {
-    const pool = bulkResults.filter(
+    const ranked = bulkResults.filter(
       (r) => !(hideUnranked && r.bsr === null && r.mode === "live_sp_api")
     );
+    const isRowBlocked = (r: BulkScanResultRow) => {
+      const trackerMatch = findGatingMatch(gatingEntries, {
+        asin: r.asin,
+        identifier: r.identifier,
+        brand: r.brand,
+      });
+      return (
+        trackerMatch?.status === "blocked" ||
+        (r.gatingStatus === "not_eligible" &&
+          trackerMatch?.status !== "ungated")
+      );
+    };
+    const blockedCount = ranked.filter(isRowBlocked).length;
+    const pool = hideBlocked ? ranked.filter((r) => !isRowBlocked(r)) : ranked;
     const fbaBuys = pool.filter((r) => r.verdict === "FBA_BUY");
     const fbmOnly = pool.filter((r) => r.verdict === "FBM_ONLY");
     const gated = pool.filter((r) => r.verdict === "GATED_APPLY");
@@ -1191,10 +1239,11 @@ export function AmazonSourcingPanel({
       fbaCount: fbaBuys.length,
       fbmCount: fbmOnly.length,
       gatedCount: gated.length,
+      blockedCount,
       totalTestSpend,
       avgWinnerRoi,
     };
-  }, [bulkResults, hideUnranked]);
+  }, [bulkResults, hideUnranked, hideBlocked, gatingEntries]);
 
   const exportBulkWinnersCsv = () => {
     const rowsToExport =
@@ -1338,6 +1387,23 @@ export function AmazonSourcingPanel({
             {bulkResults.length > 0 && (
               <span className="px-1.5 py-0.2 rounded-full bg-[#ECFDF5] text-[#0F766E] font-mono text-[10px]">
                 {bulkSummary.fbaCount + bulkSummary.fbmCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("gating")}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              subTab === "gating"
+                ? "bg-white text-[#0F766E] shadow-2xs"
+                : "text-[#5F666D] hover:text-[#171A1D]"
+            }`}
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            Gating Tracker
+            {gatingEntries.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-[#FFFBEB] text-[#B45309] font-mono text-[10px]">
+                {gatingEntries.length}
               </span>
             )}
           </button>
@@ -1668,6 +1734,64 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
               </div>
             </div>
 
+            {/* Live Amazon Restriction Reasons & Tracker Status */}
+            {(() => {
+              const singleMatch = findGatingMatch(gatingEntries, {
+                asin: liveSnapshot?.asin,
+                identifier,
+                brand: liveSnapshot?.brand,
+              });
+              const reasons = liveSnapshot?.gatingReasons ?? [];
+              if (reasons.length === 0 && !singleMatch) return null;
+              return (
+                <div
+                  className={`rounded-xl border p-3 text-xs space-y-1.5 ${
+                    singleMatch?.status === "blocked" ||
+                    currentGating === "not_eligible"
+                      ? "bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]"
+                      : singleMatch?.status === "ungated"
+                      ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
+                      : "bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      {singleMatch
+                        ? `Gating Tracker: ${
+                            GATING_STATUS_META[singleMatch.status].label
+                          }${
+                            singleMatch.scope === "brand" && singleMatch.brand
+                              ? ` (${singleMatch.brand} — Entire Brand)`
+                              : ""
+                          }`
+                        : "Amazon Restriction Details"}
+                    </div>
+                    {singleMatch &&
+                      singleMatch.status !== "blocked" &&
+                      singleMatch.requiredUnits && (
+                        <span className="font-mono font-bold px-2 py-0.5 rounded-full bg-white/80 border border-current text-[11px]">
+                          {singleMatch.unitsPurchased} /{" "}
+                          {singleMatch.requiredUnits} units purchased
+                        </span>
+                      )}
+                  </div>
+                  {reasons.length > 0 && (
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                      {reasons.map((msg, i) => (
+                        <li key={i}>{msg}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {singleMatch?.notes && (
+                    <div className="text-[11px] italic">
+                      Note: {singleMatch.notes}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* 1-Click Research & Gating Action Links */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#F0F2F1]">
               <div className="flex flex-wrap items-center gap-2">
@@ -1686,6 +1810,38 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                     : "Check Gating in Seller Central"}
                   <ExternalLink className="w-3 h-3" />
                 </a>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const existing = findGatingMatch(gatingEntries, {
+                      asin: liveSnapshot?.asin,
+                      identifier,
+                      brand: liveSnapshot?.brand,
+                    });
+                    setGatingModalDraft({
+                      asin: liveSnapshot?.asin ?? null,
+                      upc:
+                        identifier.trim() &&
+                        identifier.trim() !== liveSnapshot?.asin
+                          ? identifier.trim()
+                          : null,
+                      title: title.trim() || identifier.trim() || "Amazon Item",
+                      brand: liveSnapshot?.brand ?? null,
+                      reasons: liveSnapshot?.gatingReasons ?? [],
+                      approvalUrl:
+                        liveSnapshot?.gatingApprovalUrl ??
+                        links.sellerCentralGatingUrl,
+                      defaultStatus:
+                        currentGating === "not_eligible" ? "blocked" : "apply",
+                      existing,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA] hover:bg-[#FEE2E2] transition cursor-pointer"
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  Block / Track Gate Qty
+                </button>
 
                 <a
                   href={links.keepaUrl}
@@ -2956,11 +3112,24 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                       />
                       Hide Unranked (No BSR)
                     </label>
+                    <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#374151] cursor-pointer px-2 py-1 rounded-lg bg-[#F8F9F8] border border-[#E5E8E6]">
+                      <input
+                        type="checkbox"
+                        checked={hideBlocked}
+                        onChange={(e) => setHideBlocked(e.target.checked)}
+                      />
+                      Hide Blocked
+                      {bulkSummary.blockedCount > 0 && (
+                        <span className="font-mono text-[10px] text-[#B91C1C]">
+                          ({bulkSummary.blockedCount})
+                        </span>
+                      )}
+                    </label>
                     <input
                       type="text"
                       value={bulkSearch}
                       onChange={(e) => setBulkSearch(e.target.value)}
-                      placeholder="Filter SKU / title..."
+                      placeholder="Filter SKU / title / brand..."
                       className="px-2.5 py-1.5 rounded-lg border border-[#DCE1DF] bg-[#F8F9F8] text-xs w-44 focus:bg-white focus:border-[#0F766E] focus:outline-none"
                     />
                     <button
@@ -2990,11 +3159,17 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                         <th className="text-left py-2.5 px-3">
                           Verdict / Gate
                         </th>
-                        <th className="text-right py-2.5 px-3">Verify</th>
+                        <th className="text-right py-2.5 px-3">Verify / Gate</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#F0F2F1]">
-                      {filteredBulkResults.map((row) => (
+                      {filteredBulkResults.map((row) => {
+                        const trackerMatch = findGatingMatch(gatingEntries, {
+                          asin: row.asin,
+                          identifier: row.identifier,
+                          brand: row.brand,
+                        });
+                        return (
                         <tr
                           key={row.rowId}
                           className="hover:bg-[#F8F9F8] transition"
@@ -3026,7 +3201,8 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                                 {row.title}
                               </div>
                               <div className="text-[10px] font-mono text-[#5F666D]">
-                                {row.asin || row.identifier} ·{" "}
+                                {row.asin || row.identifier}
+                                {row.brand ? ` · ${row.brand}` : ""} ·{" "}
                                 {AMAZON_CATEGORIES[row.categoryKey].label}
                               </div>
                             </button>
@@ -3114,7 +3290,10 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                               </span>
                               <span
                                 className={`inline-block px-1.5 py-0.5 rounded-full text-[9px] font-bold border ${
-                                  row.gatingStatus === "ungated"
+                                  trackerMatch
+                                    ? GATING_STATUS_META[trackerMatch.status]
+                                        .classes
+                                    : row.gatingStatus === "ungated"
                                     ? "bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]"
                                     : row.gatingStatus === "approval_required"
                                     ? "bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]"
@@ -3123,7 +3302,17 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                                     : "bg-[#F3F4F6] text-[#6B7280] border-[#E5E7EB]"
                                 }`}
                               >
-                                {row.gatingStatus === "ungated"
+                                {trackerMatch
+                                  ? trackerMatch.status === "blocked"
+                                    ? trackerMatch.scope === "brand"
+                                      ? "Blocked (Brand)"
+                                      : "Blocked"
+                                    : trackerMatch.status === "ungated"
+                                    ? "✓ Ungated"
+                                    : trackerMatch.requiredUnits
+                                    ? `${trackerMatch.unitsPurchased}/${trackerMatch.requiredUnits}u`
+                                    : "Tracked Gate"
+                                  : row.gatingStatus === "ungated"
                                   ? "✓ Ungated"
                                   : row.gatingStatus === "approval_required"
                                   ? "Gated"
@@ -3140,7 +3329,7 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                             )}
                           </td>
                           <td className="py-2.5 px-3 text-right">
-                            <div className="inline-flex items-center gap-1">
+                            <div className="inline-flex flex-wrap justify-end items-center gap-1">
                               <a
                                 href={row.links.amazonUrl}
                                 target="_blank"
@@ -3171,10 +3360,64 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
                               >
                                 Keepa
                               </a>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGatingModalDraft({
+                                    asin: row.asin,
+                                    upc:
+                                      row.identifier &&
+                                      row.identifier !== row.asin
+                                        ? row.identifier
+                                        : null,
+                                    title: row.title,
+                                    brand: row.brand,
+                                    reasons: row.gatingReasons ?? [],
+                                    approvalUrl:
+                                      row.gatingApprovalUrl ||
+                                      row.links.sellerCentralGatingUrl,
+                                    defaultStatus:
+                                      row.gatingStatus === "not_eligible"
+                                        ? "blocked"
+                                        : "apply",
+                                    existing: trackerMatch,
+                                  })
+                                }
+                                title="Log required ungating unit qty or block this ASIN/Brand"
+                                className="px-2 py-1 rounded-md bg-[#F8FAFC] text-[#334155] border border-[#CBD5E1] text-[10px] font-semibold hover:bg-[#ECFDF5] hover:text-[#0F766E] cursor-pointer"
+                              >
+                                Track
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  upsertGatingEntry({
+                                    asin: row.asin,
+                                    upc:
+                                      row.identifier &&
+                                      row.identifier !== row.asin
+                                        ? row.identifier
+                                        : null,
+                                    title: row.title,
+                                    brand: row.brand,
+                                    status: "blocked",
+                                    scope: "asin",
+                                    reasons: row.gatingReasons ?? [],
+                                    approvalUrl:
+                                      row.gatingApprovalUrl ||
+                                      row.links.sellerCentralGatingUrl,
+                                  })
+                                }
+                                title="Mark Permanently Blocked & hide from future scans"
+                                className="px-2 py-1 rounded-md bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA] text-[10px] font-semibold hover:bg-[#FEE2E2] cursor-pointer"
+                              >
+                                Block
+                              </button>
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -3372,6 +3615,23 @@ AMAZON_MARKETPLACE_ID=ATVPDKIKX0DER`}
             </div>
           </div>
         </div>
+      )}
+
+      {subTab === "gating" && (
+        <AmazonGatingTrackerTab
+          entries={gatingEntries}
+          onUpsert={upsertGatingEntry}
+          onUpdate={updateGatingEntry}
+          onRemove={removeGatingEntry}
+        />
+      )}
+
+      {gatingModalDraft && (
+        <AmazonGatingQuickModal
+          draft={gatingModalDraft}
+          onSave={upsertGatingEntry}
+          onClose={() => setGatingModalDraft(null)}
+        />
       )}
     </div>
   );

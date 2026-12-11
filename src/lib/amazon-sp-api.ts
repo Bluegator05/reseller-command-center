@@ -1,4 +1,5 @@
 import {
+  isPermanentBlockMessage,
   mapRawCategoryToKey,
   type AmazonCategoryKey,
   type AmazonConditionType,
@@ -336,13 +337,21 @@ async function checkListingsRestrictions(params: {
     }
   }
 
+  // Amazon sometimes returns APPROVAL_REQUIRED even when the brand is closed
+  // to new applications (e.g. "we are currently not accepting applications")
+  // or requires business insurance. Treat those as permanent blocks.
+  const permanentBlock = reasons.some((m) =>
+    isPermanentBlockMessage(m)
+  );
+
   return {
-    status: hasNotEligible
-      ? "not_eligible"
-      : hasApprovalRequired
-      ? "approval_required"
-      : "approval_required",
-    reasons,
+    status:
+      hasNotEligible || permanentBlock
+        ? "not_eligible"
+        : hasApprovalRequired
+        ? "approval_required"
+        : "approval_required",
+    reasons: Array.from(new Set(reasons)),
     approvalUrl,
   };
 }

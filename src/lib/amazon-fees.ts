@@ -40,6 +40,33 @@ export type AmazonGatingStatus =
   | "not_eligible"
   | "unknown";
 
+/**
+ * Amazon restriction messages that mean "you cannot get approved right now",
+ * e.g. "You are not approved to list this brand and we are currently not
+ * accepting applications". These are permanent blocks, not ungate candidates.
+ */
+const PERMANENT_BLOCK_PATTERNS: RegExp[] = [
+  /not\s+(currently\s+)?accepting\s+(new\s+)?applications/i,
+  /currently\s+not\s+accepting/i,
+  /no\s+longer\s+accepting/i,
+  /applications?\s+(are|is)\s+(currently\s+)?closed/i,
+];
+
+export function isPermanentBlockMessage(message: string): boolean {
+  return PERMANENT_BLOCK_PATTERNS.some((re) => re.test(message));
+}
+
+/** Extra hard requirements (e.g. liability insurance) worth surfacing. */
+export function detectGatingRequirementFlags(reasons: string[]): {
+  permanentBlock: boolean;
+  insuranceRequired: boolean;
+} {
+  return {
+    permanentBlock: reasons.some(isPermanentBlockMessage),
+    insuranceRequired: reasons.some((m) => /insurance/i.test(m)),
+  };
+}
+
 export type AmazonSizeTier =
   | "small_standard"
   | "large_standard"
@@ -1159,14 +1186,14 @@ export function analyzeAmazonProfit(
 
   if (gatingStatus === "not_eligible") {
     verdict = "PASS";
-    verdictLabel = "PASS — Account Not Eligible";
+    verdictLabel = "BLOCKED — Can't Ungate";
     verdictReason =
-      "Amazon reports your seller account is currently ineligible to list this ASIN/condition.";
+      "Amazon reports you cannot list this ASIN/condition right now (brand not accepting applications or account ineligible). Do not buy for Amazon — mark it Blocked in the Gating Tracker.";
   } else if (gatingStatus === "approval_required") {
     if (fbaMeetsTargets || fbmMeetsTargets) {
       verdict = "GATED_APPLY";
       verdictLabel = "GATED — Worth Ungating";
-      verdictReason = `Profitable (${fbaMeetsTargets ? `FBA $${fba.netProfit.toFixed(2)} / ${fba.roiPct}% ROI` : `FBM $${fbm.netProfit.toFixed(2)} / ${fbm.roiPct}% ROI`}), but approval is required. Test 1-click auto-ungate or submit a 10-unit authorized distributor invoice.`;
+      verdictReason = `Profitable (${fbaMeetsTargets ? `FBA $${fba.netProfit.toFixed(2)} / ${fba.roiPct}% ROI` : `FBM $${fbm.netProfit.toFixed(2)} / ${fbm.roiPct}% ROI`}), but approval is required. Open the Gate link to see the exact unit requirement (often 10 units, some brands 400+), then log it in the Gating Tracker.`;
       recommendedChannel =
         fbaMeetsTargets && !isSlowForFba && !isUnranked ? "fba" : "fbm";
     } else {

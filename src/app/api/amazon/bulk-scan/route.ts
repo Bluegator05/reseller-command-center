@@ -61,6 +61,7 @@ export interface BulkScanResultRow {
   estDaysToSell: number | null;
   gatingStatus: AmazonGatingStatus;
   gatingApprovalUrl: string | null;
+  gatingReasons: string[];
   amazonOnListing: boolean;
   fbaSellerCount: number | null;
   fbaFees: number;
@@ -133,6 +134,7 @@ export async function POST(request: Request) {
     let heightIn = row.heightIn && row.heightIn > 0 ? row.heightIn : 4;
     let gatingStatus: AmazonGatingStatus = row.gatingStatus ?? "unknown";
     let gatingApprovalUrl: string | null = null;
+    let gatingReasons: string[] = [];
     let amazonOnListing = false;
     let fbaSellerCount: number | null = null;
     let liveReferralFee: number | null = null;
@@ -166,6 +168,7 @@ export async function POST(request: Request) {
         heightIn = snap.heightIn ?? heightIn;
         gatingStatus = snap.gatingStatus;
         gatingApprovalUrl = snap.gatingApprovalUrl;
+        gatingReasons = snap.gatingReasons;
         amazonOnListing = snap.amazonOnListing;
         fbaSellerCount = snap.fbaSellerCount;
         liveReferralFee = snap.liveFees.referralFee;
@@ -226,6 +229,7 @@ export async function POST(request: Request) {
       estDaysToSell: analysis.velocity.estDaysToSell,
       gatingStatus,
       gatingApprovalUrl,
+      gatingReasons,
       amazonOnListing,
       fbaSellerCount,
       fbaFees: analysis.fba.totalAmazonFees,
