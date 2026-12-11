@@ -3762,7 +3762,19 @@ async function scrapeSoldOrdersFromDom(marketplace) {
   }
 
   if (marketplace === "depop") {
-    await autoScrollAll('a[href*="/sellinghub/sold-items/"], a[href*="/products/"], [data-testid*="sold" i]');
+    const depopSoldSel =
+      'a[href*="/sellinghub/sold-items/"], a[href*="/receipt/"], a[href*="/products/"], [data-testid*="sold" i], [data-testid*="order" i]';
+    const depopWaitStart = Date.now();
+    while (Date.now() - depopWaitStart < 7000) {
+      if (
+        document.querySelectorAll(depopSoldSel).length > 0 &&
+        /\$\s*\d/.test(document.body?.innerText || "")
+      ) {
+        break;
+      }
+      await sleep(350);
+    }
+    await autoScrollAll(depopSoldSel);
     const seen = new Set();
 
     const extractDepopOrderImage = (root) => {
@@ -4171,7 +4183,7 @@ async function scrapeDepopSoldFromShopDom(knownActiveListings = []) {
       const slug = String(k?.externalListingId || "").trim();
       return slug && !activeSlugsOnShop.has(slug) && !soldBySlug.has(slug);
     })
-    .slice(0, 30);
+    .slice(0, 60);
 
   let consecutiveLimits = 0;
   for (let i = 0; i < missingKnownActive.length && consecutiveLimits < 2; i += 2) {
@@ -4411,7 +4423,34 @@ async function importMarketplaceSales(marketplace, options = {}) {
       sales = injected?.[0]?.result || [];
     }
 
-    // Background Sale Watch OR clicked from another tab: open Depop shop quietly and run 3-layer SOLD detection!
+    // Step 1: Try Depop's actual Seller Hub Sold Items page first (sorted newest-first at top, no scrolling 180+ active items!)
+    if (sales.length === 0) {
+      const soldHubUrl = "https://www.depop.com/sellinghub/sold-items/";
+      const createdHub = await chrome.tabs.create({ url: soldHubUrl, active: !background });
+      targetTab = createdHub;
+      createdTempTab = background;
+      try {
+        await waitForTabLoad(createdHub.id, 2600, 18000);
+        await showSalesHudOnTab(
+          createdHub.id,
+          "RCC · Scanning DEPOP Sold Items...",
+          "Reading newest sold orders from Depop Selling Hub...",
+          "info"
+        );
+        const injected = await chrome.scripting.executeScript({
+          target: { tabId: createdHub.id },
+          func: scrapeSoldOrdersFromDom,
+          args: ["depop"],
+        });
+        sales = injected?.[0]?.result || [];
+      } finally {
+        if (createdTempTab && createdHub?.id) {
+          chrome.tabs.remove(createdHub.id).catch(() => {});
+        }
+      }
+    }
+
+    // Step 2 (Fallback): Open Depop public shop quietly and run 3-layer SOLD detection!
     if (sales.length === 0 && depopHandle) {
       const shopUrl = `https://www.depop.com/${depopHandle}/`;
       const created = await chrome.tabs.create({ url: shopUrl, active: !background });
@@ -4658,6 +4697,9 @@ async function runSaleWatchCycle({ background = true } = {}) {
         if (mkt === "depop") summary.depopNew = Number(r.importedCount || 0);
         if (mkt === "etsy") summary.etsyNew = Number(r.importedCount || 0);
         summary.delistsTriggered += Number(r.delistedCount || 0);
+        if (r.blockedByCircuitBreaker) {
+          summary.errors.push(`${mkt}: ${r.message || "Safety brake triggered"}`);
+        }
       } catch (e) {
         summary.errors.push(`${mkt}: ${e instanceof Error ? e.message : String(e)}`);
       }

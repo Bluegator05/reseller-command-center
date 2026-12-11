@@ -348,13 +348,16 @@ export async function POST(request: Request) {
       return pickBestTitleMatch(tokenize(raw.title || ""), activeExistingItems, 0.65);
     };
 
-    // During background Sale Watch (`cascadeDelist: true`), ignore undated historical shop-grid
+    // During background Sale Watch (`cascadeDelist: true`), ignore undated OR >14d-old historical
     // `verifiedSold` items that are NOT currently active in `marketplace_listings` so old sold
     // listings on Depop never trip the safety circuit breaker or create bogus orders!
+    const fourteenDaysAgoFilterMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
     const ignoredHistoricalOrderIds = new Set<string>();
     const candidateNewSales = initialCandidateNewSales.filter((raw) => {
-      const hasValidDate = Boolean(raw.soldAt && !Number.isNaN(Date.parse(String(raw.soldAt))));
-      if (body.cascadeDelist && raw.verifiedSold && !hasValidDate) {
+      const parsedSoldMs = raw.soldAt ? Date.parse(String(raw.soldAt)) : NaN;
+      const hasValidDate = !Number.isNaN(parsedSoldMs);
+      const isOlderThan14d = hasValidDate && parsedSoldMs < fourteenDaysAgoFilterMs;
+      if (body.cascadeDelist && raw.verifiedSold && (!hasValidDate || isOlderThan14d)) {
         const matchedActiveId = matchActiveListingForVerifiedSold(raw);
         if (!matchedActiveId) {
           ignoredHistoricalOrderIds.add(String(raw.externalOrderId || "").trim());
