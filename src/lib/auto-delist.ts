@@ -315,6 +315,30 @@ export function getDemoJobRecorder() {
   return recordDemoJob;
 }
 
+function extractTrailingItemNumber(sku?: string | null): string | null {
+  const m = String(sku || "").trim().match(/-\s*(\d{4,6})\s*$/);
+  return m ? m[1] : null;
+}
+
+function normalizedTitleOverlap(a?: string | null, b?: string | null): number {
+  const tok = (s?: string | null) =>
+    new Set(
+      String(s || "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 2)
+    );
+  const ta = tok(a);
+  const tb = tok(b);
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let hit = 0;
+  for (const w of ta) {
+    if (tb.has(w)) hit += 1;
+  }
+  return (2 * hit) / (ta.size + tb.size);
+}
+
 /**
  * Safe cascade helper for live eBay / Poshmark / Mercari sale syncs.
  * Only called for BRAND-NEW recent paid sales (within last 7 days) so historical
@@ -326,18 +350,28 @@ export async function cascadeDelistOtherChannelsForSoldItem(params: {
   externalOrderId: string;
   sku?: string;
   title?: string;
+  _includeSiblings?: boolean;
 }): Promise<AutoDelistCascadeItem[]> {
   const supabase = getSupabaseServerClient();
   if (!supabase || !isSupabaseConfigured()) return [];
 
   const nowIso = new Date().toISOString();
-  const { data: listingsData } = await supabase
-    .from("marketplace_listings")
-    .select("*")
-    .eq("item_id", params.itemId);
+  const [{ data: listingsData }, { data: itemRow }] = await Promise.all([
+    supabase
+      .from("marketplace_listings")
+      .select("*")
+      .eq("item_id", params.itemId),
+    supabase
+      .from("inventory_items")
+      .select("sku, title")
+      .eq("id", params.itemId)
+      .maybeSingle(),
+  ]);
+
+  const resolvedSku = params.sku || String(itemRow?.sku || "");
+  const resolvedTitle = params.title || String(itemRow?.title || "");
 
   const itemListings = (listingsData ?? []) as MarketplaceListing[];
-  if (itemListings.length === 0) return [];
 
   // Mark selling channel's listing sold
   const soldListing = itemListings.find(
@@ -362,116 +396,202 @@ export async function cascadeDelistOtherChannelsForSoldItem(params: {
     .update({ status: "sold", updated_at: nowIso })
     .eq("id", params.itemId);
 
-  if (otherListings.length === 0) return [];
-
-  // Check existing delist jobs for this item to prevent duplicate delist jobs
-  const { data: existingDelists } = await supabase
-    .from("channel_jobs")
-    .select("marketplace, status")
-    .eq("item_id", params.itemId)
-    .eq("action", "delist")
-    .in("status", ["pending", "processing", "completed"]);
-
-  const alreadyQueuedSet = new Set(
-    (existingDelists ?? []).map((j) => String(j.marketplace))
-  );
-
   const results: AutoDelistCascadeItem[] = [];
 
-  for (const other of otherListings) {
-    if (alreadyQueuedSet.has(other.marketplace)) continue;
-
-    const isApi = other.marketplace === "ebay" || other.marketplace === "etsy";
-    const executionMode = isApi ? "api" : "extension";
-
-    const { data: jobRow } = await supabase
+  if (otherListings.length > 0) {
+    // Only skip if a delist job is ALREADY pending or actively processing (<15 min old).
+    // Never skip an active listing just because an older `completed` delist job exists
+    // (e.g. from a previous relist or earlier cycle).
+    const { data: existingDelists } = await supabase
       .from("channel_jobs")
-      .insert({
-        item_id: params.itemId,
-        listing_id: other.id,
-        marketplace: other.marketplace,
-        action: "delist",
-        execution_mode: executionMode,
-        payload: {
-          sku: params.sku || "",
-          title: params.title || "",
-          externalListingId: other.external_listing_id,
-          externalUrl: other.external_url,
-          reason: `SOLD_ON_${params.soldOnMarketplace.toUpperCase()}`,
-          soldOrderId: params.externalOrderId,
-        },
-        status: isApi ? "processing" : "pending",
-        attempts: isApi ? 1 : 0,
-        started_at: isApi ? nowIso : null,
-      })
-      .select("id")
-      .single();
+      .select("listing_id, marketplace, status, started_at")
+      .eq("item_id", params.itemId)
+      .eq("action", "delist")
+      .in("status", ["pending", "processing"]);
 
-    const jobId = jobRow?.id ?? `delist-${other.marketplace}`;
+    const fifteenMinAgoMs = Date.now() - 15 * 60 * 1000;
+    const activeQueuedListings = new Set<string>();
+    const activeQueuedMarketplaces = new Set<string>();
+    for (const j of existingDelists ?? []) {
+      const isRecentProcessing =
+        j.status === "processing" &&
+        j.started_at &&
+        Date.parse(String(j.started_at)) > fifteenMinAgoMs;
+      if (j.status === "pending" || isRecentProcessing) {
+        if (j.listing_id) activeQueuedListings.add(String(j.listing_id));
+        if (j.marketplace) activeQueuedMarketplaces.add(String(j.marketplace));
+      }
+    }
 
-    if (isApi) {
-      try {
-        if (
-          other.marketplace === "ebay" &&
-          other.external_listing_id &&
-          isEbayConfigured()
-        ) {
-          await withdrawEbayOffer(other.external_listing_id, params.sku);
-        } else if (
-          other.marketplace === "etsy" &&
-          other.external_listing_id &&
-          isEtsyConfigured()
-        ) {
-          await deactivateEtsyListing(other.external_listing_id);
-        }
+    for (const other of otherListings) {
+      if (
+        activeQueuedListings.has(other.id) ||
+        activeQueuedMarketplaces.has(other.marketplace)
+      ) {
+        continue;
+      }
 
-        await supabase
-          .from("marketplace_listings")
-          .update({ status: "ended", last_synced_at: nowIso })
-          .eq("id", other.id);
+      const isApi = other.marketplace === "ebay" || other.marketplace === "etsy";
+      const executionMode = isApi ? "api" : "extension";
 
-        await supabase
-          .from("channel_jobs")
-          .update({
-            status: "completed",
-            completed_at: new Date().toISOString(),
-          })
-          .eq("id", jobId);
-
-        results.push({
+      const { data: jobRow } = await supabase
+        .from("channel_jobs")
+        .insert({
+          item_id: params.itemId,
+          listing_id: other.id,
           marketplace: other.marketplace,
-          executionMode: "api",
-          status: "delisted",
-          jobId,
-          message: `Auto-ended ${other.marketplace.toUpperCase()} listing #${other.external_listing_id} via API`,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "API delist failed";
-        await supabase
-          .from("channel_jobs")
-          .update({
+          action: "delist",
+          execution_mode: executionMode,
+          payload: {
+            sku: resolvedSku,
+            title: resolvedTitle,
+            externalListingId: other.external_listing_id,
+            externalUrl: other.external_url,
+            reason: `SOLD_ON_${params.soldOnMarketplace.toUpperCase()}`,
+            soldOrderId: params.externalOrderId,
+          },
+          status: isApi ? "processing" : "pending",
+          attempts: isApi ? 1 : 0,
+          started_at: isApi ? nowIso : null,
+        })
+        .select("id")
+        .single();
+
+      const jobId = jobRow?.id ?? `delist-${other.marketplace}`;
+
+      if (isApi) {
+        try {
+          if (
+            other.marketplace === "ebay" &&
+            other.external_listing_id &&
+            isEbayConfigured()
+          ) {
+            await withdrawEbayOffer(other.external_listing_id, resolvedSku);
+          } else if (
+            other.marketplace === "etsy" &&
+            other.external_listing_id &&
+            isEtsyConfigured()
+          ) {
+            await deactivateEtsyListing(other.external_listing_id);
+          }
+
+          await supabase
+            .from("marketplace_listings")
+            .update({ status: "ended", last_synced_at: nowIso })
+            .eq("id", other.id);
+
+          await supabase
+            .from("channel_jobs")
+            .update({
+              status: "completed",
+              completed_at: new Date().toISOString(),
+            })
+            .eq("id", jobId);
+
+          results.push({
+            marketplace: other.marketplace,
+            executionMode: "api",
+            status: "delisted",
+            jobId,
+            message: `Auto-ended ${other.marketplace.toUpperCase()} listing #${other.external_listing_id} via API`,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "API delist failed";
+          await supabase
+            .from("channel_jobs")
+            .update({
+              status: "failed",
+              error_message: msg,
+              completed_at: new Date().toISOString(),
+            })
+            .eq("id", jobId);
+
+          results.push({
+            marketplace: other.marketplace,
+            executionMode: "api",
             status: "failed",
-            error_message: msg,
-            completed_at: new Date().toISOString(),
-          })
-          .eq("id", jobId);
-
+            jobId,
+            message: msg,
+          });
+        }
+      } else {
         results.push({
           marketplace: other.marketplace,
-          executionMode: "api",
-          status: "failed",
+          executionMode: "extension",
+          status: "queued_extension",
           jobId,
-          message: msg,
+          message: `Queued urgent ${other.marketplace.toUpperCase()} auto-delist job`,
         });
       }
-    } else {
-      results.push({
-        marketplace: other.marketplace,
-        executionMode: "extension",
-        status: "queued_extension",
-        jobId,
-        message: `Queued urgent ${other.marketplace.toUpperCase()} auto-delist job`,
+    }
+  }
+
+  // Duplicate-sibling safety net: if an earlier SKU rename or relist left a second active
+  // `inventory_items` row for the SAME physical item (same selling external_listing_id OR
+  // same trailing 4-6 digit SKU sequence number like `- 18167` + >=85% title match),
+  // cascade delist its active cross-listings too so eBay/Mercari/Depop can never double-sell!
+  if (params._includeSiblings !== false) {
+    const siblingMap = new Map<string, { sku: string; title: string }>();
+
+    const soldExtId = soldListing?.external_listing_id?.trim() || "";
+    const isSyntheticExtId = /^(poshmark|mercari|facebook|depop)-(?:draft-)?\d{5,}$/i.test(
+      soldExtId
+    );
+    if (soldExtId && !isSyntheticExtId) {
+      const { data: sharedExtRows } = await supabase
+        .from("marketplace_listings")
+        .select("item_id, inventory_items(id, sku, title, status)")
+        .eq("marketplace", params.soldOnMarketplace)
+        .eq("external_listing_id", soldExtId)
+        .neq("item_id", params.itemId);
+
+      for (const row of sharedExtRows ?? []) {
+        const invRaw = row.inventory_items as
+          | { id?: string; sku?: string; title?: string; status?: string }
+          | Array<{ id?: string; sku?: string; title?: string; status?: string }>
+          | null;
+        const inv = Array.isArray(invRaw) ? invRaw[0] : invRaw;
+        if (inv?.id && inv.status === "active") {
+          siblingMap.set(String(inv.id), {
+            sku: String(inv.sku || ""),
+            title: String(inv.title || ""),
+          });
+        }
+      }
+    }
+
+    const trailingNum = extractTrailingItemNumber(resolvedSku);
+    if (trailingNum && resolvedTitle.length >= 6) {
+      const { data: sameSuffixRows } = await supabase
+        .from("inventory_items")
+        .select("id, sku, title, status")
+        .eq("status", "active")
+        .neq("id", params.itemId)
+        .ilike("sku", `%${trailingNum}`)
+        .limit(10);
+
+      for (const row of sameSuffixRows ?? []) {
+        const rowId = String(row.id || "");
+        const rowSku = String(row.sku || "");
+        const rowTitle = String(row.title || "");
+        if (!rowId || siblingMap.has(rowId)) continue;
+        if (extractTrailingItemNumber(rowSku) !== trailingNum) continue;
+        if (normalizedTitleOverlap(resolvedTitle, rowTitle) >= 0.85) {
+          siblingMap.set(rowId, { sku: rowSku, title: rowTitle });
+        }
+      }
+    }
+
+    for (const [siblingId, siblingMeta] of siblingMap.entries()) {
+      const siblingResults = await cascadeDelistOtherChannelsForSoldItem({
+        itemId: siblingId,
+        soldOnMarketplace: params.soldOnMarketplace,
+        externalOrderId: params.externalOrderId,
+        sku: siblingMeta.sku,
+        title: siblingMeta.title,
+        _includeSiblings: false,
       });
+      results.push(...siblingResults);
     }
   }
 

@@ -4531,18 +4531,29 @@ export async function withdrawEbayOffer(
   offerOrListingId: string,
   sku?: string
 ): Promise<void> {
-  const invOfferId = await resolveInventoryOfferId(offerOrListingId, sku);
+  const trimmedId = offerOrListingId.trim();
+  const invOfferId = await resolveInventoryOfferId(trimmedId, sku);
   if (invOfferId) {
-    await ebayRequest(
-      `/sell/inventory/v1/offer/${encodeURIComponent(invOfferId)}/withdraw`,
-      { method: "POST" }
-    );
-    return;
+    try {
+      await ebayRequest(
+        `/sell/inventory/v1/offer/${encodeURIComponent(invOfferId)}/withdraw`,
+        { method: "POST" }
+      );
+      return;
+    } catch (restErr) {
+      if (!/^\d{9,15}$/.test(trimmedId)) {
+        throw restErr;
+      }
+      console.warn(
+        `[ebay] REST withdraw(${invOfferId}) failed for ItemID ${trimmedId}; falling back to EndFixedPriceItem:`,
+        restErr instanceof Error ? restErr.message : restErr
+      );
+    }
   }
 
   await ebayTradingRequest(
     "EndFixedPriceItem",
-    `<ItemID>${offerOrListingId}</ItemID>
+    `<ItemID>${trimmedId}</ItemID>
      <EndingReason>NotAvailable</EndingReason>`
   );
 }

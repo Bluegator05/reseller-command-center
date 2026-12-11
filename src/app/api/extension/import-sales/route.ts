@@ -218,27 +218,36 @@ export async function POST(request: Request) {
     const existingItems: Array<{
       id: string;
       sku: string;
+      status: string;
       titleTokens: Set<string>;
     }> = [];
+    const existingItemById = new Map<
+      string,
+      { id: string; sku: string; status: string; titleTokens: Set<string> }
+    >();
     const skuSet = new Set<string>();
     const itemsWithImages = new Set<string>();
-    const listingIdToItemId = new Map<string, string>();
+    const listingIdToItemIds = new Map<string, string[]>();
     const activeListingItemIds = new Set<string>();
+    const activeChannelsByItem = new Map<string, Set<string>>();
 
     if (initialCandidateNewSales.length > 0) {
       for (let from = 0; from < 10000; from += 1000) {
         const { data, error } = await supabase
           .from("inventory_items")
-          .select("id, sku, title")
+          .select("id, sku, title, status")
           .range(from, from + 999);
         if (error) throw error;
         for (const row of data ?? []) {
           if (row.sku) skuSet.add(row.sku.trim().toLowerCase());
-          existingItems.push({
-            id: row.id,
-            sku: row.sku,
+          const entry = {
+            id: String(row.id),
+            sku: String(row.sku || ""),
+            status: String(row.status || "active"),
             titleTokens: tokenize(row.title || ""),
-          });
+          };
+          existingItems.push(entry);
+          existingItemById.set(entry.id, entry);
         }
         if ((data ?? []).length < 1000) break;
       }
@@ -246,21 +255,86 @@ export async function POST(request: Request) {
       for (let from = 0; from < 10000; from += 1000) {
         const { data, error } = await supabase
           .from("marketplace_listings")
-          .select("item_id, external_listing_id, status")
-          .eq("marketplace", marketplace)
+          .select("item_id, marketplace, external_listing_id, status")
           .range(from, from + 999);
         if (error) throw error;
         for (const row of data ?? []) {
-          if (row.external_listing_id) {
-            listingIdToItemId.set(row.external_listing_id.trim(), row.item_id);
+          const iid = row.item_id ? String(row.item_id) : "";
+          const mkt = String(row.marketplace || "");
+          const st = String(row.status || "");
+          if (iid && (st === "active" || st === "draft")) {
+            let set = activeChannelsByItem.get(iid);
+            if (!set) {
+              set = new Set<string>();
+              activeChannelsByItem.set(iid, set);
+            }
+            if (mkt) set.add(mkt);
           }
-          if (row.item_id && (row.status === "active" || row.status === "draft")) {
-            activeListingItemIds.add(String(row.item_id));
+          if (mkt === marketplace) {
+            if (row.external_listing_id && iid) {
+              const key = String(row.external_listing_id).trim();
+              const arr = listingIdToItemIds.get(key) ?? [];
+              if (!arr.includes(iid)) arr.push(iid);
+              listingIdToItemIds.set(key, arr);
+            }
+            if (iid && (st === "active" || st === "draft")) {
+              activeListingItemIds.add(iid);
+            }
           }
         }
         if ((data ?? []).length < 1000) break;
       }
     }
+
+    // Tie-breaker when duplicate inventory_items share the same listing ID or title:
+    // prefer active inventory -> has active eBay listing -> most active cross-listings.
+    const candidatePriority = (itemId: string): number => {
+      const inv = existingItemById.get(itemId);
+      const channels = activeChannelsByItem.get(itemId);
+      const isActiveInv = inv?.status === "active" ? 1000 : 0;
+      const hasEbay = channels?.has("ebay") ? 100 : 0;
+      const channelCount = channels?.size ?? 0;
+      return isActiveInv + hasEbay + channelCount;
+    };
+
+    const resolveBestListingItemId = (
+      extId: string,
+      requireActiveOnChannel = false
+    ): string | null => {
+      const ids = listingIdToItemIds.get(extId);
+      if (!ids || ids.length === 0) return null;
+      const filtered = requireActiveOnChannel
+        ? ids.filter((id) => activeListingItemIds.has(id))
+        : ids;
+      if (filtered.length === 0) return null;
+      return filtered.reduce((best, id) =>
+        candidatePriority(id) > candidatePriority(best) ? id : best
+      );
+    };
+
+    const pickBestTitleMatch = (
+      tok: Set<string>,
+      pool: typeof existingItems,
+      minScore: number
+    ): string | null => {
+      let bestId: string | null = null;
+      let bestScore = 0;
+      let bestPrio = -1;
+      for (const cand of pool) {
+        const s = titleScore(tok, cand.titleTokens);
+        if (s < minScore) continue;
+        const prio = candidatePriority(cand.id);
+        if (
+          s > bestScore + 0.02 ||
+          (Math.abs(s - bestScore) <= 0.02 && prio > bestPrio)
+        ) {
+          bestScore = s;
+          bestId = cand.id;
+          bestPrio = prio;
+        }
+      }
+      return bestId;
+    };
 
     const activeExistingItems = existingItems.filter((it) => activeListingItemIds.has(it.id));
 
@@ -268,20 +342,10 @@ export async function POST(request: Request) {
     const matchActiveListingForVerifiedSold = (raw: ScannedSaleInput): string | null => {
       const extId = raw.externalListingId?.trim() || "";
       if (extId) {
-        const byExt = listingIdToItemId.get(extId);
-        if (byExt && activeListingItemIds.has(byExt)) return byExt;
+        const byExt = resolveBestListingItemId(extId, true);
+        if (byExt) return byExt;
       }
-      const tok = tokenize(raw.title || "");
-      let bestId: string | null = null;
-      let bestScore = 0;
-      for (const cand of activeExistingItems) {
-        const s = titleScore(tok, cand.titleTokens);
-        if (s > bestScore) {
-          bestScore = s;
-          bestId = cand.id;
-        }
-      }
-      return bestScore >= 0.65 ? bestId : null;
+      return pickBestTitleMatch(tokenize(raw.title || ""), activeExistingItems, 0.65);
     };
 
     // During background Sale Watch (`cascadeDelist: true`), ignore undated historical shop-grid
@@ -338,7 +402,7 @@ export async function POST(request: Request) {
         ...candidateNewSales
           .map((r) =>
             r.externalListingId
-              ? listingIdToItemId.get(String(r.externalListingId).trim()) || ""
+              ? resolveBestListingItemId(String(r.externalListingId).trim()) || ""
               : ""
           )
           .filter(Boolean),
@@ -519,25 +583,13 @@ export async function POST(request: Request) {
       let itemId: string | null =
         (raw.sku ? skuToItemId.get(raw.sku.trim().toLowerCase()) ?? null : null) ||
         (raw.externalListingId
-          ? listingIdToItemId.get(raw.externalListingId.trim()) ?? null
+          ? resolveBestListingItemId(raw.externalListingId.trim())
           : null) ||
         matchActiveListingForVerifiedSold(raw) ||
         null;
 
       if (!itemId) {
-        const tok = tokenize(title);
-        let bestId: string | null = null;
-        let bestScore = 0;
-        for (const cand of existingItems) {
-          const s = titleScore(tok, cand.titleTokens);
-          if (s > bestScore) {
-            bestScore = s;
-            bestId = cand.id;
-          }
-        }
-        if (bestScore >= 0.72 && bestId) {
-          itemId = bestId;
-        }
+        itemId = pickBestTitleMatch(tokenize(title), existingItems, 0.72);
       }
 
       if (!itemId) {
@@ -575,9 +627,19 @@ export async function POST(request: Request) {
         itemId = String(created.id);
         skuSet.add(sku.toLowerCase());
         if (cleanImageUrl) itemsWithImages.add(itemId);
-        existingItems.push({ id: itemId, sku, titleTokens: tokenize(title) });
+        const createdEntry = {
+          id: itemId,
+          sku,
+          status: "sold",
+          titleTokens: tokenize(title),
+        };
+        existingItems.push(createdEntry);
+        existingItemById.set(itemId, createdEntry);
         if (raw.externalListingId) {
-          listingIdToItemId.set(raw.externalListingId.trim(), itemId);
+          const extKey = raw.externalListingId.trim();
+          const arr = listingIdToItemIds.get(extKey) ?? [];
+          if (!arr.includes(itemId)) arr.push(itemId);
+          listingIdToItemIds.set(extKey, arr);
         }
       } else if (cleanImageUrl && !itemsWithImages.has(itemId)) {
         const { data: imgCheck } = await supabase
