@@ -2718,9 +2718,200 @@
               }
             }
 
+            // Not found in Drafts — check Mercari Active Listings too before giving up!
+            if (!job._checkedActive && Number(job._redirectAttempt || 0) < 10) {
+              await chrome.runtime.sendMessage({
+                type: "RCC_REDIRECT_DELIST_TAB",
+                url: "https://www.mercari.com/mypage/listings/active/",
+                job: { ...job, _checkedDrafts: true, _checkedActive: true },
+                autoPilot: isAutoPilot,
+              });
+              sendResponse({ ok: true, redirected: true });
+              return;
+            }
+
             await failMercariManualConfirm(
-              `Could not find "${(targetTitles[0] || payload.sku || "item").slice(0, 50)}" in Mercari Drafts.`,
-              "Locate this item in Drafts (or Active), click ▾ → Delete (or Deactivate), then tap Mark Delisted below."
+              `Could not find "${(targetTitles[0] || payload.sku || "item").slice(0, 50)}" in Mercari Drafts or Active Listings.`,
+              "Locate this item in Active or Drafts, Deactivate/Delete it, then tap Mark Delisted below."
+            );
+            return;
+          }
+
+          // =========================================================================
+          // PATH A2: MERCARI ACTIVE LISTINGS PAGE (/mypage/listings/active/)
+          // =========================================================================
+          if (/\/mypage\/listings\/active/i.test(window.location.pathname)) {
+            showRccHud({
+              title: `${isAutoPilot ? "Auto-Pilot · " : ""}Searching Mercari Active (${payload.sku || "SKU"})`,
+              message: `Looking for "${(targetTitles[0] || payload.sku || "item").slice(0, 48)}" in Active Listings...`,
+              tone: "info",
+            });
+
+            // Wait up to 7s for Mercari's React Active Listings table/cards to hydrate
+            const actWaitStart = Date.now();
+            while (Date.now() - actWaitStart < 7000) {
+              const hasItemLinks =
+                document.querySelectorAll('a[href*="/us/item/m"], a[href*="/sell/edit/m"]').length > 0;
+              const txt = (document.body?.innerText || "").toLowerCase();
+              if (hasItemLinks || txt.includes("no active listings") || txt.includes("0 listings")) {
+                break;
+              }
+              await sleep(350);
+            }
+            await sleep(500);
+
+            const collectActiveMatches = () => {
+              const links = Array.from(
+                document.querySelectorAll('a[href*="/us/item/m"], a[href*="/sell/edit/m"]')
+              );
+              const byId = new Map();
+              for (const link of links) {
+                const href = link.getAttribute("href") || "";
+                const idMatch = href.match(/(?:\/us\/item\/|\/sell\/edit\/)(m\d{9,13})/i);
+                if (!idMatch) continue;
+                const itemId = idMatch[1];
+                const card =
+                  link.closest('li, article, tr, [role="row"], [data-testid*="Listing" i], [data-testid*="Item" i]') ||
+                  link.parentElement;
+                const imgAlt = (card?.querySelector("img[alt]")?.getAttribute("alt") || "").trim();
+                const linkTxt = (link.innerText || link.textContent || "").trim();
+                const cardLines = (card?.innerText || "")
+                  .split(/\r?\n/)
+                  .map((s) => s.trim())
+                  .filter(
+                    (s) =>
+                      s.length >= 4 &&
+                      !/^\$[\d,.]+$/.test(s) &&
+                      !/^(edit|promote|offer|deactivate|delete|active|listed|views?|likes?|\d+)$/i.test(s)
+                  );
+                const candTitle = (
+                  (linkTxt.length >= 6 && !/^(edit|view)$/i.test(linkTxt) ? linkTxt : "") ||
+                  imgAlt ||
+                  cardLines[0] ||
+                  ""
+                )
+                  .replace(/\s+/g, " ")
+                  .trim();
+                if (!candTitle) continue;
+                const score = scoreMercariTitleMatch(candTitle, targetTitles);
+                const prev = byId.get(itemId);
+                if (!prev || score > prev.score) {
+                  byId.set(itemId, { itemId, title: candTitle, score });
+                }
+              }
+              let best = null;
+              for (const entry of byId.values()) {
+                if (!best || entry.score > best.score) best = entry;
+              }
+              return best && best.score >= 0.55 ? best : null;
+            };
+
+            const setNativeInputValue = (el, val) => {
+              const proto =
+                el instanceof HTMLInputElement
+                  ? window.HTMLInputElement.prototype
+                  : window.HTMLTextAreaElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+              if (setter) setter.call(el, val);
+              else el.value = val;
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+            };
+
+            let matchedActive = collectActiveMatches();
+
+            // Try Mercari's Active Listings search box (fastest way to find items past page 1!)
+            if (!matchedActive && targetTitles[0]) {
+              const searchInput = Array.from(
+                document.querySelectorAll(
+                  'input[type="search"], input[placeholder*="search" i], input[aria-label*="search" i]'
+                )
+              ).find((el) => isVisibleEl(el) && !el.closest("#rcc-companion-hud"));
+
+              if (searchInput) {
+                const rawWords = targetTitles[0]
+                  .replace(/[^a-zA-Z0-9\s'-]+/g, " ")
+                  .split(/\s+/)
+                  .filter((w) => w.length >= 2);
+                const queries = [
+                  rawWords.slice(0, 4).join(" "),
+                  rawWords.slice(0, 2).join(" "),
+                ].filter((q, idx, arr) => q.length >= 3 && arr.indexOf(q) === idx);
+
+                for (const q of queries) {
+                  searchInput.focus();
+                  setNativeInputValue(searchInput, q);
+                  searchInput.dispatchEvent(
+                    new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
+                  );
+                  searchInput.dispatchEvent(
+                    new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
+                  );
+                  await sleep(2000);
+                  matchedActive = collectActiveMatches();
+                  if (matchedActive) break;
+                }
+
+                // Clear search filter before scroll fallback if search didn't find it
+                if (!matchedActive) {
+                  setNativeInputValue(searchInput, "");
+                  searchInput.dispatchEvent(
+                    new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
+                  );
+                  await sleep(1200);
+                }
+              }
+            }
+
+            // Scroll / Load More fallback across Active Listings
+            if (!matchedActive) {
+              for (let step = 0; step < 8 && !matchedActive; step++) {
+                window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
+                const moreBtn = Array.from(document.querySelectorAll('button, a, [role="button"]')).find((b) => {
+                  if (b.disabled || !isVisibleEl(b)) return false;
+                  const t = (b.textContent || "").trim().toLowerCase();
+                  return t === "load more" || t === "show more" || t === "see more" || t === "next";
+                });
+                if (moreBtn) moreBtn.click();
+                await sleep(1000);
+                matchedActive = collectActiveMatches();
+              }
+            }
+
+            if (matchedActive?.itemId) {
+              await chrome.runtime.sendMessage({
+                type: "RCC_REDIRECT_DELIST_TAB",
+                url: `https://www.mercari.com/sell/edit/${matchedActive.itemId}/`,
+                job: {
+                  ...job,
+                  _checkedActive: true,
+                  payload: {
+                    ...payload,
+                    externalListingId: matchedActive.itemId,
+                    externalUrl: `https://www.mercari.com/us/item/${matchedActive.itemId}/`,
+                  },
+                },
+                autoPilot: isAutoPilot,
+              });
+              sendResponse({ ok: true, redirected: true });
+              return;
+            }
+
+            // If Active was checked first, fall back to Drafts before giving up!
+            if (!job._checkedDrafts && Number(job._redirectAttempt || 0) < 10) {
+              await chrome.runtime.sendMessage({
+                type: "RCC_REDIRECT_DELIST_TAB",
+                url: "https://www.mercari.com/mypage/listings/draft/ready-to-list/?page=1",
+                job: { ...job, _checkedActive: true, _checkedDrafts: true },
+                autoPilot: isAutoPilot,
+              });
+              sendResponse({ ok: true, redirected: true });
+              return;
+            }
+
+            await failMercariManualConfirm(
+              `Could not find "${(targetTitles[0] || payload.sku || "item").slice(0, 50)}" in Mercari Active Listings or Drafts.`,
+              "Locate this item in Active or Drafts, Deactivate/Delete it, then tap Mark Delisted below."
             );
             return;
           }
@@ -2795,19 +2986,18 @@
             return;
           }
 
-          // If this URL showed "page not found" / "no longer available" OR landed on /mypage/listings/active/,
-          // check Mercari Drafts before assuming it's gone!
+          // If this URL showed "page not found" / "no longer available",
+          // check Mercari Active Listings (and Drafts) before assuming it's gone!
           if (
             (bodyLower.includes("page not found") ||
-              bodyLower.includes("item is no longer available") ||
-              window.location.pathname.includes("/mypage/listings/active")) &&
-            !job._checkedDrafts &&
+              bodyLower.includes("item is no longer available")) &&
+            !job._checkedActive &&
             Number(job._redirectAttempt || 0) < 3
           ) {
             await chrome.runtime.sendMessage({
               type: "RCC_REDIRECT_DELIST_TAB",
-              url: "https://www.mercari.com/mypage/listings/draft/ready-to-list/?page=1",
-              job: { ...job, _checkedDrafts: true },
+              url: "https://www.mercari.com/mypage/listings/active/",
+              job: { ...job, _checkedActive: true },
               autoPilot: isAutoPilot,
             });
             sendResponse({ ok: true, redirected: true });
@@ -3568,7 +3758,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.63 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.64 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
