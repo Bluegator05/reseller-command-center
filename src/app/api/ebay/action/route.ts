@@ -655,17 +655,22 @@ export async function POST(request: Request) {
           const isAlreadyActive =
             msg.includes("150019") ||
             msg.toLowerCase().includes("seller-initiated negotiation");
+          const isNoInterestedBuyers =
+            msg.includes("150020") ||
+            msg.toLowerCase().includes("no interested buyers");
+          const isSoftSkip = isAlreadyActive || isNoInterestedBuyers;
 
           await supabase!
             .from("channel_jobs")
             .update({
-              status: isAlreadyActive ? "completed" : "failed",
-              error_message: isAlreadyActive ? null : msg,
+              status: isSoftSkip ? "completed" : "failed",
+              error_message: isSoftSkip ? null : msg,
               payload: {
                 offerPct,
                 offerPrice: calc.nextPrice,
                 watchersCount: listing.watchers_count,
                 alreadyActiveOnEbay: isAlreadyActive,
+                noEligibleBuyersOnEbay: isNoInterestedBuyers,
               },
               completed_at: new Date().toISOString(),
             })
@@ -677,7 +682,7 @@ export async function POST(request: Request) {
             sku: inv.sku,
             title: inv.title,
             action,
-            status: isAlreadyActive ? "skipped" : "failed",
+            status: isSoftSkip ? "skipped" : "failed",
             previousPrice: currentPrice,
             newPrice: isAlreadyActive ? calc.nextPrice : currentPrice,
             floorPrice,
@@ -685,7 +690,9 @@ export async function POST(request: Request) {
             jobId,
             message: isAlreadyActive
               ? "Active offer already live on eBay — removed from queue"
-              : msg,
+              : isNoInterestedBuyers
+                ? "No eligible interested buyers on eBay right now (unwatched or opted out) — cleared from queue"
+                : msg,
           });
         }
       }
