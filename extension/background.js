@@ -3872,7 +3872,137 @@ async function scrapeSoldOrdersFromDom(marketplace) {
         fulfillmentStatus,
         soldAt,
         verifiedSold: true,
+        _orderHref: orderHref || null,
+        _rawOrderId: orderIdMatch?.[1] || null,
       });
+    }
+
+    // Enrich recent Depop Selling Hub orders whose summary card only shows "1 item sold to @buyer"
+    // (no item title, product slug, or SKU on the summary list!) by fetching the order detail & product page.
+    const extractSkuFromText = (rawText) => {
+      const m = String(rawText || "").match(
+        /\bSKU\s*[:#]\s*([A-Za-z0-9][A-Za-z0-9._\-\/\s]{2,55}?)(?=\s*(?:\r?\n|\\n|<|"|'|,|\||$))/i
+      );
+      return m ? m[1].replace(/\s+/g, " ").trim() : null;
+    };
+    const isGenericDepopSummary = (t) =>
+      /^\d+\s+items?\s+sold\s+to\b|^sold\s+to\s+@/i.test(String(t || "").trim());
+
+    const toEnrich = results
+      .filter(
+        (r) =>
+          (isGenericDepopSummary(r.title) || !r.externalListingId || !r.sku) &&
+          (r._orderHref || r._rawOrderId || r.externalListingId)
+      )
+      .slice(0, 12);
+
+    for (const entry of toEnrich) {
+      try {
+        let slug = entry.externalListingId;
+        let foundSku = entry.sku;
+        let foundTitle = isGenericDepopSummary(entry.title) ? "" : entry.title;
+
+        // 1. Fetch order detail page (same-origin) to discover product slug / title / SKU
+        const detailUrl = entry._orderHref
+          ? entry._orderHref.startsWith("http")
+            ? entry._orderHref
+            : `https://www.depop.com${entry._orderHref}`
+          : entry._rawOrderId
+            ? `https://www.depop.com/sellinghub/sold-items/${entry._rawOrderId}`
+            : null;
+
+        if (detailUrl && (!slug || !foundSku || !foundTitle)) {
+          const ordRes = await fetch(detailUrl, { credentials: "include" }).catch(() => null);
+          if (ordRes && ordRes.ok) {
+            const ordHtml = await ordRes.text();
+            if (!slug) {
+              const slugMatches = Array.from(
+                ordHtml.matchAll(/\/products\/(?:edit\/|manage\/)?([a-z0-9][a-z0-9_-]{4,120})/gi)
+              )
+                .map((m) => m[1].replace(/\/+$/, ""))
+                .filter((s) => !/^(create|new|drafts?|edit|manage)$/i.test(s));
+              if (slugMatches[0]) slug = slugMatches[0];
+            }
+            if (!foundSku) {
+              foundSku = extractSkuFromText(ordHtml);
+            }
+          }
+        }
+
+        // 2. Also try Depop's sold-item JSON endpoint if slug/SKU still missing
+        if (entry._rawOrderId && (!slug || !foundSku || !foundTitle)) {
+          const apiRes = await fetch(
+            `https://webapi.depop.com/api/v1/selling/sold-items/${encodeURIComponent(entry._rawOrderId)}/`,
+            { credentials: "include" }
+          ).catch(() => null);
+          if (apiRes && apiRes.ok) {
+            const aj = await apiRes.json().catch(() => null);
+            const prod =
+              aj?.products?.[0] || aj?.items?.[0]?.product || aj?.product || null;
+            if (prod) {
+              if (!slug && prod.slug) slug = String(prod.slug).trim();
+              const desc = String(prod.description || "");
+              if (!foundSku && desc) foundSku = extractSkuFromText(desc);
+              if (!foundTitle && desc) {
+                const firstLine = desc
+                  .split(/\r?\n/)
+                  .map((s) => s.trim())
+                  .find((s) => s.length >= 4 && !/^sku\s*[:#]/i.test(s));
+                if (firstLine) foundTitle = firstLine.slice(0, 120);
+              }
+            }
+          }
+        }
+
+        // 3. Fetch product page JSON-LD to grab full description ("SKU: ...") & real title
+        if (slug && (!foundSku || !foundTitle)) {
+          const pRes = await fetch(`https://www.depop.com/products/${slug}/`, {
+            credentials: "include",
+          }).catch(() => null);
+          if (pRes && pRes.ok) {
+            const pHtml = await pRes.text();
+            const ldMatches = pHtml.matchAll(
+              /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+            );
+            for (const m of ldMatches) {
+              try {
+                const parsed = JSON.parse(m[1].trim());
+                const objs = Array.isArray(parsed) ? parsed : [parsed];
+                for (const o of objs) {
+                  if (o && typeof o.description === "string" && o.description.trim()) {
+                    if (!foundSku) foundSku = extractSkuFromText(o.description);
+                    if (!foundTitle) {
+                      const firstLine = o.description
+                        .split(/\r?\n/)
+                        .map((s) => s.trim())
+                        .find((s) => s.length >= 4 && !/^sku\s*[:#]/i.test(s));
+                      if (firstLine) foundTitle = firstLine.slice(0, 120);
+                    }
+                  }
+                }
+              } catch {
+                // ignore malformed JSON-LD
+              }
+            }
+            if (!foundSku) foundSku = extractSkuFromText(pHtml);
+          }
+        }
+
+        if (slug) entry.externalListingId = slug;
+        if (foundSku) entry.sku = foundSku;
+        if (foundTitle) {
+          entry.title = foundTitle.replace(/\s+/g, " ").trim().slice(0, 120);
+        } else if (slug && isGenericDepopSummary(entry.title)) {
+          entry.title = slug.replace(/[-_]+/g, " ").trim().slice(0, 120);
+        }
+      } catch {
+        // best-effort enrichment
+      }
+    }
+
+    for (const r of results) {
+      delete r._orderHref;
+      delete r._rawOrderId;
     }
 
     return results;

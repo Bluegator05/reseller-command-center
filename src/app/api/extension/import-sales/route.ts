@@ -168,6 +168,8 @@ export async function POST(request: Request) {
       {
         id: string;
         item_id: string;
+        item_sku: string;
+        isOrphan: boolean;
         fulfillment_status: string;
         marketplace_fees: number;
         refund_amount: number;
@@ -188,16 +190,25 @@ export async function POST(request: Request) {
         const { data, error } = await supabase
           .from("sales_orders")
           .select(
-            "id, item_id, external_order_id, fulfillment_status, marketplace_fees, refund_amount"
+            "id, item_id, external_order_id, fulfillment_status, marketplace_fees, refund_amount, inventory_items(sku)"
           )
           .eq("marketplace", marketplace)
           .in("external_order_id", chunk);
         if (error) throw error;
         for (const row of data ?? []) {
           if (row.external_order_id) {
+            const invRaw = row.inventory_items as
+              | { sku?: string }
+              | Array<{ sku?: string }>
+              | null;
+            const invObj = Array.isArray(invRaw) ? invRaw[0] : invRaw;
+            const itemSku = String(invObj?.sku || "");
+            const isOrphan = /^(?:DP|PM|MC|ET|FB)-SOLD-/i.test(itemSku);
             existingSales.set(row.external_order_id, {
               id: row.id,
               item_id: row.item_id,
+              item_sku: itemSku,
+              isOrphan,
               fulfillment_status: row.fulfillment_status,
               marketplace_fees: Number(row.marketplace_fees ?? 0),
               refund_amount: Number(row.refund_amount ?? 0),
@@ -213,7 +224,17 @@ export async function POST(request: Request) {
       return Boolean(extOrderId && title && !existingSales.has(extOrderId));
     });
 
-    // 2. Load existing inventory_items & marketplace_listings ONLY when new sales need matching
+    const hasHealableOrphanSales = rawSales.some((raw) => {
+      const extOrderId = String(raw.externalOrderId || "").trim();
+      const ex = existingSales.get(extOrderId);
+      if (!ex?.isOrphan) return false;
+      const isGeneric = /^\d+\s+items?\s+sold\s+to\b|^sold\s+to\s+@/i.test(
+        String(raw.title || "").trim()
+      );
+      return Boolean(raw.sku || raw.externalListingId || !isGeneric);
+    });
+
+    // 2. Load existing inventory_items & marketplace_listings ONLY when new sales (or healable orphan sales) need matching
     //    (Never pull image_urls across the whole warehouse on idle background sale-watch scans!)
     const existingItems: Array<{
       id: string;
@@ -231,7 +252,7 @@ export async function POST(request: Request) {
     const activeListingItemIds = new Set<string>();
     const activeChannelsByItem = new Map<string, Set<string>>();
 
-    if (initialCandidateNewSales.length > 0) {
+    if (initialCandidateNewSales.length > 0 || hasHealableOrphanSales) {
       for (let from = 0; from < 10000; from += 1000) {
         const { data, error } = await supabase
           .from("inventory_items")
@@ -527,8 +548,62 @@ export async function POST(request: Request) {
             : 0;
       const soldAt = normalizeIsoDate(raw.soldAt);
 
+      const lookupItemIdBySku = (rawSku?: string | null): string | null => {
+        const s = String(rawSku || "").trim().toLowerCase();
+        if (!s) return null;
+        const direct = skuToItemId.get(s);
+        if (direct) return direct;
+        const dashed = s.replace(/\//g, "-");
+        if (skuToItemId.has(dashed)) return skuToItemId.get(dashed)!;
+        const slashed = s.replace(/(\b\d{1,2})-(\d{1,2})-(\d{2,4}\b)/g, "$1/$2/$3");
+        if (skuToItemId.has(slashed)) return skuToItemId.get(slashed)!;
+        return null;
+      };
+
       const existing = existingSales.get(extOrderId);
       if (existing) {
+        // Auto-heal orphan DP-SOLD-*/PM-SOLD-* sales when a fresh scrape recovers the real SKU, slug, or item title!
+        let healedItemId: string | null = null;
+        if (existing.isOrphan && existingItems.length > 0) {
+          const candId =
+            lookupItemIdBySku(raw.sku) ||
+            (raw.externalListingId
+              ? resolveBestListingItemId(raw.externalListingId.trim())
+              : null) ||
+            matchActiveListingForVerifiedSold(raw) ||
+            pickBestTitleMatch(tokenize(title), existingItems, 0.72);
+          const candObj = candId ? existingItemById.get(candId) : null;
+          if (
+            candId &&
+            candId !== existing.item_id &&
+            candObj &&
+            !/^(?:DP|PM|MC|ET|FB)-SOLD-/i.test(candObj.sku)
+          ) {
+            const { error: relinkErr } = await supabase
+              .from("sales_orders")
+              .update({ item_id: candId })
+              .eq("id", existing.id);
+            if (!relinkErr) {
+              const oldOrphanId = existing.item_id;
+              existing.item_id = candId;
+              existing.item_sku = candObj.sku;
+              existing.isOrphan = false;
+              healedItemId = candId;
+              // Clean up the superseded orphan inventory_items row
+              const { error: delOrphanErr } = await supabase
+                .from("inventory_items")
+                .delete()
+                .eq("id", oldOrphanId);
+              if (delOrphanErr) {
+                await supabase
+                  .from("inventory_items")
+                  .update({ status: "archived", updated_at: new Date().toISOString() })
+                  .eq("id", oldOrphanId);
+              }
+            }
+          }
+        }
+
         recordImportedQty(existing.item_id, extOrderId, raw.quantity);
         if (
           cleanImageUrl &&
@@ -576,6 +651,8 @@ export async function POST(request: Request) {
             })
             .eq("id", existing.id);
           if (!updErr) updatedCount += 1;
+        } else if (healedItemId) {
+          updatedCount += 1;
         } else {
           skippedCount += 1;
         }
@@ -584,7 +661,7 @@ export async function POST(request: Request) {
 
       // Resolve parent inventory_items ID (exact SKU -> external listing ID -> active channel title -> fuzzy title)
       let itemId: string | null =
-        (raw.sku ? skuToItemId.get(raw.sku.trim().toLowerCase()) ?? null : null) ||
+        lookupItemIdBySku(raw.sku) ||
         (raw.externalListingId
           ? resolveBestListingItemId(raw.externalListingId.trim())
           : null) ||
@@ -594,6 +671,8 @@ export async function POST(request: Request) {
       if (!itemId) {
         itemId = pickBestTitleMatch(tokenize(title), existingItems, 0.72);
       }
+
+      let resolvedItemSku = itemId ? existingItemById.get(itemId)?.sku || "" : "";
 
       if (!itemId) {
         const cleanId = extOrderId.replace(/[^a-zA-Z0-9_-]/g, "").slice(-16);
@@ -628,6 +707,7 @@ export async function POST(request: Request) {
         }
 
         itemId = String(created.id);
+        resolvedItemSku = sku;
         skuSet.add(sku.toLowerCase());
         if (cleanImageUrl) itemsWithImages.add(itemId);
         const createdEntry = {
@@ -666,6 +746,8 @@ export async function POST(request: Request) {
       existingSales.set(extOrderId, {
         id: "pending",
         item_id: itemId,
+        item_sku: resolvedItemSku,
+        isOrphan: /^(?:DP|PM|MC|ET|FB)-SOLD-/i.test(resolvedItemSku),
         fulfillment_status: status,
         marketplace_fees: fees,
         refund_amount: refundAmount,
