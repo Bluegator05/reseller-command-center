@@ -1118,11 +1118,30 @@ export async function PATCH(request: Request) {
         listingId = draftRow?.id ?? listingId;
       }
     } else if (status === "completed" && job.action === "delist") {
-      await supabase
-        .from("marketplace_listings")
-        .update({ status: "ended", last_synced_at: nowIso })
-        .eq("item_id", job.item_id)
-        .eq("marketplace", job.marketplace);
+      const delistReason =
+        typeof job.payload?.reason === "string" ? job.payload.reason : "";
+      const delistExtId =
+        typeof job.payload?.externalListingId === "string"
+          ? job.payload.externalListingId.trim()
+          : "";
+      if (delistReason === "DUPLICATE_MERGE") {
+        // Only end a listing row if its exact external_listing_id matches the duplicate we delisted
+        // (never end the kept item's live listing on the same marketplace!)
+        if (delistExtId) {
+          await supabase
+            .from("marketplace_listings")
+            .update({ status: "ended", last_synced_at: nowIso })
+            .eq("item_id", job.item_id)
+            .eq("marketplace", job.marketplace)
+            .eq("external_listing_id", delistExtId);
+        }
+      } else {
+        await supabase
+          .from("marketplace_listings")
+          .update({ status: "ended", last_synced_at: nowIso })
+          .eq("item_id", job.item_id)
+          .eq("marketplace", job.marketplace);
+      }
     }
 
     // Record Mercari prepaid verification whenever a Mercari create or fix_mercari_shipping job completes!

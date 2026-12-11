@@ -169,6 +169,8 @@ export function DuplicateAuditModal({
     const key = `merge:${group.groupId}:${keepItem.id}`;
     setBusyKey(key);
     try {
+      let totalEnded = 0;
+      let totalQueued = 0;
       for (const rem of toRemove) {
         const res = await fetch("/api/inventory/duplicates", {
           method: "POST",
@@ -183,11 +185,18 @@ export function DuplicateAuditModal({
         if (!res.ok) {
           throw new Error(json.error || "Merge failed");
         }
+        totalEnded += Number(json.endedCount || 0);
+        totalQueued += Number(json.queuedCount || 0);
+      }
+      if (totalQueued > 0 && typeof window !== "undefined") {
+        window.postMessage({ type: "RCC_JOBS_UPDATED" }, "*");
       }
       pushToast(
         "success",
         "Duplicate Merged",
-        `Kept ${keepItem.sku} and merged ${toRemove.length} duplicate record${toRemove.length === 1 ? "" : "s"}.`
+        totalEnded > 0 || totalQueued > 0
+          ? `Kept ${keepItem.sku} — ended ${totalEnded} API listing${totalEnded === 1 ? "" : "s"} & queued ${totalQueued} extension delist${totalQueued === 1 ? "" : "s"}.`
+          : `Kept ${keepItem.sku} and merged ${toRemove.length} duplicate record${toRemove.length === 1 ? "" : "s"}.`
       );
       await fetchDuplicates();
       await onMutated();
@@ -237,6 +246,9 @@ export function DuplicateAuditModal({
         }
         totalEnded += Number(json.endedCount || 0);
         totalQueued += Number(json.queuedCount || 0);
+      }
+      if (totalQueued > 0 && typeof window !== "undefined") {
+        window.postMessage({ type: "RCC_JOBS_UPDATED" }, "*");
       }
 
       pushToast(

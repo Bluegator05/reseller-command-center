@@ -1,5 +1,7 @@
 import { connection, NextResponse } from "next/server";
 import { cascadeDelistOtherChannelsForSoldItem } from "@/lib/auto-delist";
+import { isEbayConfigured, withdrawEbayOffer } from "@/lib/ebay";
+import { deactivateEtsyListing, isEtsyConfigured } from "@/lib/etsy";
 import { getSupabaseServerClient, isSupabaseConfigured } from "@/lib/supabase";
 import type { MarketplaceType } from "@/lib/types";
 
@@ -477,8 +479,27 @@ interface MergeOrDelistBody {
 async function mergeInventoryItems(
   supabase: NonNullable<ReturnType<typeof getSupabaseServerClient>>,
   keepItemId: string,
-  removeItemId: string
-): Promise<{ archivedInstead: boolean }> {
+  removeItemId: string,
+  opts?: { delistDuplicateLiveListings?: boolean }
+): Promise<{
+  archivedInstead: boolean;
+  endedCount: number;
+  queuedCount: number;
+  failedCount: number;
+}> {
+  const nowIso = new Date().toISOString();
+  let endedCount = 0;
+  let queuedCount = 0;
+  let failedCount = 0;
+
+  const { data: removeInv } = await supabase
+    .from("inventory_items")
+    .select("sku, title")
+    .eq("id", removeItemId)
+    .maybeSingle();
+  const removeSku = String(removeInv?.sku || "");
+  const removeTitle = String(removeInv?.title || "");
+
   // 1. Move sales_orders to keepItemId
   await supabase
     .from("sales_orders")
@@ -491,46 +512,135 @@ async function mergeInventoryItems(
     .update({ item_id: keepItemId })
     .eq("item_id", removeItemId);
 
-  // 3. Reconcile marketplace_listings (avoid duplicate rows per marketplace)
+  // 3. Reconcile marketplace_listings (and end/queue delist for separate live duplicate listings!)
   const [{ data: keepListings }, { data: removeListings }] = await Promise.all([
     supabase
       .from("marketplace_listings")
-      .select("id, marketplace, status")
+      .select("id, marketplace, external_listing_id, external_url, status")
       .eq("item_id", keepItemId),
     supabase
       .from("marketplace_listings")
-      .select("id, marketplace, status")
+      .select("id, marketplace, external_listing_id, external_url, status")
       .eq("item_id", removeItemId),
   ]);
 
-  const keepByMkt = new Map<string, { id: string; status: string }>();
+  const keepByMkt = new Map<
+    string,
+    { id: string; status: string; externalListingId: string }
+  >();
   for (const l of keepListings ?? []) {
     keepByMkt.set(String(l.marketplace), {
       id: String(l.id),
       status: String(l.status || ""),
+      externalListingId: String(l.external_listing_id || "").trim(),
     });
   }
 
+  const shouldDelistDupes = opts?.delistDuplicateLiveListings !== false;
+
   for (const rem of removeListings ?? []) {
-    const mkt = String(rem.marketplace);
+    const mkt = String(rem.marketplace) as MarketplaceType;
+    const remStatus = String(rem.status || "");
+    const remExtId = String(rem.external_listing_id || "").trim();
+    const remExtUrl = rem.external_url ? String(rem.external_url) : null;
+    const remIsLive = remStatus === "active" || remStatus === "draft";
     const existing = keepByMkt.get(mkt);
+
     if (!existing) {
       await supabase
         .from("marketplace_listings")
         .update({ item_id: keepItemId })
         .eq("id", rem.id);
-      keepByMkt.set(mkt, { id: String(rem.id), status: String(rem.status || "") });
-    } else if (
-      existing.status !== "active" &&
-      String(rem.status || "") === "active"
-    ) {
+      keepByMkt.set(mkt, {
+        id: String(rem.id),
+        status: remStatus,
+        externalListingId: remExtId,
+      });
+    } else if (existing.status !== "active" && existing.status !== "draft" && remIsLive) {
       await supabase.from("marketplace_listings").delete().eq("id", existing.id);
       await supabase
         .from("marketplace_listings")
         .update({ item_id: keepItemId })
         .eq("id", rem.id);
-      keepByMkt.set(mkt, { id: String(rem.id), status: "active" });
+      keepByMkt.set(mkt, {
+        id: String(rem.id),
+        status: remStatus,
+        externalListingId: remExtId,
+      });
     } else {
+      // Both kept item and duplicate item have a listing on this marketplace.
+      // If the duplicate's listing is LIVE and has a DIFFERENT external_listing_id,
+      // end it via API (eBay/Etsy) or queue an urgent extension delist job (Posh/Mercari/Depop/FB)!
+      const isDistinctLiveListing =
+        shouldDelistDupes &&
+        remIsLive &&
+        (!existing.externalListingId ||
+          !remExtId ||
+          existing.externalListingId !== remExtId);
+
+      if (isDistinctLiveListing) {
+        const isApi = mkt === "ebay" || mkt === "etsy";
+        const { data: jobRow } = await supabase
+          .from("channel_jobs")
+          .insert({
+            item_id: keepItemId,
+            listing_id: null,
+            marketplace: mkt,
+            action: "delist",
+            execution_mode: isApi ? "api" : "extension",
+            payload: {
+              sku: removeSku,
+              title: removeTitle,
+              externalListingId: remExtId || null,
+              externalUrl: remExtUrl,
+              reason: "DUPLICATE_MERGE",
+            },
+            status: isApi ? "processing" : "pending",
+            attempts: isApi ? 1 : 0,
+            started_at: isApi ? nowIso : null,
+          })
+          .select("id")
+          .single();
+
+        const jobId = jobRow?.id ?? null;
+
+        if (isApi) {
+          try {
+            if (mkt === "ebay" && remExtId && isEbayConfigured()) {
+              await withdrawEbayOffer(remExtId, removeSku || undefined);
+            } else if (mkt === "etsy" && remExtId && isEtsyConfigured()) {
+              await deactivateEtsyListing(remExtId);
+            }
+            if (jobId) {
+              await supabase
+                .from("channel_jobs")
+                .update({
+                  status: "completed",
+                  completed_at: new Date().toISOString(),
+                })
+                .eq("id", jobId);
+            }
+            endedCount += 1;
+          } catch (err) {
+            const msg =
+              err instanceof Error ? err.message : "API duplicate delist failed";
+            if (jobId) {
+              await supabase
+                .from("channel_jobs")
+                .update({
+                  status: "failed",
+                  error_message: msg,
+                  completed_at: new Date().toISOString(),
+                })
+                .eq("id", jobId);
+            }
+            failedCount += 1;
+          }
+        } else {
+          queuedCount += 1;
+        }
+      }
+
       await supabase.from("marketplace_listings").delete().eq("id", rem.id);
     }
   }
@@ -546,9 +656,9 @@ async function mergeInventoryItems(
       .from("inventory_items")
       .update({ status: "archived", updated_at: new Date().toISOString() })
       .eq("id", removeItemId);
-    return { archivedInstead: true };
+    return { archivedInstead: true, endedCount, queuedCount, failedCount };
   }
-  return { archivedInstead: false };
+  return { archivedInstead: false, endedCount, queuedCount, failedCount };
 }
 
 export async function POST(request: Request) {
@@ -572,11 +682,10 @@ export async function POST(request: Request) {
         );
       }
 
-      const { archivedInstead } = await mergeInventoryItems(
-        supabase,
-        keepItemId,
-        removeItemId
-      );
+      const { archivedInstead, endedCount, queuedCount, failedCount } =
+        await mergeInventoryItems(supabase, keepItemId, removeItemId, {
+          delistDuplicateLiveListings: true,
+        });
 
       return NextResponse.json({
         ok: true,
@@ -584,7 +693,13 @@ export async function POST(request: Request) {
         keepItemId,
         removeItemId,
         archivedInstead,
-        message: "Merged duplicate item records cleanly.",
+        endedCount,
+        queuedCount,
+        failedCount,
+        message:
+          endedCount > 0 || queuedCount > 0
+            ? `Merged duplicate — ended ${endedCount} API listing${endedCount === 1 ? "" : "s"} & queued ${queuedCount} extension delist${queuedCount === 1 ? "" : "s"}${failedCount > 0 ? ` (${failedCount} failed)` : ""}.`
+            : "Merged duplicate item records cleanly (no separate live duplicate listings needed delisting).",
       });
     }
 
@@ -615,7 +730,8 @@ export async function POST(request: Request) {
       const { archivedInstead } = await mergeInventoryItems(
         supabase,
         soldItemId,
-        activeDuplicateId
+        activeDuplicateId,
+        { delistDuplicateLiveListings: false }
       );
 
       const endedCount = cascaded.filter((c) => c.status === "delisted").length;
