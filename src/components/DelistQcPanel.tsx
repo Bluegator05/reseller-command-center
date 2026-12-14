@@ -115,6 +115,39 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
     }
   };
 
+  const handleMarkAlreadyDelisted = async (v: DelistQcViolation) => {
+    setBusyId(`gone:${v.itemId}`);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/inventory/delist-qc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "mark_already_delisted",
+          itemId: v.itemId,
+          soldOnMarketplace: v.soldOnMarketplace,
+          listingIds: v.stillActiveChannels.map((c) => c.listingId),
+          marketplaces: v.stillActiveChannels.map((c) => c.marketplace),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || "Failed marking listing as ended");
+      }
+      setNotice(
+        `Marked ${v.stillActiveChannels.map((c) => fmtChannel(c.marketplace)).join(", ")} as already gone for ${v.sku} (kept ${fmtChannel(v.soldOnMarketplace)} sale).`
+      );
+      await runCheck();
+      if (onMutated) await onMutated();
+    } catch (err) {
+      setNotice(
+        err instanceof Error ? err.message : "Failed marking listing as ended."
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleDeleteFalseSale = async (v: DelistQcViolation) => {
     setBusyId(`false:${v.salesOrderId}`);
     setNotice(null);
@@ -308,6 +341,20 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => handleMarkAlreadyDelisted(v)}
+                  title="Keep the real sale and mark these stale cross-listing(s) as already ended"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold border border-[#A7F3D0] bg-[#ECFDF5] text-[#047857] hover:bg-[#D1FAE5] disabled:opacity-50 cursor-pointer"
+                >
+                  {busyId === `gone:${v.itemId}` ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  Already Gone
+                </button>
                 <button
                   type="button"
                   disabled={busyId !== null}

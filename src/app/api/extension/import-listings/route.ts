@@ -885,7 +885,9 @@ export async function POST(request: Request) {
   }> = [];
   const unclaimedScanned = prepared.filter((_, idx) => !claimedScannedIdx.has(idx));
 
-  if (unclaimedScanned.length > 0) {
+  const staleSoldCleared: Array<{ sku: string; title: string }> = [];
+
+  if (unclaimedScanned.length > 0 || prepared.length >= 5) {
     const sixtyDaysAgoIso = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
     const { data: recentSoldOrders } = await supabase
       .from("sales_orders")
@@ -939,7 +941,7 @@ export async function POST(request: Request) {
             .in("item_id", soldIds.slice(0, 300)),
           supabase
             .from("marketplace_listings")
-            .select("id, item_id, external_listing_id")
+            .select("id, item_id, external_listing_id, status")
             .eq("marketplace", marketplace)
             .in("item_id", soldIds.slice(0, 300)),
           supabase
@@ -1093,6 +1095,64 @@ export async function POST(request: Request) {
           }
         }
       }
+
+      // STALE SOLD RECONCILIATION:
+      // If a full closet/shop scan (>= 5 live listings) did NOT find a sold item's
+      // stale active/draft marketplace_listings row by ID or title, mark it "ended"
+      // so Delist QC stops flagging listings that are already gone on that channel.
+      if (prepared.length >= 5) {
+        const allScannedExtIds = new Set(prepared.map((p) => p.extId));
+        const staleListingIds: string[] = [];
+        const staleItemIds: string[] = [];
+
+        for (const r of existingMktForSold ?? []) {
+          const st = String((r as { status?: string }).status || "");
+          if (st !== "active" && st !== "draft") continue;
+          const iid = String(r.item_id || "");
+          if (!iid || claimedSoldIds.has(iid) || stillActiveOnEbay.has(iid)) continue;
+          const ext = String(r.external_listing_id || "").trim();
+          if (ext && allScannedExtIds.has(ext)) continue;
+
+          const soldMeta = soldCandidates.get(iid);
+          if (!soldMeta) continue;
+
+          // Double-check title similarity against all scanned live listings so we never
+          // mark a genuinely live listing ended if its external_listing_id was a placeholder
+          const stillLiveByTitle = prepared.some(
+            (p) =>
+              scoreTitleMatch(p.cleanTitle, soldMeta.title, soldMeta.brand, {
+                allowShortPrefixBoost: marketplace === "depop",
+              }) >= 0.72
+          );
+          if (stillLiveByTitle) continue;
+
+          staleListingIds.push(String(r.id));
+          staleItemIds.push(iid);
+          staleSoldCleared.push({ sku: soldMeta.sku, title: soldMeta.title });
+        }
+
+        if (staleListingIds.length > 0) {
+          for (let i = 0; i < staleListingIds.length; i += 100) {
+            await supabase
+              .from("marketplace_listings")
+              .update({ status: "ended", last_synced_at: nowIso })
+              .in("id", staleListingIds.slice(i, i + 100));
+          }
+          for (let i = 0; i < staleItemIds.length; i += 100) {
+            await supabase
+              .from("channel_jobs")
+              .update({
+                status: "completed",
+                completed_at: nowIso,
+                error_message: `Verified already gone during ${marketplace} sync`,
+              })
+              .in("item_id", staleItemIds.slice(i, i + 100))
+              .eq("marketplace", marketplace)
+              .eq("action", "delist")
+              .in("status", ["pending", "needs_user_confirm"]);
+          }
+        }
+      }
     }
   }
 
@@ -1182,6 +1242,8 @@ export async function POST(request: Request) {
     remainingPlaceholderItems: remainingPlaceholderItems.slice(0, 15),
     zombieDelistsQueued: zombieDelists.length,
     zombieDelists: zombieDelists.slice(0, 15),
+    staleSoldClearedCount: staleSoldCleared.length,
+    staleSoldCleared: staleSoldCleared.slice(0, 15),
     mercariAudit:
       marketplace === "mercari"
         ? {

@@ -279,12 +279,14 @@ interface FixDelistBody {
 export async function POST(request: Request) {
   try {
     const body = (await request.json()) as {
-      action?: "requeue" | "delete_false_sale";
+      action?: "requeue" | "delete_false_sale" | "mark_already_delisted";
       salesOrderId?: string;
       items?: FixDelistBody[];
       itemId?: string;
       soldOnMarketplace?: MarketplaceType;
       externalOrderId?: string;
+      listingIds?: string[];
+      marketplaces?: MarketplaceType[];
     };
     const supabase = getSupabaseServerClient();
     if (!supabase || !isSupabaseConfigured()) {
@@ -292,6 +294,63 @@ export async function POST(request: Request) {
         { error: "Supabase is not configured in this environment." },
         { status: 400 }
       );
+    }
+
+    // Mark stale cross-listings as already ended when the item genuinely sold
+    // and the user verified the listing is no longer live on the other channel(s).
+    if (body.action === "mark_already_delisted") {
+      const itemId = body.itemId?.trim();
+      const listingIds = Array.isArray(body.listingIds)
+        ? body.listingIds.map((id) => String(id).trim()).filter(Boolean)
+        : [];
+      const marketplaces = Array.isArray(body.marketplaces)
+        ? body.marketplaces.filter(Boolean)
+        : [];
+      if (!itemId) {
+        return NextResponse.json(
+          { error: "itemId is required." },
+          { status: 400 }
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      if (listingIds.length > 0) {
+        const { error: updErr } = await supabase
+          .from("marketplace_listings")
+          .update({ status: "ended", last_synced_at: nowIso })
+          .in("id", listingIds);
+        if (updErr) throw updErr;
+      } else if (body.soldOnMarketplace) {
+        const { error: updErr } = await supabase
+          .from("marketplace_listings")
+          .update({ status: "ended", last_synced_at: nowIso })
+          .eq("item_id", itemId)
+          .neq("marketplace", body.soldOnMarketplace)
+          .in("status", ["active", "draft"]);
+        if (updErr) throw updErr;
+      }
+
+      let jobQuery = supabase
+        .from("channel_jobs")
+        .update({
+          status: "completed",
+          completed_at: nowIso,
+          error_message: "Marked already gone via Delist QC",
+        })
+        .eq("item_id", itemId)
+        .eq("action", "delist")
+        .in("status", ["pending", "processing", "needs_user_confirm"]);
+      if (marketplaces.length > 0) {
+        jobQuery = jobQuery.in("marketplace", marketplaces);
+      }
+      await jobQuery;
+
+      return NextResponse.json({
+        ok: true,
+        action: "mark_already_delisted",
+        itemId,
+        message: "Marked stale cross-listing(s) as Ended and kept the sale record.",
+      });
     }
 
     // Remove a bogus historical sales_orders row (e.g. from the Dec 1 Mercari /active scrape)
