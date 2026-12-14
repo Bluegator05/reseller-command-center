@@ -930,7 +930,7 @@ export async function POST(request: Request) {
     if (body.cascadeDelist) {
       const nowMs = Date.now();
       const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
-      const fourteenDaysAgoIso = new Date(nowMs - 14 * 24 * 60 * 60 * 1000).toISOString();
+      const twelveHoursAgoIso = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString();
       const itemById = new Map(existingItems.map((it) => [it.id, it]));
       const rawByOrder = new Map(
         rawSales.map((s) => [String(s.externalOrderId || "").trim(), s])
@@ -964,14 +964,16 @@ export async function POST(request: Request) {
         });
       }
 
-      // Sweep previously imported paid sales on this marketplace (past 14 days) still active elsewhere
+      // Sweep ONLY very recent previously imported paid sales on this marketplace (past 12 hours)
+      // so transient failures retry automatically, while older (>12h) historical mismatches are
+      // surfaced safely in Delist Quality Control for human review instead of silently auto-delisting.
       const { data: recentPaidChannelOrders } = await supabase
         .from("sales_orders")
         .select("item_id, external_order_id, inventory_items(sku, title)")
         .eq("marketplace", marketplace)
-        .gte("sold_at", fourteenDaysAgoIso)
+        .gte("sold_at", twelveHoursAgoIso)
         .not("fulfillment_status", "in", "(unpaid,returned)")
-        .limit(150);
+        .limit(50);
 
       const sweepCandidateIds = Array.from(
         new Set(
