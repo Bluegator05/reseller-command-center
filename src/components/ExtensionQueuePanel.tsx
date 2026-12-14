@@ -248,6 +248,59 @@ export function ExtensionQueuePanel({
   };
 
   const handleRequeueSingle = async (job: ChannelJob) => {
+    const p = (job.payload || {}) as Record<string, unknown>;
+    const skuLabel = job.item_sku || String(p.sku || job.item_title || "this item");
+    const reason = String(p.reason || "");
+    const soldOrderId = String(p.soldOrderId || "");
+    const extId = String(p.externalListingId || "");
+
+    if (job.marketplace === "ebay") {
+      if (
+        !window.confirm(
+          `Restore & relist ${skuLabel} live on eBay? This will create a fresh live eBay listing and remove any false sale record that triggered this delist.`
+        )
+      ) {
+        return;
+      }
+      setRelistingSingleId(job.id);
+      setCancelNotice(null);
+      try {
+        const res = await fetch("/api/ebay/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemId: job.item_id,
+            marketplace: "ebay",
+            externalListingId: extId || undefined,
+            soldOrderId: soldOrderId || undefined,
+            reason: reason || undefined,
+            removeFalseSale: true,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          message?: string;
+        };
+        if (!res.ok) {
+          setCancelNotice(
+            data.error || `Could not restore & relist ${skuLabel} on eBay.`
+          );
+        } else {
+          setCancelNotice(
+            data.message || `Restored & relisted ${skuLabel} live on eBay!`
+          );
+          if (onRefresh) await onRefresh();
+        }
+      } catch (err) {
+        setCancelNotice(
+          err instanceof Error ? err.message : "Failed to restore eBay listing."
+        );
+      } finally {
+        setRelistingSingleId(null);
+      }
+      return;
+    }
+
     if (
       job.marketplace !== "poshmark" &&
       job.marketplace !== "mercari" &&
@@ -256,9 +309,44 @@ export function ExtensionQueuePanel({
     ) {
       return;
     }
+
+    const needsReactivate =
+      activeItemIdSet.size > 0 && !activeItemIdSet.has(job.item_id);
+    if (
+      needsReactivate &&
+      !window.confirm(
+        `${skuLabel} is currently marked Sold. Restore it to Active, remove any false sale record, and re-queue it on ${job.marketplace.toUpperCase()}?`
+      )
+    ) {
+      return;
+    }
+
     setRelistingSingleId(job.id);
     setCancelNotice(null);
     try {
+      if (needsReactivate) {
+        const restoreRes = await fetch("/api/ebay/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemId: job.item_id,
+            marketplace: job.marketplace,
+            soldOrderId: soldOrderId || undefined,
+            reason: reason || undefined,
+            removeFalseSale: true,
+          }),
+        });
+        if (!restoreRes.ok) {
+          const rData = (await restoreRes.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          setCancelNotice(
+            rData.error || `Could not reactivate ${skuLabel} before re-queueing.`
+          );
+          return;
+        }
+      }
+
       const res = await fetch("/api/extension/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -273,11 +361,14 @@ export function ExtensionQueuePanel({
         jobs?: unknown[];
       };
       if (!res.ok) {
-        setCancelNotice(data.error || `Could not re-queue ${job.item_sku || "item"}.`);
+        setCancelNotice(data.error || `Could not re-queue ${skuLabel}.`);
       } else {
         setCancelNotice(
-          `Re-queued ${job.item_sku || job.item_title || "item"} to be re-listed on ${job.marketplace.toUpperCase()}.`
+          `Restored & re-queued ${skuLabel} to be re-listed on ${job.marketplace.toUpperCase()}.`
         );
+        if (typeof window !== "undefined") {
+          window.postMessage({ type: "RCC_JOBS_UPDATED" }, "*");
+        }
         if (onRefresh) await onRefresh();
       }
     } catch (err) {
@@ -572,11 +663,12 @@ export function ExtensionQueuePanel({
               const targetLink = resolveChannelJobUrl(job);
               const canRequeue =
                 isDone &&
-                (job.marketplace === "poshmark" ||
+                (job.marketplace === "ebay" ||
+                  job.marketplace === "poshmark" ||
                   job.marketplace === "mercari" ||
                   job.marketplace === "depop" ||
-                  job.marketplace === "facebook") &&
-                (activeItemIdSet.size === 0 || activeItemIdSet.has(job.item_id));
+                  job.marketplace === "facebook");
+              const isEbayRestore = job.marketplace === "ebay";
               return (
                 <div
                   key={job.id}
@@ -650,6 +742,11 @@ export function ExtensionQueuePanel({
                         type="button"
                         disabled={relistingSingleId === job.id || requeuingPoshmark}
                         onClick={() => handleRequeueSingle(job)}
+                        title={
+                          isEbayRestore
+                            ? "1-Click Restore & Relist live on eBay (creates fresh ItemID & removes false sale)"
+                            : `Restore & re-queue this item on ${job.marketplace}`
+                        }
                         className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-[#ECFDF5] border border-[#A7F3D0] text-[#0F766E] hover:bg-[#D1FAE5] disabled:opacity-50 cursor-pointer"
                       >
                         {relistingSingleId === job.id ? (
@@ -657,7 +754,7 @@ export function ExtensionQueuePanel({
                         ) : (
                           <RotateCcw className="w-3 h-3" />
                         )}
-                        Re-List
+                        {isEbayRestore ? "Restore & Relist" : "Re-List"}
                       </button>
                     )}
                     <span className="text-[11px] font-mono text-[#5C606B]">

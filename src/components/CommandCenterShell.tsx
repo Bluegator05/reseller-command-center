@@ -62,6 +62,7 @@ import type {
   SalesOrderUpdateRequest,
   StaleRadarRow,
 } from "@/lib/types";
+import { DailyDigestBanner } from "./DailyDigestBanner";
 
 interface CommandCenterShellProps {
   initialData: CommandCenterPayload;
@@ -1392,6 +1393,10 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
         </header>
 
         <main className="flex-1 max-w-[1380px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
+        <DailyDigestBanner
+          onOpenQueue={() => setActiveTab("extension")}
+          onOpenSales={() => setActiveTab("sales")}
+        />
         {data.mode === "demo" && data.envReadiness.isSupabaseReady && (
           <div className="bg-[#FEF2F2] border border-[#FECACA] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 min-w-0">

@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Copy,
   Crop,
+  Eraser,
   ExternalLink,
   History,
   ImagePlus,
@@ -54,7 +55,10 @@ import type {
 import { removeBackgroundSmart } from "@/lib/white-bg-ai";
 import { AiRulesModal } from "./AiRulesModal";
 import { BatchListingStudio } from "./BatchListingStudio";
-import { GhostMannequinModal } from "./GhostMannequinModal";
+import {
+  GhostMannequinModal,
+  type StudioAiPhotoMode,
+} from "./GhostMannequinModal";
 import { LiveProfitPreview } from "./LiveProfitPreview";
 import {
   PhotoCropModal,
@@ -582,6 +586,7 @@ export function ListingStudioPanel({
   );
   const [showAiRulesModal, setShowAiRulesModal] = useState(false);
   const [ghostModal, setGhostModal] = useState<{
+    mode: StudioAiPhotoMode;
     photoId: string;
     originalDataUrl: string;
     generatedDataUrl: string | null;
@@ -1455,10 +1460,14 @@ export function ListingStudioPanel({
     }
   };
 
-  const handleRunGhostMannequin = async (photo: StudioPhoto) => {
+  const handleRunGhostMannequin = async (
+    photo: StudioPhoto,
+    mode: StudioAiPhotoMode = "ghost_mannequin"
+  ) => {
     const sourceUrl = photo.processedDataUrl || photo.originalDataUrl;
     if (!sourceUrl) return;
     setGhostModal({
+      mode,
       photoId: photo.id,
       originalDataUrl: sourceUrl,
       generatedDataUrl: null,
@@ -1467,11 +1476,16 @@ export function ListingStudioPanel({
       modelUsed: null,
     });
     try {
-      const res = await fetch("/api/ai/ghost-mannequin", {
+      const endpoint =
+        mode === "ghost_mannequin"
+          ? "/api/ai/ghost-mannequin"
+          : "/api/ai/studio-polish";
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           imageDataUrl: sourceUrl,
+          mode: mode === "ghost_mannequin" ? undefined : mode,
           itemHint: editTitle.trim() || whatIsIt.trim() || "",
         }),
       });
@@ -1481,10 +1495,10 @@ export function ListingStudioPanel({
         error?: string;
       };
       if (!res.ok || !data.dataUrl) {
-        throw new Error(data.error || "Could not generate Ghost Mannequin photo");
+        throw new Error(data.error || "Could not generate enhanced studio photo");
       }
       setGhostModal((prev) =>
-        prev && prev.photoId === photo.id
+        prev && prev.photoId === photo.id && prev.mode === mode
           ? {
               ...prev,
               generatedDataUrl: data.dataUrl || null,
@@ -1496,14 +1510,14 @@ export function ListingStudioPanel({
       );
     } catch (err) {
       setGhostModal((prev) =>
-        prev && prev.photoId === photo.id
+        prev && prev.photoId === photo.id && prev.mode === mode
           ? {
               ...prev,
               isLoading: false,
               errorMessage:
                 err instanceof Error
                   ? err.message
-                  : "Ghost Mannequin generation failed",
+                  : "Studio photo generation failed",
             }
           : prev
       );
@@ -2275,13 +2289,35 @@ export function ListingStudioPanel({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleRunGhostMannequin(p)}
+                      onClick={() => handleRunGhostMannequin(p, "ghost_mannequin")}
                       title="Opt-in AI 3D Ghost Mannequin cover photo (clothing) — side-by-side preview before keeping; original stays as #2"
                       className="w-full inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded text-[10px] font-semibold border border-[#C7D2FE] bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[#4338CA] transition cursor-pointer disabled:opacity-50"
                     >
                       <Shirt className="w-2.5 h-2.5" />
                       <span>Ghost Mannequin</span>
                     </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleRunGhostMannequin(p, "erase_clutter")}
+                        title="Nano Banana 3: Erase hanger, hands, clips & background clutter — side-by-side preview before keeping"
+                        className="flex-1 inline-flex items-center justify-center gap-0.5 px-1 py-1 rounded text-[10px] font-semibold border border-[#A7F3D0] bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#047857] transition cursor-pointer disabled:opacity-50"
+                      >
+                        <Eraser className="w-2.5 h-2.5" />
+                        <span>Erase</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleRunGhostMannequin(p, "studio_polish")}
+                        title="Nano Banana 3: Daylight studio lighting, white balance & clarity polish — side-by-side preview before keeping"
+                        className="flex-1 inline-flex items-center justify-center gap-0.5 px-1 py-1 rounded text-[10px] font-semibold border border-[#FDE68A] bg-[#FFFBEB] hover:bg-[#FEF3C7] text-[#92400E] transition cursor-pointer disabled:opacity-50"
+                      >
+                        <Wand2 className="w-2.5 h-2.5" />
+                        <span>Polish</span>
+                      </button>
+                    </div>
                     {(p.isScalePhoto || p.excludeFromPublish) && (
                       <button
                         type="button"
@@ -3708,6 +3744,7 @@ export function ListingStudioPanel({
       )}
       {ghostModal && (
         <GhostMannequinModal
+          mode={ghostModal.mode}
           originalDataUrl={ghostModal.originalDataUrl}
           generatedDataUrl={ghostModal.generatedDataUrl}
           isLoading={ghostModal.isLoading}
@@ -3716,8 +3753,8 @@ export function ListingStudioPanel({
           onKeepAsCover={(dataUrl) => {
             const target = photos.find((x) => x.id === ghostModal.photoId);
             const newCover: StudioPhoto = {
-              id: `ghost-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              name: `ghost-cover-${target?.name || "photo.jpg"}`,
+              id: `${ghostModal.mode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: `${ghostModal.mode}-${target?.name || "photo.jpg"}`,
               originalDataUrl: dataUrl,
               processedDataUrl: dataUrl,
               cutoutDataUrl: null,
@@ -3757,7 +3794,7 @@ export function ListingStudioPanel({
           }}
           onRegenerate={() => {
             const target = photos.find((x) => x.id === ghostModal.photoId);
-            if (target) handleRunGhostMannequin(target);
+            if (target) handleRunGhostMannequin(target, ghostModal.mode);
           }}
           onClose={() => setGhostModal(null)}
         />

@@ -3,14 +3,22 @@
 import {
   AlertTriangle,
   Check,
+  Eraser,
   Loader2,
   RefreshCw,
   Shirt,
   Sparkles,
+  Wand2,
   X,
 } from "lucide-react";
 
+export type StudioAiPhotoMode =
+  | "ghost_mannequin"
+  | "erase_clutter"
+  | "studio_polish";
+
 interface GhostMannequinModalProps {
+  mode?: StudioAiPhotoMode;
   originalDataUrl: string;
   generatedDataUrl: string | null;
   isLoading: boolean;
@@ -22,7 +30,44 @@ interface GhostMannequinModalProps {
   onClose: () => void;
 }
 
+const MODE_COPY: Record<
+  StudioAiPhotoMode,
+  {
+    title: string;
+    subtitle: string;
+    previewLabel: string;
+    loadingTitle: string;
+    loadingSub: string;
+  }
+> = {
+  ghost_mannequin: {
+    title: "AI Ghost Mannequin Cover Photo (Clothing)",
+    subtitle:
+      "Side-by-side accuracy check before keeping · Non-destructive (your original stays as Photo #2)",
+    previewLabel: "Ghost Mannequin Preview (Cover #1)",
+    loadingTitle: "Building 3D Ghost Mannequin cover shot…",
+    loadingSub: "Removing hanger/background & shaping collar (~8–15s)",
+  },
+  erase_clutter: {
+    title: "Nano Banana 3 · Erase Hanger & Clutter",
+    subtitle:
+      "Removes hangers, clips, hands & background mess while keeping your exact item authentic",
+    previewLabel: "Cleaned Photo Preview",
+    loadingTitle: "Erasing hanger & background clutter…",
+    loadingSub: "Cleaning surroundings while preserving item details (~8–15s)",
+  },
+  studio_polish: {
+    title: "Nano Banana 3 · Studio Lighting Polish",
+    subtitle:
+      "Upgrades dim/yellow lighting to crisp daylight studio quality without hiding honest wear",
+    previewLabel: "Studio Polish Preview",
+    loadingTitle: "Polishing studio lighting & clarity…",
+    loadingSub: "Balancing daylight white-balance & sharpening detail (~8–15s)",
+  },
+};
+
 export function GhostMannequinModal({
+  mode = "ghost_mannequin",
   originalDataUrl,
   generatedDataUrl,
   isLoading,
@@ -33,6 +78,7 @@ export function GhostMannequinModal({
   onRegenerate,
   onClose,
 }: GhostMannequinModalProps) {
+  const copy = MODE_COPY[mode];
   return (
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4"
@@ -45,14 +91,20 @@ export function GhostMannequinModal({
         <div className="px-5 py-3.5 border-b border-[#ECEFE9] bg-[#FAFBF9] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-lg bg-[#EEF2FF] border border-[#C7D2FE] text-[#4338CA] flex items-center justify-center">
-              <Shirt className="w-4 h-4" />
+              {mode === "erase_clutter" ? (
+                <Eraser className="w-4 h-4" />
+              ) : mode === "studio_polish" ? (
+                <Wand2 className="w-4 h-4" />
+              ) : (
+                <Shirt className="w-4 h-4" />
+              )}
             </div>
             <div>
               <h3 className="text-sm font-bold text-[#14151A]">
-                AI Ghost Mannequin Cover Photo (Clothing)
+                {copy.title}
               </h3>
               <p className="text-[11px] text-[#5C606B]">
-                Side-by-side accuracy check before keeping · Non-destructive (your original stays as Photo #2)
+                {copy.subtitle}
               </p>
             </div>
           </div>
@@ -91,7 +143,7 @@ export function GhostMannequinModal({
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={originalDataUrl}
-                  alt="Original garment photo"
+                  alt="Original product photo"
                   className="w-full h-full object-contain"
                 />
               </div>
@@ -101,7 +153,7 @@ export function GhostMannequinModal({
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-bold uppercase tracking-wide text-[#4338CA] inline-flex items-center gap-1">
                   <Sparkles className="w-3 h-3" />
-                  Ghost Mannequin Preview (Cover #1)
+                  {copy.previewLabel}
                 </span>
                 {modelUsed && (
                   <span className="text-[10px] font-mono text-[#7C858D]">
@@ -114,10 +166,10 @@ export function GhostMannequinModal({
                   <div className="flex flex-col items-center gap-2.5 p-6 text-center">
                     <Loader2 className="w-7 h-7 animate-spin text-[#4338CA]" />
                     <div className="text-xs font-semibold text-[#14151A]">
-                      Building 3D Ghost Mannequin cover shot…
+                      {copy.loadingTitle}
                     </div>
                     <div className="text-[11px] text-[#5C606B]">
-                      Removing hanger/background &amp; shaping collar (~8–15s)
+                      {copy.loadingSub}
                     </div>
                   </div>
                 ) : generatedDataUrl ? (
