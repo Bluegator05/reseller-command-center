@@ -1165,17 +1165,32 @@
       if (!delBtn) return false;
 
       const beforeUrl = window.location.href;
+      const slugNow = extractDepopSlugFromUrl(beforeUrl);
       const beforeButtons = new Set(
         Array.from(document.querySelectorAll('button, [role="button"]'))
       );
+
+      // Register background navigation watcher BEFORE clicking delete/confirm in case Depop does a full redirect
+      try {
+        await chrome.runtime.sendMessage({
+          type: "RCC_WATCH_DELIST_SUCCESS",
+          jobId: job.id,
+          marketplace: "depop",
+          listingId: slugNow || "",
+          autoPilot: Boolean(job.autoPilot),
+        });
+      } catch {
+        // ignore
+      }
 
       delBtn.scrollIntoView({ block: "center" });
       await sleep(180);
       delBtn.click();
       await sleep(700);
 
-      // Wait up to 2.5s for Depop's confirmation modal ("Delete" / "Yes, delete" / "Confirm")
-      for (let tick = 0; tick < 5; tick++) {
+      // Wait up to 3s for Depop's confirmation modal ("Delete" / "Yes, delete" / "Confirm")
+      let clickedConfirm = false;
+      for (let tick = 0; tick < 6; tick++) {
         const dialogRoot =
           document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
         const confirmCandidates = Array.from(
@@ -1195,6 +1210,7 @@
           confirmCandidates[0].scrollIntoView({ block: "center" });
           await sleep(150);
           confirmCandidates[0].click();
+          clickedConfirm = true;
           await sleep(1400);
           break;
         }
@@ -1202,19 +1218,69 @@
         await sleep(450);
       }
 
-      // Wait briefly for redirect or deletion confirmation
-      for (let w = 0; w < 6; w++) {
+      // STRICT POST-DELETE VERIFICATION (up to 7s) — NEVER return true without proof!
+      let verifiedGone = false;
+      for (let w = 0; w < 12; w++) {
+        const curUrl = window.location.href;
         const nowText = (document.body?.innerText || "").toLowerCase();
-        if (
-          window.location.href !== beforeUrl ||
-          /listing.*deleted|product.*deleted|item.*deleted|not found|404/i.test(nowText) ||
-          !findDepopDeleteButton()
-        ) {
+        const leftListingUrl =
+          curUrl !== beforeUrl && (!slugNow || !curUrl.includes(slugNow));
+        const hasDeletedBanner =
+          /listing.*deleted|product.*deleted|item.*deleted|this item has sold|product not found|page not found|\b404\b/i.test(
+            nowText
+          );
+        if (leftListingUrl || hasDeletedBanner) {
+          verifiedGone = true;
           break;
         }
-        await sleep(450);
+
+        // After 2.5s (or after clicking confirm), directly verify via same-origin fetch(/products/<slug>/)
+        if (slugNow && (w === 5 || w === 10)) {
+          try {
+            const checkRes = await fetch(`https://www.depop.com/products/${slugNow}/`, {
+              credentials: "include",
+            });
+            if (checkRes.status === 404 || checkRes.status === 410) {
+              verifiedGone = true;
+              break;
+            }
+            if (checkRes.ok) {
+              const checkHtml = await checkRes.text();
+              if (
+                /OutOfStock|SoldOut|"status"\s*:\s*"SOLD"|"isSold"\s*:\s*true|product not found/i.test(
+                  checkHtml
+                )
+              ) {
+                verifiedGone = true;
+                break;
+              }
+            }
+          } catch {
+            // keep waiting
+          }
+        }
+        await sleep(500);
       }
-      return true;
+
+      if (verifiedGone) {
+        try {
+          await chrome.runtime.sendMessage({ type: "RCC_CLEAR_DELIST_WATCH" });
+        } catch {
+          // ignore
+        }
+        return true;
+      }
+
+      // Unverified: clear watch so it never falsely auto-completes later, and escalate to manual confirm!
+      try {
+        await chrome.runtime.sendMessage({ type: "RCC_CLEAR_DELIST_WATCH" });
+      } catch {
+        // ignore
+      }
+      if (!clickedConfirm) {
+        console.warn("[RCC Depop] Delete button clicked but confirmation modal was not found/confirmed.");
+      }
+      return false;
     };
 
     // Wait up to 4s for Depop's /manage/ buttons (Edit / Copy listing / Trash icon) to render
@@ -1967,7 +2033,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.69 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.70 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {

@@ -19,6 +19,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { DelistQcPanel } from "./DelistQcPanel";
 import { resolveChannelJobUrl } from "@/lib/marketplace-links";
 import type { ChannelJob, JobStatusType } from "@/lib/types";
 
@@ -411,12 +412,12 @@ export function ExtensionQueuePanel({
                 {pendingDelistCount > 0 ? ` (${pendingDelistCount})` : ""}
               </button>
               <a
-                href="/rcc-companion-extension.zip?v=1.1.69"
-                download="rcc-companion-extension-v1.1.69.zip"
+                href="/rcc-companion-extension.zip?v=1.1.70"
+                download="rcc-companion-extension-v1.1.70.zip"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] transition shrink-0 whitespace-nowrap shadow-xs"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Extension v1.1.69 (.zip)
+                Download Extension v1.1.70 (.zip)
               </a>
             </div>
           </div>
@@ -426,6 +427,10 @@ export function ExtensionQueuePanel({
               {cancelNotice}
             </div>
           )}
+
+          <div className="mt-4">
+            <DelistQcPanel onMutated={onRefresh} />
+          </div>
 
           <div className="mt-4 grid grid-cols-3 gap-3">
             <div className="rounded-lg border border-[#ECECE6] bg-[#FAF9F6] px-3.5 py-2.5">
