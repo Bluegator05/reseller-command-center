@@ -188,7 +188,11 @@ export async function processSaleAndCascadeDelist(
       .eq("id", item.id);
   }
 
-  if (soldListing && (!hasRemainingStock || input.marketplace !== "ebay")) {
+  if (
+    soldListing &&
+    (!hasRemainingStock ||
+      (input.marketplace !== "ebay" && input.marketplace !== "depop"))
+  ) {
     await supabase
       .from("marketplace_listings")
       .update({ status: "sold", last_synced_at: nowIso })
@@ -457,7 +461,9 @@ export async function cascadeDelistOtherChannelsForSoldItem(params: {
   if (
     soldListing &&
     soldListing.status !== "sold" &&
-    (qtyAvail <= soldQty || params.soldOnMarketplace !== "ebay")
+    (qtyAvail <= soldQty ||
+      (params.soldOnMarketplace !== "ebay" &&
+        params.soldOnMarketplace !== "depop"))
   ) {
     await supabase
       .from("marketplace_listings")

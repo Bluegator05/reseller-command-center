@@ -765,6 +765,15 @@ export async function POST(request: Request) {
       }
     }
 
+    const rawQtySpec = Number(
+      (item.item_specifics as Record<string, unknown> | null | undefined)
+        ?.quantity_available
+    );
+    const quantityAvailable =
+      Number.isFinite(rawQtySpec) && rawQtySpec > 1
+        ? Math.min(999, Math.floor(rawQtySpec))
+        : 1;
+
     const jobPayload = {
       sku: item.sku,
       mappedTitle: sanitized.title,
@@ -776,6 +785,7 @@ export async function POST(request: Request) {
       targetPrice: Math.ceil(Number(item.target_price)),
       suggestedPrice,
       weightOz: item.weight_oz ?? null,
+      quantity: quantityAvailable,
       imageUrls: selectedImageUrls,
       requiresUserConfirm: marketplace === "facebook",
     };

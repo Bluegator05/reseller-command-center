@@ -849,8 +849,30 @@ export async function POST(request: Request) {
     ];
     if (paidSoldItemIds.length > 0) {
       const nowIso = new Date().toISOString();
-      for (let i = 0; i < paidSoldItemIds.length; i += 100) {
-        const chunk = paidSoldItemIds.slice(i, i + 100);
+      const multiQtyChannelSkipIds = new Set<string>();
+      if (marketplace === "depop") {
+        for (let i = 0; i < paidSoldItemIds.length; i += 100) {
+          const { data: qRows } = await supabase
+            .from("inventory_items")
+            .select("id, item_specifics")
+            .in("id", paidSoldItemIds.slice(i, i + 100));
+          for (const r of qRows ?? []) {
+            const sp =
+              r.item_specifics && typeof r.item_specifics === "object"
+                ? (r.item_specifics as Record<string, unknown>)
+                : {};
+            const q = Number(sp.quantity_available);
+            if (Number.isFinite(q) && q > 1) {
+              multiQtyChannelSkipIds.add(String(r.id));
+            }
+          }
+        }
+      }
+      const markChannelSoldIds = paidSoldItemIds.filter(
+        (id) => !multiQtyChannelSkipIds.has(id)
+      );
+      for (let i = 0; i < markChannelSoldIds.length; i += 100) {
+        const chunk = markChannelSoldIds.slice(i, i + 100);
         await supabase
           .from("marketplace_listings")
           .update({ status: "sold", last_synced_at: nowIso })

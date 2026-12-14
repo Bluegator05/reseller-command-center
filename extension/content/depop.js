@@ -1600,6 +1600,86 @@
           }
         }
 
+        // 8.5 Quantity (for multi-quantity items: fill Depop's Quantity field instead of leaving at 1)
+        const targetQty = Math.min(
+          999,
+          Math.max(1, Math.floor(Number(payload.quantity || payload.quantityAvailable || 1) || 1))
+        );
+        if (targetQty > 1) {
+          const qtyFound = findControlByLabel([/^quantity$/i, /^qty$/i], [
+            'input[name="quantity"]',
+            'input[name="qty"]',
+            'input[data-testid*="quantity" i]',
+            'input[aria-label*="quantity" i]',
+            'input[placeholder*="quantity" i]',
+            'select[name="quantity"]',
+            'select[data-testid*="quantity" i]',
+            'button[aria-label*="quantity" i]',
+          ]);
+          const qtyEl = qtyFound?.triggerEl || null;
+          if (qtyEl) {
+            qtyEl.scrollIntoView({ block: "center" });
+            await sleep(150);
+            const tag = qtyEl.tagName.toLowerCase();
+            if (tag === "input") {
+              setNativeValue(qtyEl, String(targetQty));
+              debugLog.push(`Quantity set: ${targetQty}`);
+              await sleep(250);
+            } else if (tag === "select") {
+              const opts = Array.from(qtyEl.options || []);
+              const exact = opts.find((o) => String(o.value).trim() === String(targetQty) || String(o.textContent).trim() === String(targetQty));
+              if (exact) {
+                qtyEl.value = exact.value;
+                qtyEl.dispatchEvent(new Event("change", { bubbles: true }));
+                debugLog.push(`Quantity selected: ${targetQty}`);
+              } else {
+                debugLog.push(`Quantity select missing option ${targetQty}`);
+              }
+              await sleep(250);
+            } else {
+              // Custom dropdown
+              const okQty = await selectDepopDropdown(
+                {
+                  labelPatterns: [/^quantity$/i, /^qty$/i],
+                  directSelectors: [
+                    'button[aria-label*="quantity" i]',
+                    '[data-testid*="quantity" i] button',
+                  ],
+                  candidates: [String(targetQty)],
+                  allowTypeFilter: true,
+                  fieldLabel: "Quantity",
+                },
+                helpers,
+                debugLog
+              );
+              if (!okQty) {
+                debugLog.push(`Quantity dropdown could not select ${targetQty}`);
+              }
+            }
+          } else {
+            // Fallback: check if Depop rendered a + / - quantity stepper button
+            const plusBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(
+              (b) =>
+                isVisible(b) &&
+                /increase\s*quantity|add\s*quantity|\bquantity\b.*\+/i.test(
+                  `${b.getAttribute("aria-label") || ""} ${b.getAttribute("data-testid") || ""}`
+                )
+            );
+            if (plusBtn) {
+              plusBtn.scrollIntoView({ block: "center" });
+              await sleep(150);
+              const clicks = Math.min(targetQty - 1, 50);
+              for (let c = 0; c < clicks; c++) {
+                clickElementRobust(plusBtn);
+                await sleep(60);
+              }
+              debugLog.push(`Quantity stepper clicked +${clicks} (target ${targetQty})`);
+            } else {
+              debugLog.push(`Quantity (${targetQty}): control not found`);
+            }
+          }
+        }
+
         // Helper: detect if Depop published (either navigated off /create OR rendered "Done - Depop" / confirmation)
         const detectDepopPublished = () => {
           const href = window.location.href;
@@ -1887,7 +1967,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.68 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.69 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {
