@@ -6,11 +6,13 @@ import type { MarketplaceType } from "@/lib/types";
 export const maxDuration = 60;
 
 export interface DelistQcViolation {
+  salesOrderId: string;
   itemId: string;
   sku: string;
   title: string;
   soldOnMarketplace: MarketplaceType;
   externalOrderId: string;
+  grossSalePrice: number;
   soldAt: string;
   stillActiveChannels: Array<{
     listingId: string;
@@ -77,7 +79,7 @@ export async function GET() {
         supabase
           .from("sales_orders")
           .select(
-            "id, item_id, marketplace, external_order_id, sold_at, fulfillment_status, inventory_items(id, sku, title, status, item_specifics)"
+            "id, item_id, marketplace, external_order_id, gross_sale_price, sold_at, fulfillment_status, inventory_items(id, sku, title, status, item_specifics)"
           )
           .gte("sold_at", thirtyDaysAgoIso)
           .not("fulfillment_status", "in", "(unpaid,returned)")
@@ -115,10 +117,12 @@ export async function GET() {
     const soldItemMeta = new Map<
       string,
       {
+        salesOrderId: string;
         sku: string;
         title: string;
         soldOnMarketplace: MarketplaceType;
         externalOrderId: string;
+        grossSalePrice: number;
         soldAt: string;
       }
     >();
@@ -154,10 +158,12 @@ export async function GET() {
       if (Number.isFinite(qtyAvail) && qtyAvail > 1) continue;
 
       soldItemMeta.set(iid, {
+        salesOrderId: String(ord.id || ""),
         sku: String(inv.sku || ""),
         title: String(inv.title || ""),
         soldOnMarketplace: ord.marketplace as MarketplaceType,
         externalOrderId: String(ord.external_order_id || ""),
+        grossSalePrice: Number(ord.gross_sale_price ?? 0),
         soldAt: String(ord.sold_at || ""),
       });
     }
@@ -228,11 +234,13 @@ export async function GET() {
       const meta = soldItemMeta.get(itemId);
       if (!meta || activeChannels.length === 0) continue;
       violations.push({
+        salesOrderId: meta.salesOrderId,
         itemId,
         sku: meta.sku,
         title: meta.title,
         soldOnMarketplace: meta.soldOnMarketplace,
         externalOrderId: meta.externalOrderId,
+        grossSalePrice: meta.grossSalePrice,
         soldAt: meta.soldAt,
         stillActiveChannels: activeChannels,
         failedOrStuckJobs: badJobsByItem.get(itemId) ?? [],
@@ -271,6 +279,8 @@ interface FixDelistBody {
 export async function POST(request: Request) {
   try {
     const body = (await request.json()) as {
+      action?: "requeue" | "delete_false_sale";
+      salesOrderId?: string;
       items?: FixDelistBody[];
       itemId?: string;
       soldOnMarketplace?: MarketplaceType;
@@ -282,6 +292,48 @@ export async function POST(request: Request) {
         { error: "Supabase is not configured in this environment." },
         { status: 400 }
       );
+    }
+
+    // Remove a bogus historical sales_orders row (e.g. from the Dec 1 Mercari /active scrape)
+    // and restore the item + selling channel back to active without touching any live listings!
+    if (body.action === "delete_false_sale") {
+      const salesOrderId = body.salesOrderId?.trim();
+      const itemId = body.itemId?.trim();
+      if (!salesOrderId) {
+        return NextResponse.json(
+          { error: "salesOrderId is required." },
+          { status: 400 }
+        );
+      }
+
+      const { error: delErr } = await supabase
+        .from("sales_orders")
+        .delete()
+        .eq("id", salesOrderId);
+      if (delErr) throw delErr;
+
+      if (itemId) {
+        const nowIso = new Date().toISOString();
+        await supabase
+          .from("inventory_items")
+          .update({ status: "active", updated_at: nowIso })
+          .eq("id", itemId);
+        if (body.soldOnMarketplace) {
+          await supabase
+            .from("marketplace_listings")
+            .update({ status: "active", last_synced_at: nowIso })
+            .eq("item_id", itemId)
+            .eq("marketplace", body.soldOnMarketplace)
+            .eq("status", "sold");
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        action: "delete_false_sale",
+        salesOrderId,
+        message: "Removed false sale record and restored item to Active.",
+      });
     }
 
     const targets: FixDelistBody[] = Array.isArray(body.items)

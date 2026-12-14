@@ -115,6 +115,36 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
     }
   };
 
+  const handleDeleteFalseSale = async (v: DelistQcViolation) => {
+    setBusyId(`false:${v.salesOrderId}`);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/inventory/delist-qc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "delete_false_sale",
+          salesOrderId: v.salesOrderId,
+          itemId: v.itemId,
+          soldOnMarketplace: v.soldOnMarketplace,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || "Failed removing false sale");
+      }
+      setNotice(`Removed false ${fmtChannel(v.soldOnMarketplace)} sale for ${v.sku} and kept listings Active.`);
+      await runCheck();
+      if (onMutated) await onMutated();
+    } catch (err) {
+      setNotice(
+        err instanceof Error ? err.message : "Failed removing false sale."
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const violations = data?.violations ?? [];
   const health = data?.health;
   const hasRisks = violations.length > 0;
@@ -156,7 +186,8 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
             </div>
             <p className="text-xs text-[#5C606B] mt-0.5">
               Audits recently sold single-quantity items for any cross-listings
-              still marked Active on eBay, Poshmark, Mercari, or Depop.
+              still marked Active. Verify each sale before delisting — or click{" "}
+              <strong>Not Sold</strong> to remove a false historical sale.
             </p>
           </div>
         </div>
@@ -166,7 +197,15 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
             <button
               type="button"
               disabled={busyId !== null}
-              onClick={() => triggerFix(violations, "all")}
+              onClick={() => {
+                if (
+                  window.confirm(
+                    `Confirm all ${violations.length} items actually sold? This will end their live eBay listings and queue delists for other channels.`
+                  )
+                ) {
+                  triggerFix(violations, "all");
+                }
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-[#B91C1C] text-white hover:bg-[#991B1B] disabled:opacity-50 cursor-pointer shadow-xs"
             >
               {busyId === "all" ? (
@@ -229,7 +268,8 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
                     {v.title}
                   </span>
                   <span className="text-[11px] text-[#047857] font-semibold">
-                    Sold on {fmtChannel(v.soldOnMarketplace)} (
+                    Sold on {fmtChannel(v.soldOnMarketplace)}
+                    {v.grossSalePrice > 0 ? ` ($${v.grossSalePrice.toFixed(2)})` : ""} (
                     {v.soldAt ? new Date(v.soldAt).toLocaleDateString() : ""})
                   </span>
                 </div>
@@ -267,19 +307,33 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={busyId !== null}
-                onClick={() => triggerFix([v], v.itemId)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-[#B91C1C] text-white hover:bg-[#991B1B] disabled:opacity-50 cursor-pointer shrink-0"
-              >
-                {busyId === v.itemId ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Trash2 className="w-3.5 h-3.5" />
-                )}
-                Re-Queue Delist
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => handleDeleteFalseSale(v)}
+                  title="Delete this false sale record from Sales Ledger and keep all listings Active"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold border border-[#DCE1DE] bg-white text-[#374151] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-50 cursor-pointer"
+                >
+                  {busyId === `false:${v.salesOrderId}` ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : null}
+                  Not Sold (Remove)
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => triggerFix([v], v.itemId)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-[#B91C1C] text-white hover:bg-[#991B1B] disabled:opacity-50 cursor-pointer"
+                >
+                  {busyId === v.itemId ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  Re-Queue Delist
+                </button>
+              </div>
             </div>
           ))}
         </div>
