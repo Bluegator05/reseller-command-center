@@ -944,18 +944,27 @@ export async function POST(request: Request) {
             .in("item_id", soldIds.slice(0, 300)),
           supabase
             .from("channel_jobs")
-            .select("item_id")
+            .select("item_id, status, started_at")
             .eq("marketplace", marketplace)
             .eq("action", "delist")
-            .in("status", ["pending", "processing", "completed"])
+            .in("status", ["pending", "processing"])
             .in("item_id", soldIds.slice(0, 300)),
         ]);
 
       const stillActiveOnEbay = new Set(
         (activeEbayForSold ?? []).map((r) => String(r.item_id || ""))
       );
+      const fifteenMinAgoMs = Date.now() - 15 * 60 * 1000;
       const alreadyHasDelist = new Set(
-        (existingDelistJobs ?? []).map((r) => String(r.item_id || ""))
+        (existingDelistJobs ?? [])
+          .filter(
+            (r) =>
+              r.status === "pending" ||
+              (r.status === "processing" &&
+                r.started_at &&
+                Date.parse(String(r.started_at)) > fifteenMinAgoMs)
+          )
+          .map((r) => String(r.item_id || ""))
       );
       const soldByExtId = new Map<string, string>();
       for (const r of existingMktForSold ?? []) {
