@@ -19,6 +19,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { CrossChannelAuditPanel } from "./CrossChannelAuditPanel";
 import { DelistQcPanel } from "./DelistQcPanel";
 import { resolveChannelJobUrl } from "@/lib/marketplace-links";
 import type { ChannelJob, JobStatusType } from "@/lib/types";
@@ -519,8 +520,9 @@ export function ExtensionQueuePanel({
             </div>
           )}
 
-          <div className="mt-4">
+          <div className="mt-4 space-y-3">
             <DelistQcPanel onMutated={onRefresh} />
+            <CrossChannelAuditPanel onMutated={onRefresh} />
           </div>
 
           <div className="mt-4 grid grid-cols-3 gap-3">

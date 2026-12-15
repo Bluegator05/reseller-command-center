@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { sendPushoverAlert } from "@/lib/pushover";
 import { getSupabaseServerClient, isSupabaseConfigured } from "@/lib/supabase";
 import type { MarketplaceType } from "@/lib/types";
 
@@ -888,15 +889,15 @@ export async function POST(request: Request) {
   const staleSoldCleared: Array<{ sku: string; title: string }> = [];
 
   if (unclaimedScanned.length > 0 || prepared.length >= 5) {
-    const sixtyDaysAgoIso = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+    const oneYearAgoIso = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString();
     const { data: recentSoldOrders } = await supabase
       .from("sales_orders")
-      .select("item_id, marketplace, external_order_id, inventory_items(id, sku, title, brand, status)")
+      .select("item_id, marketplace, external_order_id, inventory_items(id, sku, title, brand, status, item_specifics)")
       .neq("marketplace", marketplace)
-      .gte("sold_at", sixtyDaysAgoIso)
+      .gte("sold_at", oneYearAgoIso)
       .not("fulfillment_status", "in", "(unpaid,returned)")
       .order("sold_at", { ascending: false })
-      .limit(400);
+      .limit(1000);
 
     const soldCandidates = new Map<
       string,
@@ -911,12 +912,18 @@ export async function POST(request: Request) {
     >();
     for (const r of recentSoldOrders ?? []) {
       const invRaw = r.inventory_items as
-        | { id?: string; sku?: string; title?: string; brand?: string | null; status?: string }
-        | Array<{ id?: string; sku?: string; title?: string; brand?: string | null; status?: string }>
+        | { id?: string; sku?: string; title?: string; brand?: string | null; status?: string; item_specifics?: Record<string, unknown> | null }
+        | Array<{ id?: string; sku?: string; title?: string; brand?: string | null; status?: string; item_specifics?: Record<string, unknown> | null }>
         | null;
       const inv = Array.isArray(invRaw) ? invRaw[0] : invRaw;
       const iid = String(inv?.id || r.item_id || "");
-      // Only consider items whose master inventory status is genuinely "sold" (never multi-qty active!)
+      // Strictly protect multi-quantity items (quantity_available > 1) and active items!
+      const specs =
+        inv?.item_specifics && typeof inv.item_specifics === "object"
+          ? inv.item_specifics
+          : {};
+      const qtyAvail = Number(specs.quantity_available);
+      if (Number.isFinite(qtyAvail) && qtyAvail > 1) continue;
       if (!iid || inv?.status !== "sold" || soldCandidates.has(iid)) continue;
       soldCandidates.set(iid, {
         id: iid,
@@ -1227,6 +1234,19 @@ export async function POST(request: Request) {
         );
       }
     }
+  }
+
+  if (zombieDelists.length > 0) {
+    const preview = zombieDelists
+      .slice(0, 3)
+      .map((z) => `${z.sku || z.title.slice(0, 28)} (sold on ${z.soldOn})`)
+      .join(", ");
+    await sendPushoverAlert({
+      title: `🧟 Caught ${zombieDelists.length} Zombie Listing${zombieDelists.length === 1 ? "" : "s"} on ${marketplace.toUpperCase()}`,
+      message: `Queued auto-delist for: ${preview}${zombieDelists.length > 3 ? ` +${zombieDelists.length - 3} more` : ""}`,
+      priority: 1,
+      dedupeKey: `zombie-sync:${marketplace}:${zombieDelists.length}`,
+    });
   }
 
   return NextResponse.json({

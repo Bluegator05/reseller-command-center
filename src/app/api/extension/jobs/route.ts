@@ -20,6 +20,7 @@ import {
   selectBestPhotosForChannel,
   serializePhotoRankOrder,
 } from "@/lib/photo-selector";
+import { sendPushoverAlert } from "@/lib/pushover";
 import { roundCurrency } from "@/lib/stale-engine";
 import { getSupabaseServerClient, isSupabaseConfigured } from "@/lib/supabase";
 import type {
@@ -1219,6 +1220,28 @@ export async function PATCH(request: Request) {
         { error: updateErr.message },
         { status: 500, headers: CORS_HEADERS }
       );
+    }
+
+    // Event-driven Pushover alert: immediately ping phone if an auto-delist fails or needs manual confirm!
+    if (
+      job.action === "delist" &&
+      (status === "failed" || status === "needs_user_confirm")
+    ) {
+      const p = (job.payload || {}) as Record<string, unknown>;
+      const skuLabel = String(p.sku || job.item_id.slice(0, 8));
+      const titleLabel = String(p.title || "").slice(0, 80);
+      const listingUrl =
+        typeof p.externalUrl === "string" && /^https?:\/\//i.test(p.externalUrl)
+          ? p.externalUrl
+          : null;
+      await sendPushoverAlert({
+        title: `⚠ Delist Needs Action (${String(job.marketplace).toUpperCase()})`,
+        message: `${skuLabel}${titleLabel ? ` · ${titleLabel}` : ""}\n${errorMessage || "Manual delete confirmation needed to prevent double-sell."}`,
+        url: listingUrl,
+        urlTitle: listingUrl ? `Open ${job.marketplace} listing` : undefined,
+        priority: 1,
+        dedupeKey: `delist-fail:${job.id}:${status}`,
+      });
     }
 
     return NextResponse.json(
