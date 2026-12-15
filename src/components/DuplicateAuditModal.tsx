@@ -211,6 +211,52 @@ export function DuplicateAuditModal({
     }
   };
 
+  const handleMergeSingle = async (
+    group: DuplicateAuditGroup,
+    removeItem: DuplicateAuditItem,
+    keepItem: DuplicateAuditItem
+  ) => {
+    const key = `merge1:${group.groupId}:${removeItem.id}:${keepItem.id}`;
+    setBusyKey(key);
+    try {
+      const res = await fetch("/api/inventory/duplicates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "merge",
+          keepItemId: keepItem.id,
+          removeItemId: removeItem.id,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || "Merge failed");
+      }
+      const ended = Number(json.endedCount || 0);
+      const queued = Number(json.queuedCount || 0);
+      if (queued > 0 && typeof window !== "undefined") {
+        window.postMessage({ type: "RCC_JOBS_UPDATED" }, "*");
+      }
+      pushToast(
+        "success",
+        "Merged Single Duplicate",
+        ended > 0 || queued > 0
+          ? `Merged ${removeItem.sku} into ${keepItem.sku} (ended ${ended} API, queued ${queued} extension delist).`
+          : `Merged ${removeItem.sku} cleanly into ${keepItem.sku} (other items untouched).`
+      );
+      await fetchDuplicates();
+      await onMutated();
+    } catch (err) {
+      pushToast(
+        "error",
+        "Merge Failed",
+        err instanceof Error ? err.message : "Could not merge records."
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleDelistAndMerge = async (group: DuplicateAuditGroup) => {
     const soldItem = group.items.find((i) => i.status === "sold");
     const activeDuplicates = group.items.filter((i) => i.status === "active");
@@ -613,25 +659,69 @@ export function DuplicateAuditModal({
                           </div>
 
                           {/* Merge CTA */}
-                          <div className="pt-2 border-t border-[#F3F4F6] flex items-center justify-end">
-                            <button
-                              type="button"
-                              disabled={busyKey !== null}
-                              onClick={() => handleMerge(group, item)}
-                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer disabled:opacity-50 transition ${
-                                isRecommended
-                                  ? "bg-[#0F766E] text-white hover:bg-[#0B5B55]"
-                                  : "border border-[#DCE1DE] bg-white text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E]"
-                              }`}
-                            >
-                              {mergeBusy ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <GitMerge className="w-3.5 h-3.5" />
-                              )}
-                              Keep This &amp; Merge Other
-                            </button>
-                          </div>
+                          {(() => {
+                            const others = group.items.filter((o) => o.id !== item.id);
+                            const baseSku = item.sku
+                              .replace(/-OLD-[a-z0-9]+$/i, "")
+                              .trim()
+                              .toLowerCase();
+                            const matchedBase =
+                              group.items.length > 2
+                                ? others.find(
+                                    (o) =>
+                                      o.sku.trim().toLowerCase() === baseSku &&
+                                      o.sku.trim().toLowerCase() !==
+                                        item.sku.trim().toLowerCase()
+                                  ) ||
+                                  (/-OLD-/i.test(item.sku)
+                                    ? others.find((o) => !/-OLD-/i.test(o.sku))
+                                    : null)
+                                : null;
+                            const singleKey = matchedBase
+                              ? `merge1:${group.groupId}:${item.id}:${matchedBase.id}`
+                              : "";
+                            return (
+                              <div className="pt-2 border-t border-[#F3F4F6] flex flex-wrap items-center justify-end gap-1.5">
+                                {matchedBase && (
+                                  <button
+                                    type="button"
+                                    disabled={busyKey !== null}
+                                    onClick={() =>
+                                      handleMergeSingle(group, item, matchedBase)
+                                    }
+                                    title={`Merge ONLY ${item.sku} into ${matchedBase.sku} without touching other items in this group`}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-[#EEF2FF] border border-[#C7D2FE] text-[#4338CA] hover:bg-[#E0E7FF] cursor-pointer disabled:opacity-50 transition"
+                                  >
+                                    {busyKey === singleKey ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <GitMerge className="w-3.5 h-3.5" />
+                                    )}
+                                    Merge Only Into {matchedBase.sku.split(/\s+/).at(-1) || matchedBase.sku}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busyKey !== null}
+                                  onClick={() => handleMerge(group, item)}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer disabled:opacity-50 transition ${
+                                    isRecommended && group.items.length === 2
+                                      ? "bg-[#0F766E] text-white hover:bg-[#0B5B55]"
+                                      : "border border-[#DCE1DE] bg-white text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E]"
+                                  }`}
+                                >
+                                  {mergeBusy ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <GitMerge className="w-3.5 h-3.5" />
+                                  )}
+                                  {group.items.length > 2
+                                    ? `Keep This & Merge All (${others.length})`
+                                    : "Keep This & Merge Other"}
+                                </button>
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })}
