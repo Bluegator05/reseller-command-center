@@ -1415,6 +1415,85 @@
       const debugLog = [];
 
       try {
+        // NON-DESTRUCTIVE IN-PLACE COVER PHOTO UPDATE (NEVER TOUCHES DELIST)
+        if (payload.operation === "update_cover_photo") {
+          const heroUrl = String(payload.newHeroImageUrl || "").trim();
+          if (!heroUrl) {
+            throw new Error("Missing newHeroImageUrl in Depop cover photo update job.");
+          }
+          showRccHud({
+            title: `Updating Depop Cover Photo (${payload.sku || job.item_sku || "SKU"})`,
+            message: "Uploading Ghost Mannequin photo to Depop edit form (no delist)...",
+            tone: "info",
+          });
+
+          const fileInput = await waitForSelector(
+            ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
+            12000
+          );
+          if (!fileInput) {
+            throw new Error("Could not find Depop photo upload input on edit page.");
+          }
+
+          const uploaded = await injectImageBlobs(fileInput, [heroUrl], 1, {
+            squarePad: true,
+          });
+          if (uploaded < 1) {
+            throw new Error("Failed to inject Ghost Mannequin photo into Depop.");
+          }
+          await sleep(1200);
+
+          await chrome.runtime.sendMessage({
+            type: "RCC_JOB_STATUS_UPDATE",
+            jobId: job.id,
+            status: "needs_user_confirm",
+            extra: {
+              errorMessage:
+                "Ghost Mannequin photo uploaded to Depop — drag it to Slot #1 and click Save.",
+            },
+          });
+          showRccHud({
+            title: `Depop Cover Ready (${payload.sku || job.item_sku || "SKU"})`,
+            message:
+              "Ghost Mannequin photo uploaded! Drag it to Slot #1 & click Save (auto-completes on save).",
+            tone: "confirm",
+            actionLabel: "Mark Updated",
+            onAction: async () => {
+              await chrome.runtime.sendMessage({
+                type: "RCC_JOB_STATUS_UPDATE",
+                jobId: job.id,
+                status: "completed",
+                extra: { marketplace: "depop" },
+              });
+              showRccHud({
+                title: "Depop Cover Synced",
+                message: "Marked completed in Command Center.",
+                tone: "success",
+              });
+            },
+          });
+
+          const savePoll = window.setInterval(async () => {
+            if (!window.location.pathname.includes("/products/edit")) {
+              window.clearInterval(savePoll);
+              try {
+                await chrome.runtime.sendMessage({
+                  type: "RCC_JOB_STATUS_UPDATE",
+                  jobId: job.id,
+                  status: "completed",
+                  extra: { marketplace: "depop" },
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }, 1200);
+          window.setTimeout(() => window.clearInterval(savePoll), 180000);
+
+          sendResponse({ ok: true, uploadedCover: true });
+          return;
+        }
+
         if (job.action === "delist") {
           await runDepopDelist(job, helpers);
           sendResponse({ ok: true });
@@ -2033,7 +2112,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.70 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.71 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {

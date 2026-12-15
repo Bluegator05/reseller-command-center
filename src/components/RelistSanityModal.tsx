@@ -34,6 +34,7 @@ export interface RelistFixPayload {
   minimumBestOfferPrice?: number | null;
   newHeroImageUrl?: string;
   heroImageMode?: "prepend" | "replace";
+  pushHeroToOtherChannels?: boolean;
 }
 
 interface RelistSanityModalProps {
@@ -110,6 +111,7 @@ export function RelistSanityModal({
   } | null>(null);
   const [isUploadingHero, setIsUploadingHero] = useState(false);
   const [heroUploadError, setHeroUploadError] = useState<string | null>(null);
+  const [pushHeroToOtherChannels, setPushHeroToOtherChannels] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
@@ -469,6 +471,7 @@ export function RelistSanityModal({
       minimumBestOfferPrice: minOfferChanged ? parsedMinOffer : undefined,
       newHeroImageUrl: hostedHeroUrl,
       heroImageMode: stagedHero?.mode,
+      pushHeroToOtherChannels: hostedHeroUrl ? pushHeroToOtherChannels : false,
     });
   };
 
@@ -619,41 +622,56 @@ export function RelistSanityModal({
             </div>
 
             {stagedHero && (
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E6E6DE] text-[11px]">
-                <div className="flex items-center gap-2 text-[#312E81]">
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EEF2FF] border border-[#C7D2FE] font-bold text-[10px] text-[#4338CA]">
-                    <Shirt className="w-3 h-3" />
-                    Ghost Mannequin Ready
-                  </span>
+              <div className="pt-2 border-t border-[#E6E6DE] space-y-2 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[#312E81]">
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EEF2FF] border border-[#C7D2FE] font-bold text-[10px] text-[#4338CA]">
+                      <Shirt className="w-3 h-3" />
+                      Ghost Mannequin Ready
+                    </span>
+                    <span>
+                      {stagedHero.mode === "replace"
+                        ? "Will replace Hero Photo #1 on relist"
+                        : "Will add as Cover #1 (original photo stays as #2)"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isBusySubmitting}
+                      onClick={handleRunGhostMannequin}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#C7D2FE] bg-white text-[#4338CA] font-semibold hover:bg-[#EEF2FF] cursor-pointer"
+                    >
+                      <RefreshCcw className="w-2.5 h-2.5" />
+                      Regenerate
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusySubmitting}
+                      onClick={() => {
+                        setStagedHero(null);
+                        setHeroUploadError(null);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#DDE2DF] bg-white text-[#5C606B] font-semibold hover:text-[#B91C1C] hover:border-[#FCA5A5] cursor-pointer"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                      Revert
+                    </button>
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-[11px] text-[#374151] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={pushHeroToOtherChannels}
+                    onChange={(e) => setPushHeroToOtherChannels(e.target.checked)}
+                    className="rounded border-[#CBD5E1] text-[#0F766E] focus:ring-[#0F766E] cursor-pointer"
+                  />
                   <span>
-                    {stagedHero.mode === "replace"
-                      ? "Will replace Hero Photo #1 on relist"
-                      : "Will add as Cover #1 (original photo stays as #2)"}
+                    Also push cover photo to active{" "}
+                    <strong>Poshmark / Mercari / Depop</strong> listings{" "}
+                    <span className="text-[#6B7280]">(in-place edit — no delist)</span>
                   </span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={isBusySubmitting}
-                    onClick={handleRunGhostMannequin}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#C7D2FE] bg-white text-[#4338CA] font-semibold hover:bg-[#EEF2FF] cursor-pointer"
-                  >
-                    <RefreshCcw className="w-2.5 h-2.5" />
-                    Regenerate
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBusySubmitting}
-                    onClick={() => {
-                      setStagedHero(null);
-                      setHeroUploadError(null);
-                    }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#DDE2DF] bg-white text-[#5C606B] font-semibold hover:text-[#B91C1C] hover:border-[#FCA5A5] cursor-pointer"
-                  >
-                    <RotateCcw className="w-2.5 h-2.5" />
-                    Revert
-                  </button>
-                </div>
+                </label>
               </div>
             )}
 

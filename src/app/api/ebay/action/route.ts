@@ -510,6 +510,45 @@ export async function POST(request: Request) {
             })
             .eq("id", jobId);
 
+          // Queue non-destructive in-place cover photo updates on active Poshmark / Mercari / Depop listings
+          const queuedCoverChannels: string[] = [];
+          if (targetNewHeroImageUrl && body.pushHeroToOtherChannels !== false) {
+            const { data: otherActiveListings } = await supabase!
+              .from("marketplace_listings")
+              .select("id, marketplace, external_listing_id, external_url")
+              .eq("item_id", inv.id)
+              .in("marketplace", ["poshmark", "mercari", "depop"])
+              .eq("status", "active");
+
+            for (const other of otherActiveListings ?? []) {
+              const otherExtId = String(other.external_listing_id || "").trim();
+              const otherExtUrl = String(other.external_url || "").trim();
+              const isPlaceholder =
+                !otherExtId ||
+                /^(?:poshmark|mercari|depop|facebook)-\d+$/i.test(otherExtId);
+              if (isPlaceholder && !otherExtUrl) continue;
+
+              await supabase!.from("channel_jobs").insert({
+                item_id: inv.id,
+                listing_id: other.id,
+                marketplace: other.marketplace,
+                action: "update_price",
+                execution_mode: "extension",
+                payload: {
+                  operation: "update_cover_photo",
+                  sku: inv.sku,
+                  title: targetRelistTitle || inv.title,
+                  newHeroImageUrl: targetNewHeroImageUrl,
+                  externalListingId: otherExtId || null,
+                  externalUrl: otherExtUrl || null,
+                },
+                status: "pending",
+                attempts: 0,
+              });
+              queuedCoverChannels.push(String(other.marketplace));
+            }
+          }
+
           const tweakNotes: string[] = [];
           if (targetRelistPrice !== currentPrice) {
             tweakNotes.push(
@@ -524,6 +563,11 @@ export async function POST(request: Request) {
               targetHeroImageMode === "replace"
                 ? "Ghost Mannequin hero replaced"
                 : "Ghost Mannequin cover #1 added"
+            );
+          }
+          if (queuedCoverChannels.length > 0) {
+            tweakNotes.push(
+              `cover photo queued for ${queuedCoverChannels.map((c) => c.toUpperCase()).join(", ")}`
             );
           }
           if (targetAddSpecs.length > 0) {
@@ -553,6 +597,7 @@ export async function POST(request: Request) {
             floorPrice,
             wasClampedToFloor: false,
             newExternalListingId: relisted.newListingId,
+            queuedCoverUpdatesCount: queuedCoverChannels.length,
             jobId,
             message: `Relisted (#${nextRelistCount}) as #${relisted.newListingId}${tweakNotes.length > 0 ? ` (${tweakNotes.join(", ")})` : ""}`,
           });

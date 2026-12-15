@@ -2282,6 +2282,88 @@
       const shouldSaveDraft = Boolean(message.autoPilot && message.autoPilotSaveDraft);
 
       try {
+        // NON-DESTRUCTIVE IN-PLACE COVER PHOTO UPDATE (NEVER TOUCHES DELIST)
+        if (payload.operation === "update_cover_photo") {
+          const heroUrl = String(payload.newHeroImageUrl || "").trim();
+          if (!heroUrl) {
+            throw new Error("Missing newHeroImageUrl in Mercari cover photo update job.");
+          }
+          showRccHud({
+            title: `Updating Mercari Cover Photo (${payload.sku || "SKU"})`,
+            message: "Uploading Ghost Mannequin photo to Mercari edit form (no delist)...",
+            tone: "info",
+          });
+
+          const fileInput = await waitForSelector(
+            ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
+            12000
+          );
+          if (!fileInput) {
+            throw new Error("Could not find Mercari photo upload input on edit page.");
+          }
+
+          const uploaded = await injectImageBlobs(fileInput, [heroUrl], 1, {
+            squarePad: true,
+          });
+          if (uploaded < 1) {
+            throw new Error("Failed to inject Ghost Mannequin photo into Mercari.");
+          }
+          await sleep(1200);
+
+          // Mercari appends newly uploaded photos to the end of the grid — let user drag to slot #1 & click Update
+          // while auto-completing the job as soon as they save (or click Mark Updated).
+          await chrome.runtime.sendMessage({
+            type: "RCC_JOB_STATUS_UPDATE",
+            jobId: job.id,
+            status: "needs_user_confirm",
+            extra: {
+              errorMessage:
+                "Ghost Mannequin photo uploaded to Mercari — drag it to Slot #1 and click Update.",
+            },
+          });
+          showRccHud({
+            title: `Mercari Cover Ready (${payload.sku || "SKU"})`,
+            message:
+              "Ghost Mannequin photo uploaded! Drag it to Slot #1 & click Update (auto-completes on save).",
+            tone: "confirm",
+            actionLabel: "Mark Updated",
+            onAction: async () => {
+              await chrome.runtime.sendMessage({
+                type: "RCC_JOB_STATUS_UPDATE",
+                jobId: job.id,
+                status: "completed",
+                extra: { marketplace: "mercari" },
+              });
+              showRccHud({
+                title: "Mercari Cover Synced",
+                message: "Marked completed in Command Center.",
+                tone: "success",
+              });
+            },
+          });
+
+          // Auto-detect when user clicks Update and navigates off /sell/edit/
+          const savePoll = window.setInterval(async () => {
+            if (!window.location.pathname.includes("/sell/edit")) {
+              window.clearInterval(savePoll);
+              try {
+                await chrome.runtime.sendMessage({
+                  type: "RCC_JOB_STATUS_UPDATE",
+                  jobId: job.id,
+                  status: "completed",
+                  extra: { marketplace: "mercari" },
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }, 1200);
+          window.setTimeout(() => window.clearInterval(savePoll), 180000);
+
+          sendResponse({ ok: true, uploadedCover: true });
+          return;
+        }
+
         // ANTI-DOUBLE-SELL AUTO-DELIST HANDLER (SUPPORTS ACTIVE LISTINGS + MERCARI DRAFTS!)
         if (job.action === "delist") {
           const failMercariManualConfirm = async (reasonMsg, hintMsg) => {
@@ -3778,7 +3860,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.70 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.71 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");

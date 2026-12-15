@@ -457,6 +457,13 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
         };
         if (!res.ok) throw new Error(payload.error || "Failed to execute action");
 
+        const hasCoverUpdates = payload.results.some(
+          (r) => Number(r.queuedCoverUpdatesCount || 0) > 0
+        );
+        if (hasCoverUpdates && typeof window !== "undefined") {
+          window.postMessage({ type: "RCC_JOBS_UPDATED" }, "*");
+        }
+
         await refreshInventory();
 
         if (payload.results.length === 1) {

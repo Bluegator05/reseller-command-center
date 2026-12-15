@@ -388,6 +388,9 @@ function resolveDelistTargetUrl(job) {
       (!isSynthetic && extId && !/^https?:/i.test(String(extId)) ? [extId, String(extId)] : null);
     if (dpMatch?.[1]) {
       const slug = dpMatch[1].replace(/\/+$/, "");
+      if (job?.payload?.operation === "update_cover_photo") {
+        return `https://www.depop.com/products/edit/${slug}/`;
+      }
       return `https://www.depop.com/products/${slug}/manage/`;
     }
     if (!isSynthetic && extUrl && /depop\.com/i.test(extUrl)) {
@@ -516,7 +519,9 @@ async function dispatchJobToTab(job, options = {}) {
     return { ok: true, alreadyDispatched: true };
   }
   const targetUrl =
-    job.action === "delist" || job.payload?.operation === "fix_mercari_shipping"
+    job.action === "delist" ||
+    job.payload?.operation === "fix_mercari_shipping" ||
+    job.payload?.operation === "update_cover_photo"
       ? resolveDelistTargetUrl(job)
       : MARKETPLACE_CREATE_URLS[job.marketplace];
 

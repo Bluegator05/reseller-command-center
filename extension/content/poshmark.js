@@ -622,6 +622,115 @@
       const shouldSaveDraft = Boolean(message.autoPilot && message.autoPilotSaveDraft);
 
       try {
+        // NON-DESTRUCTIVE IN-PLACE COVER PHOTO UPDATE (NEVER TOUCHES DELIST)
+        if (payload.operation === "update_cover_photo") {
+          const heroUrl = String(payload.newHeroImageUrl || "").trim();
+          if (!heroUrl) {
+            throw new Error("Missing newHeroImageUrl in cover photo update job.");
+          }
+          showRccHud({
+            title: `Updating Poshmark Cover Photo (${payload.sku || "SKU"})`,
+            message: "Uploading Ghost Mannequin cover photo in-place (no delist)...",
+            tone: "info",
+          });
+
+          const coverInput = await waitForSelector(
+            [
+              '#img-file-input',
+              'input[type="file"][accept*="image" i]',
+              'input[type="file"]',
+            ],
+            12000
+          );
+          if (!coverInput) {
+            throw new Error("Could not find Poshmark photo upload input on edit page.");
+          }
+
+          const uploaded = await injectImageBlobs(coverInput, [heroUrl], 1, {
+            squarePad: true,
+          });
+          if (uploaded < 1) {
+            throw new Error("Failed to inject Ghost Mannequin cover photo into Poshmark.");
+          }
+          await sleep(1600);
+
+          // Click Poshmark's Cover Shot crop modal "Apply" button if it opened
+          const applyBtn = Array.from(document.querySelectorAll("button")).find(
+            (b) => /^apply$/i.test((b.innerText || b.textContent || "").trim()) && b.offsetParent !== null
+          );
+          if (applyBtn) {
+            applyBtn.click();
+            await sleep(1800);
+          }
+
+          // Click Next -> List to save the updated cover shot in place
+          let savedInPlace = false;
+          const nextBtn = clickButtonByText(["Next", "Update", "Save"], { exact: true });
+          if (nextBtn) {
+            await sleep(1800);
+            const listBtn = clickButtonByText(
+              ["List This Item", "List", "Update Listing", "Save"],
+              { exact: true }
+            );
+            if (listBtn) {
+              const waitStart = Date.now();
+              while (Date.now() - waitStart < 10000) {
+                await sleep(500);
+                if (!window.location.pathname.includes("/edit-listing")) {
+                  savedInPlace = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (savedInPlace) {
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "completed",
+              extra: { marketplace: "poshmark" },
+            });
+            showRccHud({
+              title: `Poshmark Cover Updated (${payload.sku || "SKU"})`,
+              message: "Ghost Mannequin cover photo saved in-place!",
+              tone: "success",
+            });
+          } else {
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "needs_user_confirm",
+              extra: {
+                errorMessage:
+                  "Ghost Mannequin photo uploaded — verify it is Cover Shot #1 and click Next → List.",
+              },
+            });
+            showRccHud({
+              title: `Review Poshmark Cover (${payload.sku || "SKU"})`,
+              message:
+                "Ghost Mannequin photo uploaded! Verify it is Cover Shot, click Next → List, then tap Mark Updated.",
+              tone: "confirm",
+              actionLabel: "Mark Updated",
+              onAction: async () => {
+                await chrome.runtime.sendMessage({
+                  type: "RCC_JOB_STATUS_UPDATE",
+                  jobId: job.id,
+                  status: "completed",
+                  extra: { marketplace: "poshmark" },
+                });
+                showRccHud({
+                  title: "Poshmark Cover Synced",
+                  message: "Marked completed in Command Center.",
+                  tone: "success",
+                });
+              },
+            });
+          }
+          sendResponse({ ok: true, updatedCover: savedInPlace });
+          return;
+        }
+
         // ANTI-DOUBLE-SELL AUTO-DELIST HANDLER (STRICT VERIFICATION — ZERO FALSE POSITIVES)
         if (job.action === "delist") {
           const failToManualConfirm = async (reasonMsg) => {

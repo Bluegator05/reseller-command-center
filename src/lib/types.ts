@@ -551,6 +551,8 @@ export interface EbayActionRequest {
   newHeroImageUrl?: string;
   /** Whether to prepend the new hero photo as Cover #1 (keeping original as #2+) or replace Cover #1. */
   heroImageMode?: "prepend" | "replace";
+  /** When true (default when newHeroImageUrl is provided), queues in-place cover photo updates on active Poshmark/Mercari/Depop listings. */
+  pushHeroToOtherChannels?: boolean;
 }
 
 export interface EbayActionItemResult {
@@ -565,6 +567,7 @@ export interface EbayActionItemResult {
   floorPrice: number;
   wasClampedToFloor: boolean;
   newExternalListingId?: string | null;
+  queuedCoverUpdatesCount?: number;
   jobId: string;
   message: string;
 }
