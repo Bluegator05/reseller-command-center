@@ -3881,10 +3881,19 @@ export async function endAndSellSimilarEbayOffer(params: {
       ((existingOffer.listing as Record<string, unknown> | undefined)
         ?.listingId as string | undefined) ?? null;
 
-    await ebayRequest(
-      `/sell/inventory/v1/offer/${encodeURIComponent(invOfferId)}/withdraw`,
-      { method: "POST" }
-    );
+    if (String(existingOffer.status || "").toUpperCase() === "PUBLISHED") {
+      try {
+        await ebayRequest(
+          `/sell/inventory/v1/offer/${encodeURIComponent(invOfferId)}/withdraw`,
+          { method: "POST" }
+        );
+      } catch (withdrawErr) {
+        const wMsg = withdrawErr instanceof Error ? withdrawErr.message : String(withdrawErr || "");
+        if (!/not\s*published|unpublished|25003|already\s*ended/i.test(wMsg)) {
+          throw withdrawErr;
+        }
+      }
+    }
 
     await ebayRequest(
       `/sell/inventory/v1/offer/${encodeURIComponent(invOfferId)}`,
@@ -3892,17 +3901,21 @@ export async function endAndSellSimilarEbayOffer(params: {
     );
 
     // If title, specifics, weight, or hero image changed on Inventory API, update the inventory item first
+    // Always prefer existingOffer.sku (exact eBay REST SKU, e.g. dashes instead of slashes) over DB sku!
+    const effectiveInvSku = String(
+      (existingOffer.sku as string | undefined) || sku || ""
+    ).trim();
     let invUpdatedImageUrls: string[] | undefined;
     if (
       (cleanNewTitle ||
         cleanAddSpecs.length > 0 ||
         hasPkgOverride ||
         cleanNewHeroUrl) &&
-      sku
+      effectiveInvSku
     ) {
       try {
         const invItem = await ebayRequest<Record<string, unknown>>(
-          `/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`
+          `/sell/inventory/v1/inventory_item/${encodeURIComponent(effectiveInvSku)}`
         );
         const prod =
           (invItem.product as Record<string, unknown> | undefined) || {};
@@ -3943,7 +3956,7 @@ export async function endAndSellSimilarEbayOffer(params: {
           };
         }
         await ebayRequest(
-          `/sell/inventory/v1/inventory_item/${encodeURIComponent(sku)}`,
+          `/sell/inventory/v1/inventory_item/${encodeURIComponent(effectiveInvSku)}`,
           {
             method: "PUT",
             body: JSON.stringify({
@@ -4057,10 +4070,54 @@ export async function endAndSellSimilarEbayOffer(params: {
       }
     );
 
-    const published = await ebayRequest<{ listingId: string }>(
-      `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}/publish`,
-      { method: "POST" }
-    );
+    let published: { listingId: string };
+    try {
+      published = await ebayRequest<{ listingId: string }>(
+        `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}/publish`,
+        { method: "POST" }
+      );
+    } catch (pubErr) {
+      const pubMsg = pubErr instanceof Error ? pubErr.message : String(pubErr || "");
+      const isBadFulfillmentPolicy =
+        /25007|216118|fulfillment\s*policy|shipping\s*service\s*option/i.test(pubMsg);
+      if (!isBadFulfillmentPolicy) {
+        throw pubErr;
+      }
+      // Auto-heal stale/retired Fulfillment Policy on cloned offer using active seller policy
+      const defaults = await detectEbaySellerListingDefaults();
+      const validFulfillmentId =
+        defaults.calculatedShippingProfileId || defaults.freeShippingProfileId;
+      if (!validFulfillmentId) {
+        throw pubErr;
+      }
+      const nextPolicies = {
+        ...((clonePayload.listingPolicies as Record<string, unknown> | undefined) || {}),
+        fulfillmentPolicyId: validFulfillmentId,
+        ...(defaults.paymentProfileId
+          ? { paymentPolicyId: (clonePayload.listingPolicies as Record<string, unknown> | undefined)?.paymentPolicyId || defaults.paymentProfileId }
+          : {}),
+        ...(defaults.returnProfileId
+          ? { returnPolicyId: (clonePayload.listingPolicies as Record<string, unknown> | undefined)?.returnPolicyId || defaults.returnProfileId }
+          : {}),
+      };
+      console.warn(
+        `[ebay] Offer ${created.offerId} hit Fulfillment Policy error 25007/216118 — auto-healing with valid policy ${validFulfillmentId}`
+      );
+      await ebayRequest(
+        `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            ...clonePayload,
+            listingPolicies: nextPolicies,
+          }),
+        }
+      );
+      published = await ebayRequest<{ listingId: string }>(
+        `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}/publish`,
+        { method: "POST" }
+      );
+    }
 
     return {
       previousOfferId: invOfferId,
