@@ -680,14 +680,42 @@
           if (promoted) {
             window.scrollTo(0, document.body.scrollHeight);
             await sleep(400);
-            const nextBtn = await clickButtonByText([/^next$/i, /^update$/i, /^save$/i], 6000);
+            const nextBtn = await clickButtonByText([/^next$/i], 6000);
             if (nextBtn) {
-              await sleep(2000);
-              const listBtn = await clickButtonByText(
-                [/^list this item$/i, /^update listing$/i, /^update$/i, /^list$/i, /^save$/i],
-                6000
-              );
-              if (listBtn) {
+              // Wait up to 8s for Poshmark's final confirmation modal ("List" / "List This Item" / "Update Listing")
+              let clickedFinal = false;
+              const modalStart = Date.now();
+              while (Date.now() - modalStart < 8000) {
+                await sleep(350);
+                // 1. Prefer explicit modal / data-et-name="list" button
+                const modalBtns = Array.from(
+                  document.querySelectorAll(
+                    '.modal button, [role="dialog"] button, [class*="modal"] button, button[data-et-name="list"], button[data-et-name="update"], button'
+                  )
+                ).filter((b) => {
+                  const r = b.getBoundingClientRect();
+                  if (r.width === 0 || r.height === 0 || b.disabled) return false;
+                  const txt = (b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
+                  return /^(list|list this item|list item|update listing)$/i.test(txt);
+                });
+                if (modalBtns.length > 0) {
+                  const targetBtn = modalBtns[modalBtns.length - 1];
+                  targetBtn.scrollIntoView({ block: "center" });
+                  await sleep(150);
+                  targetBtn.click();
+                  clickedFinal = true;
+                  break;
+                }
+              }
+              if (!clickedFinal) {
+                clickedFinal = Boolean(
+                  await clickButtonByText(
+                    [/^list$/i, /^list this item$/i, /^list item$/i, /^update listing$/i, /^update$/i],
+                    3000
+                  )
+                );
+              }
+              if (clickedFinal) {
                 const waitStart = Date.now();
                 while (Date.now() - waitStart < 12000) {
                   await sleep(500);
