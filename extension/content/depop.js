@@ -1371,9 +1371,12 @@
       status: "needs_user_confirm",
       extra: { errorMessage: pauseMsg },
     });
+    const itemTitleLabel = String(
+      payload.title || payload.mappedTitle || job.item_title || ""
+    ).trim();
     showRccHud({
-      title: "Depop Delist Needs 1 Click",
-      message: pauseMsg,
+      title: `Confirm Depop Delist${itemTitleLabel ? `: ${itemTitleLabel.slice(0, 48)}` : ` (${payload.sku || job.item_sku || "SKU"})`}`,
+      message: `${itemTitleLabel ? `Item: "${itemTitleLabel}" (SKU: ${payload.sku || job.item_sku || "—"}) — ` : ""}${pauseMsg}`,
       tone: "warning",
       actionLabel: "Mark Delisted in RCC",
       onAction: async () => {
@@ -2222,7 +2225,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.78 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.79 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {

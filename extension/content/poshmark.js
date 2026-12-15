@@ -791,9 +791,12 @@
                 errorMessage: reasonMsg,
               },
             });
+            const itemTitleLabel = String(
+              payload.title || payload.mappedTitle || job.item_title || ""
+            ).trim();
             showRccHud({
-              title: `Confirm Poshmark Delist (${payload.sku || "SKU"})`,
-              message: `${reasonMsg} Delete it manually, then tap Mark Delisted below.`,
+              title: `Confirm Poshmark Delist${itemTitleLabel ? `: ${itemTitleLabel.slice(0, 48)}` : ` (${payload.sku || "SKU"})`}`,
+              message: `${itemTitleLabel ? `Item: "${itemTitleLabel}" (SKU: ${payload.sku || "—"}) — ` : ""}${reasonMsg} Delete it manually, then tap Mark Delisted below.`,
               tone: "confirm",
               actionLabel: "Mark Delisted",
               onAction: async () => {

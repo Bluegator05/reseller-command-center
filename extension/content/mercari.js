@@ -2446,9 +2446,14 @@
               status: "needs_user_confirm",
               extra: { errorMessage: reasonMsg },
             });
+            const itemTitleLabel = String(
+              payload.title || payload.mappedTitle || job.item_title || ""
+            ).trim();
+            const baseMsg =
+              hintMsg || `${reasonMsg} Tap Mark Delisted once removed.`;
             showRccHud({
-              title: `Confirm Mercari Delist (${payload.sku || "SKU"})`,
-              message: hintMsg || `${reasonMsg} Tap Mark Delisted once removed.`,
+              title: `Confirm Mercari Delist${itemTitleLabel ? `: ${itemTitleLabel.slice(0, 48)}` : ` (${payload.sku || "SKU"})`}`,
+              message: `${itemTitleLabel ? `Item: "${itemTitleLabel}" (SKU: ${payload.sku || "—"}) — ` : ""}${baseMsg}`,
               tone: "confirm",
               actionLabel: "Mark Delisted",
               onAction: async () => {
@@ -3916,7 +3921,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.78 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.79 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
