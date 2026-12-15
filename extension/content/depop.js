@@ -1427,12 +1427,68 @@
             tone: "info",
           });
 
-          const fileInput = await waitForSelector(
+          let fileInput = await waitForSelector(
             ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
-            12000
+            4000
           );
+
+          // Depop hides <input type="file"> when all 8/8 photo slots are already full!
+          // Click the X button on the old Cover photo (#1) to free 1 slot so Depop mounts the upload input.
           if (!fileInput) {
-            throw new Error("Could not find Depop photo upload input on edit page.");
+            const removeBtns = Array.from(
+              document.querySelectorAll('button, [role="button"]')
+            ).filter((btn) => {
+              const r = btn.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0 || r.width > 44 || r.height > 44) {
+                return false;
+              }
+              if (r.top < 60 || r.top > 750) return false;
+              const aria = (
+                btn.getAttribute("aria-label") ||
+                btn.getAttribute("title") ||
+                btn.getAttribute("data-testid") ||
+                ""
+              ).toLowerCase();
+              const txt = (btn.innerText || btn.textContent || "").trim();
+              const hasCloseSignal =
+                /remove|delete|close|clear/i.test(aria) ||
+                txt === "×" ||
+                txt === "✕" ||
+                txt === "x" ||
+                txt === "X" ||
+                Boolean(btn.querySelector("svg"));
+              if (!hasCloseSignal) return false;
+              // Ensure it sits near a product photo thumbnail (not the top navbar)
+              const parent = btn.closest("div, li, figure") || btn.parentElement;
+              const hasNearbyImg = Boolean(
+                parent?.querySelector("img") ||
+                  parent?.parentElement?.querySelector("img")
+              );
+              return hasNearbyImg;
+            });
+
+            // Prefer the top-right X button (smallest top-most or first photo tile's remove button, avoiding crop icons at bottom-right)
+            const deleteBtn =
+              removeBtns.find((b) =>
+                /remove|delete|close/i.test(
+                  `${b.getAttribute("aria-label") || ""} ${b.getAttribute("data-testid") || ""}`
+                )
+              ) || removeBtns[0];
+
+            if (deleteBtn) {
+              deleteBtn.click();
+              await sleep(900);
+              fileInput = await waitForSelector(
+                ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
+                6000
+              );
+            }
+          }
+
+          if (!fileInput) {
+            throw new Error(
+              "Could not find Depop photo upload input (if 8/8 photos are full, remove 1 photo and retry)."
+            );
           }
 
           const uploaded = await injectImageBlobs(fileInput, [heroUrl], 1, {
@@ -2112,7 +2168,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.71 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.72 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {

@@ -2294,12 +2294,37 @@
             tone: "info",
           });
 
-          const fileInput = await waitForSelector(
+          let fileInput = await waitForSelector(
             ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
-            12000
+            4000
           );
+
+          // Mercari hides <input type="file"> when all 12/12 photo slots are full — free 1 slot if needed
           if (!fileInput) {
-            throw new Error("Could not find Mercari photo upload input on edit page.");
+            const removeBtn = Array.from(
+              document.querySelectorAll('button, [role="button"]')
+            ).find((btn) => {
+              const r = btn.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0 || r.width > 48 || r.height > 48) {
+                return false;
+              }
+              const aria = `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("data-testid") || ""}`.toLowerCase();
+              return /remove|delete/.test(aria) && Boolean(btn.closest("div, li")?.querySelector("img"));
+            });
+            if (removeBtn) {
+              removeBtn.click();
+              await sleep(900);
+              fileInput = await waitForSelector(
+                ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
+                6000
+              );
+            }
+          }
+
+          if (!fileInput) {
+            throw new Error(
+              "Could not find Mercari photo upload input (if 12/12 photos are full, remove 1 photo and retry)."
+            );
           }
 
           const uploaded = await injectImageBlobs(fileInput, [heroUrl], 1, {
@@ -3860,7 +3885,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.71 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.72 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
