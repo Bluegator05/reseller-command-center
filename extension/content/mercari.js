@@ -2333,10 +2333,51 @@
           if (uploaded < 1) {
             throw new Error("Failed to inject Ghost Mannequin photo into Mercari.");
           }
-          await sleep(1200);
+          await sleep(1500);
 
-          // Mercari appends newly uploaded photos to the end of the grid — let user drag to slot #1 & click Update
-          // while auto-completing the job as soon as they save (or click Mark Updated).
+          const promoted = window.__rccHelpers.promoteLastPhotoToCover
+            ? await window.__rccHelpers.promoteLastPhotoToCover(() =>
+                Array.from(document.querySelectorAll("img")).filter((img) => {
+                  const src = (img.currentSrc || img.getAttribute("src") || "").toLowerCase();
+                  if (!src || /avatar|logo|icon|badge/i.test(src)) return false;
+                  const r = img.getBoundingClientRect();
+                  return r.top >= 60 && r.top <= 900 && r.width >= 55 && r.height >= 55;
+                })
+              )
+            : false;
+
+          let savedInPlace = false;
+          if (promoted) {
+            const updateBtn = clickButtonByText(["Update", "Save"], { exact: true });
+            if (updateBtn) {
+              const waitStart = Date.now();
+              while (Date.now() - waitStart < 10000) {
+                await sleep(500);
+                if (!window.location.pathname.includes("/sell/edit")) {
+                  savedInPlace = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (savedInPlace) {
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "completed",
+              extra: { marketplace: "mercari" },
+            });
+            showRccHud({
+              title: `Mercari Cover Updated (${payload.sku || "SKU"})`,
+              message: "Ghost Mannequin cover photo moved to Slot #1 and saved!",
+              tone: "success",
+            });
+            sendResponse({ ok: true, uploadedCover: true, savedInPlace: true });
+            return;
+          }
+
+          // Fallback: let user drag to slot #1 & click Update (auto-completes on save)
           await chrome.runtime.sendMessage({
             type: "RCC_JOB_STATUS_UPDATE",
             jobId: job.id,
@@ -3885,7 +3926,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.72 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.73 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");

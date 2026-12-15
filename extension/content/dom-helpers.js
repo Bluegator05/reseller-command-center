@@ -726,6 +726,208 @@
     return clickedCount > 0 && (changed || clickedCount === cleanLabels.length);
   }
 
+  /**
+   * Attempts to drag the newly uploaded last photo thumbnail onto the Cover (#1)
+   * slot using both HTML5 Drag-and-Drop and Pointer/Mouse drag (supports Vue,
+   * SortableJS, @dnd-kit, and react-beautiful-dnd). Returns true ONLY if the
+   * first photo's src actually changed.
+   */
+  async function promoteLastPhotoToCover(getPhotoImgs) {
+    const readImgs = () => {
+      try {
+        return (getPhotoImgs() || []).filter((img) => {
+          const r = img.getBoundingClientRect();
+          return r.width >= 48 && r.height >= 48;
+        });
+      } catch {
+        return [];
+      }
+    };
+
+    const beforeImgs = readImgs();
+    if (beforeImgs.length < 2) return false;
+    const firstImg = beforeImgs[0];
+    const lastImg = beforeImgs[beforeImgs.length - 1];
+    const beforeFirstSrc = firstImg.currentSrc || firstImg.getAttribute("src") || "";
+    const lastSrc = lastImg.currentSrc || lastImg.getAttribute("src") || "";
+    if (!beforeFirstSrc || !lastSrc || beforeFirstSrc === lastSrc) return false;
+
+    const didCoverChange = () => {
+      const nowImgs = readImgs();
+      if (nowImgs.length === 0) return false;
+      const nowFirstSrc = nowImgs[0].currentSrc || nowImgs[0].getAttribute("src") || "";
+      return Boolean(nowFirstSrc && nowFirstSrc !== beforeFirstSrc);
+    };
+
+    const srcEl =
+      lastImg.closest('[draggable="true"], [role="listitem"], li, figure') ||
+      lastImg.parentElement ||
+      lastImg;
+    const dstEl =
+      firstImg.closest('[draggable="true"], [role="listitem"], li, figure') ||
+      firstImg.parentElement ||
+      firstImg;
+
+    srcEl.scrollIntoView({ block: "center" });
+    await sleep(150);
+
+    const srcRect = lastImg.getBoundingClientRect();
+    const dstRect = firstImg.getBoundingClientRect();
+    const sx = Math.round(srcRect.left + srcRect.width / 2);
+    const sy = Math.round(srcRect.top + srcRect.height / 2);
+    const dx = Math.round(dstRect.left + dstRect.width * 0.35);
+    const dy = Math.round(dstRect.top + dstRect.height * 0.35);
+
+    // Attempt 1: HTML5 Drag & Drop (Poshmark / native draggable grids)
+    try {
+      const dt = new DataTransfer();
+      srcEl.dispatchEvent(
+        new DragEvent("dragstart", {
+          bubbles: true,
+          cancelable: true,
+          clientX: sx,
+          clientY: sy,
+          dataTransfer: dt,
+        })
+      );
+      await sleep(120);
+      dstEl.dispatchEvent(
+        new DragEvent("dragenter", {
+          bubbles: true,
+          cancelable: true,
+          clientX: dx,
+          clientY: dy,
+          dataTransfer: dt,
+        })
+      );
+      for (let i = 0; i < 3; i++) {
+        dstEl.dispatchEvent(
+          new DragEvent("dragover", {
+            bubbles: true,
+            cancelable: true,
+            clientX: dx + i * 2,
+            clientY: dy + i * 2,
+            dataTransfer: dt,
+          })
+        );
+        await sleep(60);
+      }
+      dstEl.dispatchEvent(
+        new DragEvent("drop", {
+          bubbles: true,
+          cancelable: true,
+          clientX: dx,
+          clientY: dy,
+          dataTransfer: dt,
+        })
+      );
+      srcEl.dispatchEvent(
+        new DragEvent("dragend", {
+          bubbles: true,
+          cancelable: true,
+          clientX: dx,
+          clientY: dy,
+          dataTransfer: dt,
+        })
+      );
+      await sleep(700);
+      if (didCoverChange()) return true;
+    } catch {
+      // Fall through to pointer/mouse drag
+    }
+
+    // Attempt 2: Smooth Pointer + Mouse drag (Mercari / Depop / @dnd-kit / SortableJS)
+    try {
+      const targetStart = srcEl;
+      targetStart.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          clientX: sx,
+          clientY: sy,
+          button: 0,
+          buttons: 1,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+        })
+      );
+      targetStart.dispatchEvent(
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          cancelable: true,
+          clientX: sx,
+          clientY: sy,
+          button: 0,
+          buttons: 1,
+        })
+      );
+      await sleep(100);
+
+      const steps = 8;
+      for (let step = 1; step <= steps; step++) {
+        const cx = Math.round(sx + ((dx - sx) * step) / steps);
+        const cy = Math.round(sy + ((dy - sy) * step) / steps);
+        const moveTarget = document.elementFromPoint(cx, cy) || document;
+        moveTarget.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            cancelable: true,
+            clientX: cx,
+            clientY: cy,
+            button: 0,
+            buttons: 1,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+          })
+        );
+        moveTarget.dispatchEvent(
+          new MouseEvent("mousemove", {
+            bubbles: true,
+            cancelable: true,
+            clientX: cx,
+            clientY: cy,
+            button: 0,
+            buttons: 1,
+          })
+        );
+        await sleep(50);
+      }
+
+      const dropTarget = document.elementFromPoint(dx, dy) || dstEl;
+      dropTarget.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          clientX: dx,
+          clientY: dy,
+          button: 0,
+          buttons: 0,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+        })
+      );
+      dropTarget.dispatchEvent(
+        new MouseEvent("mouseup", {
+          bubbles: true,
+          cancelable: true,
+          clientX: dx,
+          clientY: dy,
+          button: 0,
+          buttons: 0,
+        })
+      );
+      await sleep(700);
+      if (didCoverChange()) return true;
+    } catch {
+      // ignore
+    }
+
+    return false;
+  }
+
   window.__rccHelpers = {
     waitForSelector,
     setNativeValue,
@@ -738,5 +940,6 @@
     selectNativeOption,
     selectDropdownSequence,
     showRccHud,
+    promoteLastPhotoToCover,
   };
 })();

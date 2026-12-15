@@ -1497,7 +1497,53 @@
           if (uploaded < 1) {
             throw new Error("Failed to inject Ghost Mannequin photo into Depop.");
           }
-          await sleep(1200);
+          await sleep(1500);
+
+          const promoted = window.__rccHelpers.promoteLastPhotoToCover
+            ? await window.__rccHelpers.promoteLastPhotoToCover(() =>
+                Array.from(document.querySelectorAll("img")).filter((img) => {
+                  const src = (img.currentSrc || img.getAttribute("src") || "").toLowerCase();
+                  if (!src || /avatar|logo|icon|badge/i.test(src)) return false;
+                  const r = img.getBoundingClientRect();
+                  return r.top >= 60 && r.top <= 900 && r.width >= 55 && r.height >= 55;
+                })
+              )
+            : false;
+
+          let savedInPlace = false;
+          if (promoted) {
+            const saveBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+              /^(save|save changes|update)$/i.test((b.innerText || b.textContent || "").trim()) &&
+              b.offsetParent !== null
+            );
+            if (saveBtn) {
+              saveBtn.click();
+              const waitStart = Date.now();
+              while (Date.now() - waitStart < 10000) {
+                await sleep(500);
+                if (!window.location.pathname.includes("/products/edit")) {
+                  savedInPlace = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (savedInPlace) {
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "completed",
+              extra: { marketplace: "depop" },
+            });
+            showRccHud({
+              title: `Depop Cover Updated (${payload.sku || job.item_sku || "SKU"})`,
+              message: "Ghost Mannequin cover photo moved to Slot #1 and saved!",
+              tone: "success",
+            });
+            sendResponse({ ok: true, uploadedCover: true, savedInPlace: true });
+            return;
+          }
 
           await chrome.runtime.sendMessage({
             type: "RCC_JOB_STATUS_UPDATE",
@@ -2168,7 +2214,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.72 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.73 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {

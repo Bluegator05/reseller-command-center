@@ -663,22 +663,36 @@
             await sleep(1800);
           }
 
-          // Click Next -> List to save the updated cover shot in place
+          // Promote the newly uploaded last photo into Cover Shot (#1) via Drag & Drop / Pointer drag
+          const promoted = window.__rccHelpers.promoteLastPhotoToCover
+            ? await window.__rccHelpers.promoteLastPhotoToCover(() =>
+                Array.from(document.querySelectorAll("img")).filter((img) => {
+                  const src = (img.currentSrc || img.getAttribute("src") || "").toLowerCase();
+                  if (!src || /avatar|logo|icon|badge/i.test(src)) return false;
+                  const r = img.getBoundingClientRect();
+                  return r.top >= 80 && r.top <= 900 && r.width >= 60 && r.height >= 60;
+                })
+              )
+            : false;
+
+          // Only auto-save if the new Ghost Mannequin photo is actually in Cover Shot #1!
           let savedInPlace = false;
-          const nextBtn = clickButtonByText(["Next", "Update", "Save"], { exact: true });
-          if (nextBtn) {
-            await sleep(1800);
-            const listBtn = clickButtonByText(
-              ["List This Item", "List", "Update Listing", "Save"],
-              { exact: true }
-            );
-            if (listBtn) {
-              const waitStart = Date.now();
-              while (Date.now() - waitStart < 10000) {
-                await sleep(500);
-                if (!window.location.pathname.includes("/edit-listing")) {
-                  savedInPlace = true;
-                  break;
+          if (promoted) {
+            const nextBtn = clickButtonByText(["Next", "Update", "Save"], { exact: true });
+            if (nextBtn) {
+              await sleep(1800);
+              const listBtn = clickButtonByText(
+                ["List This Item", "List", "Update Listing", "Save"],
+                { exact: true }
+              );
+              if (listBtn) {
+                const waitStart = Date.now();
+                while (Date.now() - waitStart < 10000) {
+                  await sleep(500);
+                  if (!window.location.pathname.includes("/edit-listing")) {
+                    savedInPlace = true;
+                    break;
+                  }
                 }
               }
             }
