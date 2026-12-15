@@ -2348,10 +2348,12 @@
 
           let savedInPlace = false;
           if (promoted) {
-            const updateBtn = clickButtonByText(["Update", "Save"], { exact: true });
+            window.scrollTo(0, document.body.scrollHeight);
+            await sleep(400);
+            const updateBtn = await clickButtonByText([/^update$/i, /^save$/i], 6000);
             if (updateBtn) {
               const waitStart = Date.now();
-              while (Date.now() - waitStart < 10000) {
+              while (Date.now() - waitStart < 12000) {
                 await sleep(500);
                 if (!window.location.pathname.includes("/sell/edit")) {
                   savedInPlace = true;
@@ -3926,7 +3928,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.74 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.75 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");

@@ -678,16 +678,18 @@
           // Only auto-save if the new Ghost Mannequin photo is actually in Cover Shot #1!
           let savedInPlace = false;
           if (promoted) {
-            const nextBtn = clickButtonByText(["Next", "Update", "Save"], { exact: true });
+            window.scrollTo(0, document.body.scrollHeight);
+            await sleep(400);
+            const nextBtn = await clickButtonByText([/^next$/i, /^update$/i, /^save$/i], 6000);
             if (nextBtn) {
-              await sleep(1800);
-              const listBtn = clickButtonByText(
-                ["List This Item", "List", "Update Listing", "Save"],
-                { exact: true }
+              await sleep(2000);
+              const listBtn = await clickButtonByText(
+                [/^list this item$/i, /^update listing$/i, /^update$/i, /^list$/i, /^save$/i],
+                6000
               );
               if (listBtn) {
                 const waitStart = Date.now();
-                while (Date.now() - waitStart < 10000) {
+                while (Date.now() - waitStart < 12000) {
                   await sleep(500);
                   if (!window.location.pathname.includes("/edit-listing")) {
                     savedInPlace = true;

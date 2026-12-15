@@ -1512,14 +1512,18 @@
 
           let savedInPlace = false;
           if (promoted) {
+            window.scrollTo(0, document.body.scrollHeight);
+            await sleep(400);
             const saveBtn = Array.from(document.querySelectorAll("button")).find((b) =>
               /^(save|save changes|update)$/i.test((b.innerText || b.textContent || "").trim()) &&
               b.offsetParent !== null
             );
             if (saveBtn) {
+              saveBtn.scrollIntoView({ block: "center" });
+              await sleep(200);
               saveBtn.click();
               const waitStart = Date.now();
-              while (Date.now() - waitStart < 10000) {
+              while (Date.now() - waitStart < 12000) {
                 await sleep(500);
                 if (!window.location.pathname.includes("/products/edit")) {
                   savedInPlace = true;
@@ -2214,7 +2218,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.74 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.75 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {
