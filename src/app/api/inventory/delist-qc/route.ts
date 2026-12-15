@@ -124,6 +124,7 @@ export async function GET() {
         externalOrderId: string;
         grossSalePrice: number;
         soldAt: string;
+        invStatus: string;
       }
     >();
 
@@ -165,6 +166,7 @@ export async function GET() {
         externalOrderId: String(ord.external_order_id || ""),
         grossSalePrice: Number(ord.gross_sale_price ?? 0),
         soldAt: String(ord.sold_at || ""),
+        invStatus: String(inv.status || "active"),
       });
     }
 
@@ -173,6 +175,7 @@ export async function GET() {
       string,
       DelistQcViolation["stillActiveChannels"]
     >();
+    const stillInStockOnSellingChannel = new Set<string>();
 
     for (let i = 0; i < soldIds.length; i += 200) {
       const chunk = soldIds.slice(i, i + 200);
@@ -189,8 +192,14 @@ export async function GET() {
         const iid = String(row.item_id || "");
         const meta = soldItemMeta.get(iid);
         if (!meta) continue;
-        // Ignore the channel it sold on (that channel already sold it)
-        if (row.marketplace === meta.soldOnMarketplace) continue;
+        // If the selling channel itself is STILL active (e.g. multi-qty item went 2 -> 1 on eBay),
+        // stock remains — do NOT flag other channels as needing delist!
+        if (row.marketplace === meta.soldOnMarketplace) {
+          if (row.status === "active" && meta.invStatus === "active") {
+            stillInStockOnSellingChannel.add(iid);
+          }
+          continue;
+        }
         const arr = activeByItem.get(iid) ?? [];
         arr.push({
           listingId: String(row.id),
@@ -203,6 +212,10 @@ export async function GET() {
         });
         activeByItem.set(iid, arr);
       }
+    }
+
+    for (const iid of stillInStockOnSellingChannel) {
+      activeByItem.delete(iid);
     }
 
     const badJobsByItem = new Map<

@@ -62,7 +62,7 @@ export async function GET() {
       supabase
         .from("sales_orders")
         .select(
-          "id, item_id, marketplace, gross_sale_price, sold_at, fulfillment_status, inventory_items(id, sku, item_specifics)"
+          "id, item_id, marketplace, gross_sale_price, sold_at, fulfillment_status, inventory_items(id, sku, status, item_specifics)"
         )
         .gte("sold_at", thirtyDaysAgoIso)
         .not("fulfillment_status", "in", "(unpaid,returned)")
@@ -88,7 +88,7 @@ export async function GET() {
 
     const soldMeta = new Map<
       string,
-      { sku: string; soldOn: MarketplaceType }
+      { sku: string; soldOn: MarketplaceType; invStatus: string }
     >();
 
     for (const ord of recentOrders ?? []) {
@@ -103,8 +103,8 @@ export async function GET() {
       const iid = String(ord.item_id || "");
       if (!iid || soldMeta.has(iid)) continue;
       const invRaw = ord.inventory_items as
-        | { id?: string; sku?: string; item_specifics?: Record<string, unknown> | null }
-        | Array<{ id?: string; sku?: string; item_specifics?: Record<string, unknown> | null }>
+        | { id?: string; sku?: string; status?: string; item_specifics?: Record<string, unknown> | null }
+        | Array<{ id?: string; sku?: string; status?: string; item_specifics?: Record<string, unknown> | null }>
         | null;
       const inv = Array.isArray(invRaw) ? invRaw[0] : invRaw;
       if (!inv) continue;
@@ -118,6 +118,7 @@ export async function GET() {
       soldMeta.set(iid, {
         sku: String(inv.sku || ""),
         soldOn: ord.marketplace as MarketplaceType,
+        invStatus: String(inv.status || "active"),
       });
     }
 
@@ -157,10 +158,11 @@ export async function GET() {
     // 3. Delist QC risk count (30d single-qty sold items with active cross-listings)
     const soldIds = Array.from(soldMeta.keys());
     const riskItemIds = new Set<string>();
+    const stillInStockOnSellingChannel = new Set<string>();
     for (let i = 0; i < soldIds.length; i += 200) {
       const { data: activeRows, error: actErr } = await supabase
         .from("marketplace_listings")
-        .select("item_id, marketplace")
+        .select("item_id, marketplace, status")
         .in("item_id", soldIds.slice(i, i + 200))
         .in("status", ["active", "draft"]);
       if (actErr) throw actErr;
@@ -168,10 +170,17 @@ export async function GET() {
         const iid = String(r.item_id || "");
         const meta = soldMeta.get(iid);
         if (!meta) continue;
-        if (r.marketplace !== meta.soldOn) {
-          riskItemIds.add(iid);
+        if (r.marketplace === meta.soldOn) {
+          if (r.status === "active" && meta.invStatus === "active") {
+            stillInStockOnSellingChannel.add(iid);
+          }
+          continue;
         }
+        riskItemIds.add(iid);
       }
+    }
+    for (const iid of stillInStockOnSellingChannel) {
+      riskItemIds.delete(iid);
     }
 
     const sampleRiskSkus = Array.from(riskItemIds)
