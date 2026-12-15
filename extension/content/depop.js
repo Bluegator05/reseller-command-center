@@ -1427,60 +1427,58 @@
             tone: "info",
           });
 
+          const getDepopPhotoImgs = () =>
+            Array.from(document.querySelectorAll("img")).filter((img) => {
+              const src = (img.currentSrc || img.getAttribute("src") || "").toLowerCase();
+              if (!src || /avatar|logo|icon|badge/i.test(src)) return false;
+              const r = img.getBoundingClientRect();
+              return r.top >= 100 && r.top <= 850 && r.width >= 55 && r.height >= 55;
+            });
+
           let fileInput = await waitForSelector(
             ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
             4000
           );
 
           // Depop hides <input type="file"> when all 8/8 photo slots are already full!
-          // Click the X button on the old Cover photo (#1) to free 1 slot so Depop mounts the upload input.
+          // Click the exact TOP-RIGHT X button on the old Cover photo (#1) (avoiding the bottom-right crop button!)
+          // so Depop frees 1 slot and mounts <input type="file">.
           if (!fileInput) {
-            const removeBtns = Array.from(
+            const imgs = getDepopPhotoImgs();
+            const firstPhotoRect = imgs[0]?.getBoundingClientRect() || null;
+            const allBtns = Array.from(
               document.querySelectorAll('button, [role="button"]')
             ).filter((btn) => {
               const r = btn.getBoundingClientRect();
-              if (r.width === 0 || r.height === 0 || r.width > 44 || r.height > 44) {
-                return false;
-              }
-              if (r.top < 60 || r.top > 750) return false;
-              const aria = (
-                btn.getAttribute("aria-label") ||
-                btn.getAttribute("title") ||
-                btn.getAttribute("data-testid") ||
-                ""
-              ).toLowerCase();
-              const txt = (btn.innerText || btn.textContent || "").trim();
-              const hasCloseSignal =
-                /remove|delete|close|clear/i.test(aria) ||
-                txt === "×" ||
-                txt === "✕" ||
-                txt === "x" ||
-                txt === "X" ||
-                Boolean(btn.querySelector("svg"));
-              if (!hasCloseSignal) return false;
-              // Ensure it sits near a product photo thumbnail (not the top navbar)
-              const parent = btn.closest("div, li, figure") || btn.parentElement;
-              const hasNearbyImg = Boolean(
-                parent?.querySelector("img") ||
-                  parent?.parentElement?.querySelector("img")
-              );
-              return hasNearbyImg;
+              return r.width > 0 && r.height > 0 && r.width <= 44 && r.height <= 44;
             });
 
-            // Prefer the top-right X button (smallest top-most or first photo tile's remove button, avoiding crop icons at bottom-right)
-            const deleteBtn =
-              removeBtns.find((b) =>
-                /remove|delete|close/i.test(
-                  `${b.getAttribute("aria-label") || ""} ${b.getAttribute("data-testid") || ""}`
-                )
-              ) || removeBtns[0];
+            let deleteBtn = null;
+            if (firstPhotoRect) {
+              // Top-right X button sits near (firstPhotoRect.right, firstPhotoRect.top), NOT bottom-right (crop)!
+              deleteBtn =
+                allBtns.find((btn) => {
+                  const r = btn.getBoundingClientRect();
+                  const cx = r.left + r.width / 2;
+                  const cy = r.top + r.height / 2;
+                  const nearRight = Math.abs(cx - firstPhotoRect.right) <= 32;
+                  const nearTop = Math.abs(cy - firstPhotoRect.top) <= 32;
+                  return nearRight && nearTop;
+                }) || null;
+            }
+            if (!deleteBtn) {
+              deleteBtn = allBtns.find((btn) => {
+                const aria = `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("data-testid") || ""}`.toLowerCase();
+                return /remove|delete|close/i.test(aria) && !/crop|edit|rotate/i.test(aria);
+              });
+            }
 
             if (deleteBtn) {
               deleteBtn.click();
-              await sleep(900);
+              await sleep(1000);
               fileInput = await waitForSelector(
                 ['input[type="file"][accept*="image" i]', 'input[type="file"]'],
-                6000
+                7000
               );
             }
           }
@@ -1491,33 +1489,39 @@
             );
           }
 
+          const imgCountBeforeUpload = getDepopPhotoImgs().length;
           const uploaded = await injectImageBlobs(fileInput, [heroUrl], 1, {
             squarePad: true,
           });
           if (uploaded < 1) {
             throw new Error("Failed to inject Ghost Mannequin photo into Depop.");
           }
-          await sleep(1500);
+
+          // Wait up to 8s for Depop to finish uploading & rendering the new photo thumbnail in the grid
+          const uploadWaitStart = Date.now();
+          while (Date.now() - uploadWaitStart < 8000) {
+            if (getDepopPhotoImgs().length > imgCountBeforeUpload) {
+              await sleep(800);
+              break;
+            }
+            await sleep(400);
+          }
 
           const promoted = window.__rccHelpers.promoteLastPhotoToCover
-            ? await window.__rccHelpers.promoteLastPhotoToCover(() =>
-                Array.from(document.querySelectorAll("img")).filter((img) => {
-                  const src = (img.currentSrc || img.getAttribute("src") || "").toLowerCase();
-                  if (!src || /avatar|logo|icon|badge/i.test(src)) return false;
-                  const r = img.getBoundingClientRect();
-                  return r.top >= 60 && r.top <= 900 && r.width >= 55 && r.height >= 55;
-                })
-              )
+            ? await window.__rccHelpers.promoteLastPhotoToCover(getDepopPhotoImgs)
             : false;
 
           let savedInPlace = false;
           if (promoted) {
             window.scrollTo(0, document.body.scrollHeight);
             await sleep(400);
-            const saveBtn = Array.from(document.querySelectorAll("button")).find((b) =>
-              /^(save|save changes|update)$/i.test((b.innerText || b.textContent || "").trim()) &&
-              b.offsetParent !== null
-            );
+            const saveBtn =
+              Array.from(document.querySelectorAll("button")).find(
+                (b) =>
+                  /^(save|save changes|update|post)$/i.test(
+                    (b.innerText || b.textContent || "").trim()
+                  ) && b.offsetParent !== null
+              ) || document.querySelector('button[type="submit"]');
             if (saveBtn) {
               saveBtn.scrollIntoView({ block: "center" });
               await sleep(200);
@@ -2218,7 +2222,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.75 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.76 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {
