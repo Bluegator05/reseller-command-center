@@ -310,11 +310,17 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
                   <span className="text-[11px] font-semibold text-[#B91C1C]">
                     Still active on:
                   </span>
-                  {v.stillActiveChannels.map((ch) =>
-                    ch.externalUrl ? (
+                  {v.stillActiveChannels.map((ch) => {
+                    const safeHref =
+                      ch.externalUrl &&
+                      ch.marketplace === "mercari" &&
+                      /\/mypage\/listings\/draft/i.test(ch.externalUrl)
+                        ? "https://www.mercari.com/mypage/listings/active/"
+                        : ch.externalUrl;
+                    return safeHref ? (
                       <a
                         key={ch.listingId}
-                        href={ch.externalUrl}
+                        href={safeHref}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FEE2E2] text-[#991B1B] border border-[#FECACA] hover:opacity-85"
@@ -330,8 +336,8 @@ export function DelistQcPanel({ onMutated }: DelistQcPanelProps) {
                       >
                         {fmtChannel(ch.marketplace)}
                       </span>
-                    )
-                  )}
+                    );
+                  })}
                   {v.failedOrStuckJobs[0]?.errorMessage && (
                     <span className="text-[11px] text-[#6B7280] truncate max-w-[320px]">
                       · Last error: {v.failedOrStuckJobs[0].errorMessage}

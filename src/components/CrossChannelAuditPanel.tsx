@@ -30,6 +30,14 @@ function fmtChannel(mkt: string): string {
   return mkt;
 }
 
+function safeChannelHref(mkt: string, url: string | null): string | null {
+  if (!url) return null;
+  if (mkt === "mercari" && /\/mypage\/listings\/draft/i.test(url)) {
+    return "https://www.mercari.com/mypage/listings/active/";
+  }
+  return url;
+}
+
 export function CrossChannelAuditPanel({ onMutated }: CrossChannelAuditPanelProps) {
   const [loading, setLoading] = useState(false);
   const [audit, setAudit] = useState<CrossChannelAuditResponse | null>(null);
@@ -336,7 +344,7 @@ export function CrossChannelAuditPanel({ onMutated }: CrossChannelAuditPanelProp
                     </span>
                     {r.externalUrl ? (
                       <a
-                        href={r.externalUrl}
+                        href={safeChannelHref(r.marketplace, r.externalUrl) || r.externalUrl}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FEE2E2] text-[#991B1B] border border-[#FECACA]"
@@ -401,7 +409,7 @@ export function CrossChannelAuditPanel({ onMutated }: CrossChannelAuditPanelProp
                     </span>
                     {r.externalUrl ? (
                       <a
-                        href={r.externalUrl}
+                        href={safeChannelHref(r.marketplace, r.externalUrl) || r.externalUrl}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]"

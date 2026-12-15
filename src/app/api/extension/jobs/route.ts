@@ -1096,7 +1096,7 @@ export async function PATCH(request: Request) {
       const draftUrl =
         typeof externalUrl === "string" && /mercari\.com/i.test(externalUrl.trim())
           ? externalUrl.trim()
-          : "https://www.mercari.com/mypage/listings/draft/ready-to-list/?page=1";
+          : "https://www.mercari.com/mypage/listings/active/";
       const { data: existingMc } = await supabase
         .from("marketplace_listings")
         .select("id, status")
