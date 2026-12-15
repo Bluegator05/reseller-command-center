@@ -4070,53 +4070,148 @@ export async function endAndSellSimilarEbayOffer(params: {
       }
     );
 
-    let published: { listingId: string };
-    try {
-      published = await ebayRequest<{ listingId: string }>(
-        `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}/publish`,
-        { method: "POST" }
-      );
-    } catch (pubErr) {
-      const pubMsg = pubErr instanceof Error ? pubErr.message : String(pubErr || "");
-      const isBadFulfillmentPolicy =
-        /25007|216118|fulfillment\s*policy|shipping\s*service\s*option/i.test(pubMsg);
-      if (!isBadFulfillmentPolicy) {
-        throw pubErr;
-      }
-      // Auto-heal stale/retired Fulfillment Policy on cloned offer using active seller policy
-      const defaults = await detectEbaySellerListingDefaults();
-      const validFulfillmentId =
-        defaults.calculatedShippingProfileId || defaults.freeShippingProfileId;
-      if (!validFulfillmentId) {
-        throw pubErr;
-      }
-      const nextPolicies = {
-        ...((clonePayload.listingPolicies as Record<string, unknown> | undefined) || {}),
-        fulfillmentPolicyId: validFulfillmentId,
-        ...(defaults.paymentProfileId
-          ? { paymentPolicyId: (clonePayload.listingPolicies as Record<string, unknown> | undefined)?.paymentPolicyId || defaults.paymentProfileId }
-          : {}),
-        ...(defaults.returnProfileId
-          ? { returnPolicyId: (clonePayload.listingPolicies as Record<string, unknown> | undefined)?.returnPolicyId || defaults.returnProfileId }
-          : {}),
-      };
-      console.warn(
-        `[ebay] Offer ${created.offerId} hit Fulfillment Policy error 25007/216118 — auto-healing with valid policy ${validFulfillmentId}`
-      );
-      await ebayRequest(
-        `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({
-            ...clonePayload,
+    let published: { listingId: string } | null = null;
+    const invRepairedAspects = new Set<string>();
+    let invPolicyHealed = false;
+    let workingOfferPayload: Record<string, unknown> = { ...clonePayload };
+
+    for (let pubPass = 0; pubPass < 5; pubPass++) {
+      try {
+        published = await ebayRequest<{ listingId: string }>(
+          `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}/publish`,
+          { method: "POST" }
+        );
+        break;
+      } catch (pubErr) {
+        const pubMsg = pubErr instanceof Error ? pubErr.message : String(pubErr || "");
+
+        // 1. Auto-heal stale/retired Fulfillment Policy (25007 / 216118)
+        const isBadFulfillmentPolicy =
+          !invPolicyHealed &&
+          /25007|216118|fulfillment\s*policy|shipping\s*service\s*option/i.test(pubMsg);
+        if (isBadFulfillmentPolicy) {
+          invPolicyHealed = true;
+          const defaults = await detectEbaySellerListingDefaults();
+          const validFulfillmentId =
+            defaults.calculatedShippingProfileId || defaults.freeShippingProfileId;
+          if (!validFulfillmentId) throw pubErr;
+
+          const nextPolicies = {
+            ...((workingOfferPayload.listingPolicies as Record<string, unknown> | undefined) || {}),
+            fulfillmentPolicyId: validFulfillmentId,
+            ...(defaults.paymentProfileId
+              ? {
+                  paymentPolicyId:
+                    (workingOfferPayload.listingPolicies as Record<string, unknown> | undefined)
+                      ?.paymentPolicyId || defaults.paymentProfileId,
+                }
+              : {}),
+            ...(defaults.returnProfileId
+              ? {
+                  returnPolicyId:
+                    (workingOfferPayload.listingPolicies as Record<string, unknown> | undefined)
+                      ?.returnPolicyId || defaults.returnProfileId,
+                }
+              : {}),
+          };
+          workingOfferPayload = {
+            ...workingOfferPayload,
             listingPolicies: nextPolicies,
-          }),
+          };
+          console.warn(
+            `[ebay] Offer ${created.offerId} hit Fulfillment Policy error 25007/216118 — auto-healing with valid policy ${validFulfillmentId}`
+          );
+          await ebayRequest(
+            `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}`,
+            {
+              method: "PUT",
+              body: JSON.stringify(workingOfferPayload),
+            }
+          );
+          continue;
         }
-      );
-      published = await ebayRequest<{ listingId: string }>(
-        `/sell/inventory/v1/offer/${encodeURIComponent(created.offerId)}/publish`,
-        { method: "POST" }
-      );
+
+        // 2. Auto-heal invalid/custom Item Specifics (e.g. error 25129: "24S is not a valid value for Size")
+        const pairErr = parseIncompatibleAspectPairError(pubErr);
+        const singleErr = pairErr ? null : parseInvalidItemSpecificError(pubErr);
+        const targetAspectName = pairErr
+          ? pairErr.targetAspect
+          : singleErr?.aspectName || "";
+        const badValue = pairErr ? pairErr.badValue : singleErr?.badValue || "";
+        const aspectKey = targetAspectName.toLowerCase();
+
+        if (
+          (!pairErr && !singleErr) ||
+          !effectiveInvSku ||
+          invRepairedAspects.has(aspectKey) ||
+          pubPass >= 4
+        ) {
+          throw pubErr;
+        }
+        invRepairedAspects.add(aspectKey);
+
+        const offerCategoryId = String(workingOfferPayload.categoryId || "").trim() || undefined;
+        const resolution = pairErr
+          ? await resolveCompatibleEbayDependentAspect({
+              categoryId: offerCategoryId,
+              targetAspect: pairErr.targetAspect,
+              badValue: pairErr.badValue,
+              driverAspect: pairErr.driverAspect,
+              driverValue: pairErr.driverValue,
+              siteId: "0",
+            })
+          : await resolveValidEbayAspectReplacement({
+              categoryId: offerCategoryId,
+              aspectName: singleErr!.aspectName,
+              badValue: singleErr!.badValue,
+              siteId: "0",
+            });
+
+        if (resolution.action === "unmatched") {
+          throw pubErr;
+        }
+
+        const invItem = await ebayRequest<Record<string, unknown>>(
+          `/sell/inventory/v1/inventory_item/${encodeURIComponent(effectiveInvSku)}`
+        );
+        const prod = (invItem.product as Record<string, unknown> | undefined) || {};
+        const aspects = {
+          ...((prod.aspects as Record<string, string[]> | undefined) || {}),
+        };
+        const matchingKey =
+          Object.keys(aspects).find((k) => k.toLowerCase() === aspectKey) ||
+          targetAspectName;
+
+        if (resolution.action === "replace") {
+          aspects[matchingKey] = [resolution.value];
+          console.warn(
+            `[ebay] Inventory publish(${created.offerId}) auto-adjusted ${matchingKey}: "${badValue}" -> "${resolution.value}"`
+          );
+        } else {
+          delete aspects[matchingKey];
+          console.warn(
+            `[ebay] Inventory publish(${created.offerId}) removed incompatible optional ${matchingKey}: "${badValue}"`
+          );
+        }
+
+        await ebayRequest(
+          `/sell/inventory/v1/inventory_item/${encodeURIComponent(effectiveInvSku)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({
+              ...invItem,
+              product: {
+                ...prod,
+                aspects,
+              },
+            }),
+          }
+        );
+      }
+    }
+
+    if (!published) {
+      throw new Error(`Failed to publish eBay offer ${created.offerId}.`);
     }
 
     return {
