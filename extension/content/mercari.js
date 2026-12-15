@@ -3051,21 +3051,9 @@
               return;
             }
 
-            // If Active was checked first, fall back to Drafts before giving up!
-            if (!job._checkedDrafts && Number(job._redirectAttempt || 0) < 10) {
-              await chrome.runtime.sendMessage({
-                type: "RCC_REDIRECT_DELIST_TAB",
-                url: "https://www.mercari.com/mypage/listings/draft/ready-to-list/?page=1",
-                job: { ...job, _checkedActive: true, _checkedDrafts: true },
-                autoPilot: isAutoPilot,
-              });
-              sendResponse({ ok: true, redirected: true });
-              return;
-            }
-
             await failMercariManualConfirm(
-              `Could not find "${(targetTitles[0] || payload.sku || "item").slice(0, 50)}" in Mercari Active Listings or Drafts.`,
-              "Locate this item in Active or Drafts, Deactivate/Delete it, then tap Mark Delisted below."
+              `Could not find "${(targetTitles[0] || payload.sku || "item").slice(0, 50)}" in Mercari Active Listings.`,
+              "Confirm this item is already deleted from Mercari Active Listings, then tap Mark Delisted below."
             );
             return;
           }
@@ -3928,7 +3916,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.77 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.78 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");

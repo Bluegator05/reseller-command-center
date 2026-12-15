@@ -375,17 +375,14 @@ function resolveDelistTargetUrl(job) {
   }
 
   if (job.marketplace === "mercari") {
-    if (extUrl && /\/mypage\/listings\/draft/i.test(extUrl)) {
-      return "https://www.mercari.com/mypage/listings/draft/ready-to-list/?page=1";
-    }
     const mcMatch =
       String(extId).match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i) ||
       String(extUrl).match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i);
     if (mcMatch) {
       return `https://www.mercari.com/sell/edit/${mcMatch[1]}/`;
     }
-    // Items saved to Mercari Drafts (100-active cap) have no m... ID — open Drafts Ready-to-list directly!
-    return "https://www.mercari.com/mypage/listings/draft/ready-to-list/?page=1";
+    // 300-listing limit lifted: always search Active Listings directly (no Drafts!)
+    return "https://www.mercari.com/mypage/listings/active/";
   }
 
   if (job.marketplace === "depop") {
