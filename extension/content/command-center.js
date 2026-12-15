@@ -45,6 +45,15 @@
       return;
     }
 
+    if (data.type === "RCC_JOBS_UPDATED") {
+      try {
+        chrome.runtime.sendMessage({ type: "RCC_POLL_NOW" });
+      } catch {
+        // ignore if extension context invalidated
+      }
+      return;
+    }
+
     if (data.type === "RCC_LOCAL_DISPATCH_JOB" && data.job) {
       chrome.runtime.sendMessage(
         {

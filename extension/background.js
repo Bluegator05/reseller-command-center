@@ -275,7 +275,7 @@ async function runAutoPilotCycle(jobs, config) {
     )
     .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
 
-  // Priority 2: Give an interactive browser a brief 4-second head start on create / shipping-fix jobs
+  // Priority 2: Give an interactive browser a brief 4-second head start on create / shipping-fix / cover-update jobs
   const createCandidate = urgentDelist
     ? null
     : [...(jobs || [])]
@@ -289,8 +289,14 @@ async function runAutoPilotCycle(jobs, config) {
                 j.marketplace === "depop")) ||
               (j.marketplace === "mercari" &&
                 j.action === "update_price" &&
-                j.payload?.operation === "fix_mercari_shipping")) &&
-            now - Date.parse(j.created_at || 0) >= 4000
+                j.payload?.operation === "fix_mercari_shipping") ||
+              (j.action === "update_price" &&
+                j.payload?.operation === "update_cover_photo" &&
+                (j.marketplace === "poshmark" ||
+                  j.marketplace === "mercari" ||
+                  j.marketplace === "depop"))) &&
+            (j.payload?.operation === "update_cover_photo" ||
+              now - Date.parse(j.created_at || 0) >= 4000)
         )
         .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))[0];
 
