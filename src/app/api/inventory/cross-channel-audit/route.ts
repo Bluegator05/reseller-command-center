@@ -170,6 +170,11 @@ export async function GET() {
       const inv = itemById.get(iid);
       if (!inv) continue;
 
+      // Skip archived/superseded rows (e.g. old slash-SKU rows replaced by dash-SKU active rows)
+      if (inv.status === "archived") {
+        continue;
+      }
+
       // STRICT MULTI-QUANTITY PROTECTION: never flag multi-qty items with stock left
       if (inv.qtyAvail > 1) {
         multiQtyProtectedCount += 1;
