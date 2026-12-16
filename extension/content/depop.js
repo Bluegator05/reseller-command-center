@@ -1072,7 +1072,7 @@
 
     // Already sold / deleted / 404 -> done!
     if (
-      /this item has sold|item is sold|product not found|page not found|404|listing has been deleted/i.test(
+      /this item has sold|item is sold|product not found|page not found|error\s*404|404\s*(?:not found|error|page)|listing has been deleted/i.test(
         bodyText
       )
     ) {
@@ -1160,14 +1160,120 @@
       );
     };
 
+    const isCancelOrDismissButton = (el) => {
+      const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const meta = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("data-testid") || ""}`.toLowerCase();
+      return (
+        /^(?:cancel|keep(?:\s+listing|\s+item)?|back|close|no|go back|never\s*mind|dismiss)$/i.test(t) ||
+        /\b(?:cancel|close|dismiss)\b/i.test(meta)
+      );
+    };
+
+    const isConfirmDeleteButton = (el) => {
+      const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const meta = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("data-testid") || ""}`.toLowerCase();
+      if (isCancelOrDismissButton(el)) return false;
+      if (
+        /^(?:yes,?\s*)?(?:delete|remove)(?:\s+(?:this\s+)?(?:listing|item|product|it|permanently|forever))?$|^confirm(?:\s+(?:delete|deletion|removal))?$|^yes(?:,?\s*i(?:'|’)?m\s*sure)?$/i.test(
+          t
+        )
+      ) {
+        return true;
+      }
+      if (/\b(?:confirm[-_]?delete|delete[-_]?confirm|confirm[-_]?remove|delete[-_]?product[-_]?confirm)\b/i.test(meta)) {
+        return true;
+      }
+      return false;
+    };
+
+    const findDepopConfirmButton = (delBtn, beforeVisibleButtons) => {
+      // 1. Search ALL visible modal/dialog/portal containers (never stop at a hidden first [role="dialog"]!)
+      const visibleModals = Array.from(
+        document.querySelectorAll(
+          '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-testid*="modal" i], [data-testid*="dialog" i], [class*="Modal" i], [class*="Dialog" i]'
+        )
+      ).filter((m) => isVisible(m) && !m.closest("#rcc-companion-hud"));
+
+      const modalMatches = [];
+      for (const modal of visibleModals) {
+        const modalBtns = Array.from(modal.querySelectorAll('button, [role="button"]')).filter(
+          (el) => el !== delBtn && isVisible(el) && !el.disabled && !el.closest("#rcc-companion-hud")
+        );
+        const directHits = modalBtns.filter((el) => isConfirmDeleteButton(el));
+        if (directHits.length > 0) {
+          modalMatches.push(...directHits);
+          continue;
+        }
+        // Context fallback: if this visible modal explicitly asks to confirm deleting/removing the listing,
+        // pick the non-cancel action button (e.g. a 2-button Cancel / Destructive dialog with custom wording)
+        const modalText = (modal.innerText || "").replace(/\s+/g, " ").trim();
+        if (/(?:delete|remove).*(?:listing|item|product|permanently|sure)|are you sure/i.test(modalText)) {
+          const actionBtns = modalBtns.filter((el) => {
+            if (isCancelOrDismissButton(el)) return false;
+            const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+            // Skip icon-only top-right X close buttons
+            return t.length > 0 && !/^[×x✕✖]$/i.test(t);
+          });
+          if (actionBtns.length === 1) {
+            modalMatches.push(actionBtns[0]);
+          }
+        }
+      }
+      if (modalMatches.length > 0) {
+        // React portals append active modals to the end of document.body — prefer the last match
+        return modalMatches[modalMatches.length - 1];
+      }
+
+      // 2. Fallback: any NEWLY visible confirm button anywhere in document (catches portals without role="dialog")
+      const newlyVisibleConfirm = Array.from(
+        document.querySelectorAll('button, [role="button"]')
+      ).filter((el) => {
+        if (el === delBtn || !isVisible(el) || el.disabled || el.closest("#rcc-companion-hud")) {
+          return false;
+        }
+        if (beforeVisibleButtons.has(el)) return false;
+        return isConfirmDeleteButton(el);
+      });
+      if (newlyVisibleConfirm.length > 0) {
+        return newlyVisibleConfirm[newlyVisibleConfirm.length - 1];
+      }
+
+      return null;
+    };
+
+    const robustClick = async (el) => {
+      el.scrollIntoView({ block: "center" });
+      await sleep(160);
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        // ignore
+      }
+      const rect = el.getBoundingClientRect();
+      const cx = Math.round(rect.left + rect.width / 2);
+      const cy = Math.round(rect.top + rect.height / 2);
+      const mouseOpts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+      try {
+        el.dispatchEvent(new PointerEvent("pointerdown", { ...mouseOpts, pointerId: 1, isPrimary: true }));
+        el.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+        el.dispatchEvent(new PointerEvent("pointerup", { ...mouseOpts, pointerId: 1, isPrimary: true }));
+        el.dispatchEvent(new MouseEvent("mouseup", mouseOpts));
+      } catch {
+        // ignore
+      }
+      el.click();
+    };
+
     const clickDeleteAndConfirm = async () => {
       const delBtn = findDepopDeleteButton();
       if (!delBtn) return false;
 
       const beforeUrl = window.location.href;
       const slugNow = extractDepopSlugFromUrl(beforeUrl);
-      const beforeButtons = new Set(
-        Array.from(document.querySelectorAll('button, [role="button"]'))
+      // Only snapshot buttons that were ALREADY VISIBLE before clicking Delete
+      // (pre-mounted hidden modals become visible on click and MUST be detected as new!)
+      const beforeVisibleButtons = new Set(
+        Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => isVisible(el))
       );
 
       // Register background navigation watcher BEFORE clicking delete/confirm in case Depop does a full redirect
@@ -1183,77 +1289,50 @@
         // ignore
       }
 
-      delBtn.scrollIntoView({ block: "center" });
-      await sleep(180);
-      delBtn.click();
+      await robustClick(delBtn);
       await sleep(700);
 
-      // Wait up to 3s for Depop's confirmation modal ("Delete" / "Yes, delete" / "Confirm")
+      // Wait up to 5s for Depop's confirmation modal ("Delete" / "Delete listing" / "Yes, delete" / "Confirm")
       let clickedConfirm = false;
-      for (let tick = 0; tick < 6; tick++) {
-        const dialogRoot =
-          document.querySelector('[role="dialog"], [aria-modal="true"]') || document;
-        const confirmCandidates = Array.from(
-          dialogRoot.querySelectorAll('button, [role="button"]')
-        ).filter((el) => {
-          if (el === delBtn || !isVisible(el) || el.disabled || el.closest("#rcc-companion-hud")) {
-            return false;
-          }
-          const t = (el.textContent || "").replace(/\s+/g, " ").trim();
-          if (!t || /cancel|keep|back|close|no\b/i.test(t)) return false;
-          const inModal = Boolean(el.closest('[role="dialog"], [aria-modal="true"]'));
-          const isNew = !beforeButtons.has(el);
-          if (!inModal && !isNew) return false;
-          return /^(?:yes,?\s*)?delete(?:\s+(?:listing|item|product))?$|^confirm$|^remove$|^yes$/i.test(t);
-        });
-        if (confirmCandidates[0]) {
-          confirmCandidates[0].scrollIntoView({ block: "center" });
-          await sleep(150);
-          confirmCandidates[0].click();
+      for (let tick = 0; tick < 10; tick++) {
+        const confirmBtn = findDepopConfirmButton(delBtn, beforeVisibleButtons);
+        if (confirmBtn) {
+          await robustClick(confirmBtn);
           clickedConfirm = true;
-          await sleep(1400);
+          await sleep(1600);
           break;
         }
         if (window.location.href !== beforeUrl) break;
         await sleep(450);
       }
 
-      // STRICT POST-DELETE VERIFICATION (up to 7s) — NEVER return true without proof!
+      // STRICT POST-DELETE VERIFICATION (up to 7s) — NEVER return true without real proof!
       let verifiedGone = false;
-      for (let w = 0; w < 12; w++) {
+      for (let w = 0; w < 14; w++) {
         const curUrl = window.location.href;
         const nowText = (document.body?.innerText || "").toLowerCase();
         const leftListingUrl =
           curUrl !== beforeUrl && (!slugNow || !curUrl.includes(slugNow));
         const hasDeletedBanner =
-          /listing.*deleted|product.*deleted|item.*deleted|this item has sold|product not found|page not found|\b404\b/i.test(
+          /listing.*deleted|product.*deleted|item.*deleted|product not found|page not found|error\s*404|404\s*(?:not found|error|page)/i.test(
             nowText
-          );
+          ) && !findDepopDeleteButton();
         if (leftListingUrl || hasDeletedBanner) {
           verifiedGone = true;
           break;
         }
 
-        // After 2.5s (or after clicking confirm), directly verify via same-origin fetch(/products/<slug>/)
-        if (slugNow && (w === 5 || w === 10)) {
+        // Only check via same-origin fetch(/products/<slug>/) if we actually clicked confirm,
+        // and ONLY trust HTTP 404/410 (never a 200-OK HTML regex that can match related sold items!)
+        if (clickedConfirm && slugNow && (w === 4 || w === 9 || w === 13)) {
           try {
             const checkRes = await fetch(`https://www.depop.com/products/${slugNow}/`, {
               credentials: "include",
+              cache: "no-store",
             });
             if (checkRes.status === 404 || checkRes.status === 410) {
               verifiedGone = true;
               break;
-            }
-            if (checkRes.ok) {
-              const checkHtml = await checkRes.text();
-              if (
-                /OutOfStock|SoldOut|"status"\s*:\s*"SOLD"|"isSold"\s*:\s*true|product not found/i.test(
-                  checkHtml
-                )
-              ) {
-                verifiedGone = true;
-                break;
-              }
             }
           } catch {
             // keep waiting
@@ -1279,6 +1358,8 @@
       }
       if (!clickedConfirm) {
         console.warn("[RCC Depop] Delete button clicked but confirmation modal was not found/confirmed.");
+      } else {
+        console.warn("[RCC Depop] Confirmation clicked but listing could not be verified deleted.");
       }
       return false;
     };
@@ -1347,20 +1428,42 @@
     const soldClicked = await clickButtonByText([/^mark as sold$/i], helpers);
     if (soldClicked) {
       await sleep(700);
-      await clickButtonByText([/^mark as sold$/i, /^confirm$/i, /^yes$/i], helpers);
-      await sleep(1200);
-      await chrome.runtime.sendMessage({
-        type: "RCC_JOB_STATUS_UPDATE",
-        jobId: job.id,
-        status: "completed",
-        extra: { note: "Marked as sold on Depop" },
-      });
-      showRccHud({
-        title: "Depop Marked As Sold",
-        message: `"${title.slice(0, 48)}" marked sold on Depop.`,
-        tone: "success",
-      });
-      return;
+      await clickButtonByText([/^confirm$/i, /^yes(?:,?\s*mark as sold)?$/i, /^mark as sold$/i], helpers);
+      let verifiedSold = false;
+      for (let w = 0; w < 8; w++) {
+        await sleep(500);
+        const nowText = (document.body?.innerText || "").toLowerCase();
+        const stillHasMarkAsSold = Array.from(
+          document.querySelectorAll('button, [role="button"]')
+        ).some(
+          (el) =>
+            isVisible(el) &&
+            !el.disabled &&
+            !el.closest("#rcc-companion-hud") &&
+            /^mark as sold$/i.test((el.textContent || "").replace(/\s+/g, " ").trim())
+        );
+        if (
+          !stillHasMarkAsSold &&
+          /mark as unsold|this item has sold|item is sold|marked as sold|\bsold\b/i.test(nowText)
+        ) {
+          verifiedSold = true;
+          break;
+        }
+      }
+      if (verifiedSold) {
+        await chrome.runtime.sendMessage({
+          type: "RCC_JOB_STATUS_UPDATE",
+          jobId: job.id,
+          status: "completed",
+          extra: { note: "Marked as sold on Depop" },
+        });
+        showRccHud({
+          title: "Depop Marked As Sold",
+          message: `"${title.slice(0, 48)}" marked sold on Depop.`,
+          tone: "success",
+        });
+        return;
+      }
     }
 
     const pauseMsg =
@@ -2225,7 +2328,7 @@
           },
           secondaryLabel: "Copy Depop Debug",
           onSecondaryAction: async () => {
-            const txt = `Depop v1.1.79 Debug:\n${debugLog.join("\n")}${
+            const txt = `Depop v1.1.80 Debug:\n${debugLog.join("\n")}${
               validationError ? `\nValidation: ${validationError}` : ""
             }`;
             try {
