@@ -81,7 +81,7 @@ export async function GET(request: Request) {
       supabase
         .from("sales_orders")
         .select(
-          "id, item_id, marketplace, external_order_id, gross_sale_price, fulfillment_status, sold_at, created_at"
+          "id, item_id, marketplace, external_order_id, gross_sale_price, fulfillment_status, sold_at"
         )
         .in("item_id", ids)
         .order("sold_at", { ascending: false }),
