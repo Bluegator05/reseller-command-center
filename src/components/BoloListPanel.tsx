@@ -44,7 +44,7 @@ interface ScoredBoloItem {
   roiPct: number | null;
   marginPct: number;
   daysToSell: number | null;
-  shipEaseLabel: "Easy" | "Light" | "Medium" | "Heavy";
+  shipEaseLabel: "Local Pickup" | "Easy" | "Light" | "Medium" | "Heavy" | "Buyer Paid";
   shipScore: number;
   profitScore: number;
   roiScore: number;
@@ -325,9 +325,18 @@ export function BoloListPanel({
         typeof order.weight_oz === "number" && order.weight_oz > 0
           ? order.weight_oz
           : null;
-      let shipScore = 12;
-      let shipEaseLabel: "Easy" | "Light" | "Medium" | "Heavy" = "Light";
-      if (oz !== null) {
+      let shipScore = 11;
+      let shipEaseLabel:
+        | "Local Pickup"
+        | "Easy"
+        | "Light"
+        | "Medium"
+        | "Heavy"
+        | "Buyer Paid" = "Buyer Paid";
+      if (order.marketplace === "facebook" && shipping === 0) {
+        shipScore = 15;
+        shipEaseLabel = "Local Pickup";
+      } else if (oz !== null) {
         if (oz <= 16) {
           shipScore = 15;
           shipEaseLabel = "Easy";
@@ -341,18 +350,24 @@ export function BoloListPanel({
           shipScore = 4;
           shipEaseLabel = "Heavy";
         }
-      } else if (shipping <= 7) {
-        shipScore = 15;
-        shipEaseLabel = "Easy";
-      } else if (shipping <= 11) {
-        shipScore = 12;
-        shipEaseLabel = "Light";
-      } else if (shipping <= 16) {
-        shipScore = 8;
-        shipEaseLabel = "Medium";
+      } else if (shipping > 0) {
+        if (shipping <= 7) {
+          shipScore = 15;
+          shipEaseLabel = "Easy";
+        } else if (shipping <= 11) {
+          shipScore = 12;
+          shipEaseLabel = "Light";
+        } else if (shipping <= 16) {
+          shipScore = 8;
+          shipEaseLabel = "Medium";
+        } else {
+          shipScore = 4;
+          shipEaseLabel = "Heavy";
+        }
       } else {
-        shipScore = 4;
-        shipEaseLabel = "Heavy";
+        // Non-FB order with $0 seller shipping (buyer-paid label) and no recorded weight
+        shipScore = 11;
+        shipEaseLabel = "Buyer Paid";
       }
 
       const sig = normalizeTitleSignature(order.title || "");
@@ -1045,8 +1060,11 @@ export function BoloListPanel({
                             COGS {item.costBasis > 0 ? fmtMoney(item.costBasis) : "—"}
                           </span>
                           <span>
-                            Ship {fmtMoney(item.shipping)} ({item.shipEaseLabel}
-                            {item.order.weight_oz ? ` · ${item.order.weight_oz}oz` : ""})
+                            {item.shipEaseLabel === "Local Pickup"
+                              ? "Local Pickup (No Shipping)"
+                              : `Ship ${fmtMoney(item.shipping)} (${item.shipEaseLabel}${
+                                  item.order.weight_oz ? ` · ${item.order.weight_oz}oz` : ""
+                                })`}
                           </span>
                           {item.order.source_location && (
                             <span className="text-[#0F766E] font-medium">
