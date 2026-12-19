@@ -394,6 +394,8 @@ export interface SalesOrderRecord {
   item_id: string;
   sku: string;
   title: string;
+  brand?: string | null;
+  category_hint?: string | null;
   image_url?: string | null;
   marketplace: MarketplaceType;
   external_order_id: string | null;

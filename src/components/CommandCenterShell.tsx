@@ -22,12 +22,14 @@ import {
   Send,
   Smartphone,
   Sparkles,
+  Trophy,
   Wand2,
   X,
 } from "lucide-react";
 import { AmazonSourcingPanel } from "./AmazonSourcingPanel";
 import { AnalyticsTaxPanel } from "./AnalyticsTaxPanel";
 import { BinAuditPanel } from "./BinAuditPanel";
+import { BoloListPanel } from "./BoloListPanel";
 import { BuildRoadmapPanel } from "./BuildRoadmapPanel";
 import { BulkBuysPanel } from "./BulkBuysPanel";
 import { ChannelStatusStrip } from "./ChannelStatusStrip";
@@ -83,6 +85,7 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
     | "listing"
     | "offers"
     | "sourcing"
+    | "bolo"
     | "amazon_sourcing"
     | "bins"
     | "bulk_buys"
@@ -1163,6 +1166,20 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
           </button>
 
           <button
+            id="tab-bolo-list"
+            type="button"
+            onClick={() => setActiveTab("bolo")}
+            className={`w-full py-2 px-1 rounded-xl flex flex-col items-center gap-1 text-[10px] font-semibold transition cursor-pointer ${
+              activeTab === "bolo"
+                ? "bg-[#ECFDF5] text-[#0F766E]"
+                : "text-[#5C606B] hover:bg-[#F2F6F4] hover:text-[#14151A]"
+            }`}
+          >
+            <Trophy className="w-4 h-4" />
+            <span>BOLO List</span>
+          </button>
+
+          <button
             id="tab-amazon-sourcing"
             type="button"
             onClick={() => setActiveTab("amazon_sourcing")}
@@ -1491,6 +1508,11 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
                   : "Listed live in Active Inventory."
               );
             }}
+          />
+        ) : activeTab === "bolo" ? (
+          <BoloListPanel
+            salesOrders={data.salesOrders}
+            onSelectOrder={(order) => setSelectedOrderIdForDetail(order.id)}
           />
         ) : activeTab === "amazon_sourcing" ? (
           <AmazonSourcingPanel

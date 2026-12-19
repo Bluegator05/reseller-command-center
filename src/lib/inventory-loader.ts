@@ -123,7 +123,7 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
             const { data: page, error } = await supabase
               .from("sales_orders")
               .select(
-                "*, inventory_items(sku, title, image_urls, cogs, prep_cost, source_location, source_type, acquired_at, bin_location, weight_oz, length_in, width_in, height_in, item_specifics, created_at)"
+                "*, inventory_items(sku, title, brand, category_hint, image_urls, cogs, prep_cost, source_location, source_type, acquired_at, bin_location, weight_oz, length_in, width_in, height_in, item_specifics, created_at)"
               )
               .order("sold_at", { ascending: false })
               .range(from, from + pageSize - 1);
@@ -407,6 +407,8 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
             | {
                 sku?: string;
                 title?: string;
+                brand?: string | null;
+                category_hint?: string | null;
                 image_urls?: string[] | null;
                 cogs?: number;
                 prep_cost?: number;
@@ -424,6 +426,8 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
             | Array<{
                 sku?: string;
                 title?: string;
+                brand?: string | null;
+                category_hint?: string | null;
                 image_urls?: string[] | null;
                 cogs?: number;
                 prep_cost?: number;
@@ -529,11 +533,19 @@ export async function loadCommandCenterData(): Promise<CommandCenterPayload> {
           ? Math.floor(Number(savedQtyRaw))
           : 1;
 
+        const resolvedBrandRaw =
+          (typeof inv?.brand === "string" && inv.brand.trim()) ||
+          (typeof sp.Brand === "string" && sp.Brand.trim()) ||
+          (typeof sp.brand === "string" && sp.brand.trim()) ||
+          null;
+
         return {
           id: rec.id,
           item_id: rec.item_id,
           sku: inv?.sku || rec.item_id.slice(0, 8),
           title: inv?.title || "Sold Item",
+          brand: resolvedBrandRaw,
+          category_hint: inv?.category_hint || null,
           image_url: firstImage,
           marketplace: rec.marketplace,
           external_order_id: rec.external_order_id,
