@@ -2893,27 +2893,44 @@
           }
 
           // =========================================================================
-          // PATH A2: MERCARI ACTIVE LISTINGS PAGE (/mypage/listings/active/)
+          // PATH A2: MERCARI ACTIVE & INACTIVE LISTINGS (/mypage/listings/active|inactive)
           // =========================================================================
-          if (/\/mypage\/listings\/active/i.test(window.location.pathname)) {
+          const isMercariActivePage = /\/mypage\/listings\/active/i.test(window.location.pathname);
+          const isMercariInactivePage = /\/mypage\/listings\/inactive/i.test(window.location.pathname);
+
+          if (isMercariActivePage || isMercariInactivePage) {
+            const folderLabel = isMercariInactivePage ? "Inactive" : "Active";
             showRccHud({
-              title: `${isAutoPilot ? "Auto-Pilot · " : ""}Searching Mercari Active (${payload.sku || "SKU"})`,
-              message: `Looking for "${(targetTitles[0] || payload.sku || "item").slice(0, 48)}" in Active Listings...`,
+              title: `${isAutoPilot ? "Auto-Pilot · " : ""}Searching Mercari ${folderLabel} (${payload.sku || "SKU"})`,
+              message: isMercariInactivePage
+                ? `Verifying "${(targetTitles[0] || payload.sku || "item").slice(0, 46)}" is in Inactive folder...`
+                : `Looking for "${(targetTitles[0] || payload.sku || "item").slice(0, 48)}" in Active Listings...`,
               tone: "info",
             });
 
-            // Wait up to 7s for Mercari's React Active Listings table/cards to hydrate
+            // Wait up to 7s for Mercari's React Listings table/cards to hydrate
             const actWaitStart = Date.now();
             while (Date.now() - actWaitStart < 7000) {
               const hasItemLinks =
                 document.querySelectorAll('a[href*="/us/item/m"], a[href*="/sell/edit/m"]').length > 0;
               const txt = (document.body?.innerText || "").toLowerCase();
-              if (hasItemLinks || txt.includes("no active listings") || txt.includes("0 listings")) {
+              if (
+                hasItemLinks ||
+                txt.includes("no active listings") ||
+                txt.includes("no inactive listings") ||
+                txt.includes("0 listings")
+              ) {
                 break;
               }
               await sleep(350);
             }
             await sleep(500);
+
+            const targetExtId =
+              String(payload.externalListingId || "")
+                .trim()
+                .match(/(m\d{9,13})/i)?.[1]
+                ?.toLowerCase() || null;
 
             const collectActiveMatches = () => {
               const links = Array.from(
@@ -2925,6 +2942,10 @@
                 const idMatch = href.match(/(?:\/us\/item\/|\/sell\/edit\/)(m\d{9,13})/i);
                 if (!idMatch) continue;
                 const itemId = idMatch[1];
+                // Exact externalListingId match is 100% certain!
+                if (targetExtId && itemId.toLowerCase() === targetExtId) {
+                  return { itemId, title: targetTitles[0] || itemId, score: 1.0 };
+                }
                 const card =
                   link.closest('li, article, tr, [role="row"], [data-testid*="Listing" i], [data-testid*="Item" i]') ||
                   link.parentElement;
@@ -2937,7 +2958,7 @@
                     (s) =>
                       s.length >= 4 &&
                       !/^\$[\d,.]+$/.test(s) &&
-                      !/^(edit|promote|offer|deactivate|delete|active|listed|views?|likes?|\d+)$/i.test(s)
+                      !/^(edit|promote|offer|deactivate|activate|relist|delete|active|inactive|listed|views?|likes?|\d+)$/i.test(s)
                   );
                 const candTitle = (
                   (linkTxt.length >= 6 && !/^(edit|view)$/i.test(linkTxt) ? linkTxt : "") ||
@@ -3022,7 +3043,7 @@
               }
             }
 
-            // Scroll / Load More fallback across Active Listings
+            // Scroll / Load More fallback across listings
             if (!matchedActive) {
               for (let step = 0; step < 8 && !matchedActive; step++) {
                 window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
@@ -3037,6 +3058,36 @@
               }
             }
 
+            if (isMercariInactivePage) {
+              if (matchedActive?.itemId) {
+                // 100% positive proof: item is sitting in Mercari's Inactive folder!
+                await chrome.runtime.sendMessage({
+                  type: "RCC_JOB_STATUS_UPDATE",
+                  jobId: job.id,
+                  status: "completed",
+                  extra: { marketplace: "mercari" },
+                });
+                showRccHud({
+                  title: `Mercari Verified Inactive (${payload.sku || "SKU"})`,
+                  message: `Confirmed "${(targetTitles[0] || matchedActive.title || "item").slice(0, 44)}" is in Mercari's Inactive folder — marked delisted!`,
+                  tone: "success",
+                });
+                if (isAutoPilot) {
+                  await sleep(1500);
+                  chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" });
+                }
+                sendResponse({ ok: true, delisted: true });
+                return;
+              }
+
+              await failMercariManualConfirm(
+                `Could not find "${(targetTitles[0] || payload.sku || "item").slice(0, 50)}" in Mercari Active or Inactive Listings.`,
+                "Confirm this item is already deleted from Mercari Active Listings, then tap Mark Delisted below."
+              );
+              return;
+            }
+
+            // On Active Listings: if found, open /sell/edit/<itemId>/ to deactivate it!
             if (matchedActive?.itemId) {
               await chrome.runtime.sendMessage({
                 type: "RCC_REDIRECT_DELIST_TAB",
@@ -3056,6 +3107,18 @@
               return;
             }
 
+            // Not found in Active Listings — check Mercari's Inactive folder to positively verify it's already delisted!
+            if (!job._checkedInactive && Number(job._redirectAttempt || 0) < 10) {
+              await chrome.runtime.sendMessage({
+                type: "RCC_REDIRECT_DELIST_TAB",
+                url: "https://www.mercari.com/mypage/listings/inactive/",
+                job: { ...job, _checkedActive: true, _checkedInactive: true },
+                autoPilot: isAutoPilot,
+              });
+              sendResponse({ ok: true, redirected: true });
+              return;
+            }
+
             await failMercariManualConfirm(
               `Could not find "${(targetTitles[0] || payload.sku || "item").slice(0, 50)}" in Mercari Active Listings.`,
               "Confirm this item is already deleted from Mercari Active Listings, then tap Mark Delisted below."
@@ -3068,7 +3131,11 @@
           // =========================================================================
           const findActivateBtn = () =>
             Array.from(document.querySelectorAll('button, [role="button"]')).find(
-              (b) => isVisibleEl(b) && /^activate$/i.test((b.textContent || "").trim())
+              (b) =>
+                isVisibleEl(b) &&
+                /^(?:activate|reactivate|relist)(?:\s+listing|\s+item)?$/i.test(
+                  (b.textContent || "").replace(/\s+/g, " ").trim()
+                )
             );
           const findDeactivateBtn = () =>
             document.querySelector('button[data-testid="DeactivateButton"]') ||
@@ -3921,7 +3988,7 @@
             },
             secondaryLabel: "Copy Mercari Debug Info",
             onSecondaryAction: async () => {
-              const txt = `Mercari v1.1.80 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
+              const txt = `Mercari v1.1.81 Shipping Fix Debug:\n${debugLog.join("\n")}\nReason: ${pauseReason}`;
               try {
                 await navigator.clipboard.writeText(txt);
                 const btn = document.getElementById("rcc-hud-secondary");
