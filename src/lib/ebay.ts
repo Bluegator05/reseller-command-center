@@ -928,11 +928,17 @@ export async function fetchActiveEbayOffersWithMeta(
     console.warn("[ebay] Trading API GetMyeBaySelling warning:", tradingError.message);
   }
 
-  // 2. Modernized REST pull / enrichment: Sell Inventory API (paginated + parallelized)
+  // 2. Modernized REST enrichment / fallback: Sell Inventory API
+  //    When Trading API succeeded, GetMyeBaySelling ALREADY returned 100% of active eBay listings
+  //    (both Seller Hub & REST-published listings). Enrich them directly from the fast paginated
+  //    /inventory_item response in-memory — NEVER make N+1 /offer?sku=... calls per historical SKU,
+  //    which blows past Vercel's 60s timeout as total historical inventory_items grows!
   try {
     const allInventoryItems: EbayInventoryItemRecord[] = [];
     const pageLimit = 100;
+    const invStartMs = Date.now();
     for (let offset = 0; offset < limit; offset += pageLimit) {
+      if (Date.now() - invStartMs > 12_000) break;
       const invRes = await ebayRequest<{
         inventoryItems?: EbayInventoryItemRecord[];
         total?: number;
@@ -945,67 +951,71 @@ export async function fetchActiveEbayOffersWithMeta(
       }
     }
 
-    const offerBatchSize = 6;
-    for (let i = 0; i < allInventoryItems.length; i += offerBatchSize) {
-      const chunk = allInventoryItems.slice(i, i + offerBatchSize);
-      await Promise.all(
-        chunk.map(async (inv) => {
-          try {
-            const offerRes = await ebayRequest<{ offers?: EbayOfferRecord[] }>(
-              `/sell/inventory/v1/offer?sku=${encodeURIComponent(inv.sku)}`
-            );
+    if (tradingSucceeded && bySku.size > 0) {
+      // Fast O(N) in-memory enrichment — ZERO /offer?sku= HTTP calls!
+      for (const inv of allInventoryItems) {
+        const existing = bySku.get(inv.sku);
+        if (!existing) continue;
+        const descriptionHtml = inv.product?.description || "";
+        const weightVal = inv.packageWeightAndSize?.weight?.value ?? null;
+        const weightUnit = inv.packageWeightAndSize?.weight?.unit;
+        const weightOz =
+          weightVal !== null
+            ? weightUnit === "POUND"
+              ? roundCurrency(weightVal * 16)
+              : weightVal
+            : null;
+        if (descriptionHtml && !existing.descriptionHtml) {
+          existing.descriptionHtml = descriptionHtml;
+          existing.descriptionPlain = stripHtmlTags(descriptionHtml);
+        }
+        if (inv.product?.brand && !existing.brand) existing.brand = inv.product.brand;
+        if (weightOz !== null && existing.weightOz === null) existing.weightOz = weightOz;
+        if (inv.product?.aspects && Object.keys(existing.itemSpecifics).length === 0) {
+          existing.itemSpecifics = inv.product.aspects;
+        }
+        if (existing.imageUrls.length === 0 && inv.product?.imageUrls?.length) {
+          existing.imageUrls = inv.product.imageUrls;
+        }
+      }
+    } else {
+      // Trading API failed — fallback to per-SKU offer lookup with higher concurrency & time budget
+      const offerBatchSize = 12;
+      const offerStartMs = Date.now();
+      for (let i = 0; i < allInventoryItems.length; i += offerBatchSize) {
+        if (Date.now() - offerStartMs > 30_000) break;
+        const chunk = allInventoryItems.slice(i, i + offerBatchSize);
+        await Promise.all(
+          chunk.map(async (inv) => {
+            try {
+              const offerRes = await ebayRequest<{ offers?: EbayOfferRecord[] }>(
+                `/sell/inventory/v1/offer?sku=${encodeURIComponent(inv.sku)}`
+              );
 
-            const publishedOffers = (offerRes.offers ?? []).filter(
-              (o) =>
-                (o.status === "PUBLISHED" || o.listing?.listingStatus === "ACTIVE") &&
-                (typeof o.availableQuantity !== "number" || o.availableQuantity > 0)
-            );
+              const publishedOffers = (offerRes.offers ?? []).filter(
+                (o) =>
+                  (o.status === "PUBLISHED" || o.listing?.listingStatus === "ACTIVE") &&
+                  (typeof o.availableQuantity !== "number" || o.availableQuantity > 0)
+              );
 
-            for (const offer of publishedOffers) {
-              const listingId = offer.listing?.listingId || null;
-              const priceVal = Number(offer.pricingSummary?.price?.value || 0);
-              const descriptionHtml =
-                offer.listingDescription || inv.product?.description || "";
-              const weightVal = inv.packageWeightAndSize?.weight?.value ?? null;
-              const weightUnit = inv.packageWeightAndSize?.weight?.unit;
-              const weightOz =
-                weightVal !== null
-                  ? weightUnit === "POUND"
-                    ? roundCurrency(weightVal * 16)
-                    : weightVal
-                  : null;
-              const offerQty =
-                typeof offer.availableQuantity === "number" && offer.availableQuantity >= 1
-                  ? Math.floor(offer.availableQuantity)
-                  : 1;
+              for (const offer of publishedOffers) {
+                const listingId = offer.listing?.listingId || null;
+                const priceVal = Number(offer.pricingSummary?.price?.value || 0);
+                const descriptionHtml =
+                  offer.listingDescription || inv.product?.description || "";
+                const weightVal = inv.packageWeightAndSize?.weight?.value ?? null;
+                const weightUnit = inv.packageWeightAndSize?.weight?.unit;
+                const weightOz =
+                  weightVal !== null
+                    ? weightUnit === "POUND"
+                      ? roundCurrency(weightVal * 16)
+                      : weightVal
+                    : null;
+                const offerQty =
+                  typeof offer.availableQuantity === "number" && offer.availableQuantity >= 1
+                    ? Math.floor(offer.availableQuantity)
+                    : 1;
 
-              const existing =
-                (listingId && byListingId.get(listingId)) || bySku.get(inv.sku);
-
-              if (existing) {
-                // Enrich listing with Sell Inventory REST specifics/weight/description
-                existing.externalOfferId = offer.offerId;
-                if (descriptionHtml) {
-                  existing.descriptionHtml = descriptionHtml;
-                  existing.descriptionPlain = stripHtmlTags(descriptionHtml);
-                }
-                if (inv.product?.brand) existing.brand = inv.product.brand;
-                if (weightOz !== null) existing.weightOz = weightOz;
-                if (inv.product?.aspects) existing.itemSpecifics = inv.product.aspects;
-                const invSoldQty = Math.max(0, Math.floor(Number(offer.listing?.soldQuantity || 0)));
-                if (offerQty > 1) existing.quantityAvailable = offerQty;
-                existing.quantitySold = Math.max(existing.quantitySold ?? 0, invSoldQty);
-                existing.quantityTotal = Math.max(
-                  existing.quantityTotal ?? 1,
-                  existing.quantityAvailable + (existing.quantitySold ?? 0)
-                );
-                if (
-                  existing.imageUrls.length === 0 &&
-                  inv.product?.imageUrls?.length
-                ) {
-                  existing.imageUrls = inv.product.imageUrls;
-                }
-              } else {
                 const invSoldQty = Math.max(0, Math.floor(Number(offer.listing?.soldQuantity || 0)));
                 const hasRealOfferStartDate = Boolean(
                   offer.listingStartDate &&
@@ -1043,12 +1053,12 @@ export async function fetchActiveEbayOffersWithMeta(
                 }
                 bySku.set(record.sku, record);
               }
+            } catch {
+              // skip individual offer lookup failures
             }
-          } catch {
-            // skip individual offer lookup failures
-          }
-        })
-      );
+          })
+        );
+      }
     }
   } catch (invErr) {
     // If both Trading API and Inventory API failed, surface the error
