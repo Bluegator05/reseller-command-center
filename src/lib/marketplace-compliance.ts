@@ -189,22 +189,42 @@ export function sanitizeMarketplaceCopy(params: {
     }
   }
 
-  // Strip external URLs, emails, and phone numbers (strictly banned on Poshmark/Mercari/FB)
+  // Strip external URLs, emails, phone numbers, and off-platform payment apps (strictly banned by Poshmark Off-Site Transactions Policy)
   const urlRe = /\b(?:https?:\/\/|www\.)[^\s]+/gi;
   const emailRe = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
   const phoneRe = /\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b/g;
+  const offSitePayRe = /\b(paypal|venmo|zelle|cash\s?app|whatsapp|text me at|dm me on instagram|off[- ]?app)\b/gi;
 
+  if (urlRe.test(title)) {
+    title = title.replace(urlRe, "").replace(/\s{2,}/g, " ").trim();
+    adjustments.push("Removed external URL from title (off-platform links prohibited)");
+  }
+  urlRe.lastIndex = 0;
   if (urlRe.test(description)) {
     description = description.replace(urlRe, "[link removed]");
     adjustments.push("Removed external URL (off-platform links prohibited)");
   }
+  if (emailRe.test(title)) {
+    title = title.replace(emailRe, "").replace(/\s{2,}/g, " ").trim();
+    adjustments.push("Removed email from title (off-platform contact prohibited)");
+  }
+  emailRe.lastIndex = 0;
   if (emailRe.test(description)) {
     description = description.replace(emailRe, "[contact removed]");
     adjustments.push("Removed email address (off-platform contact prohibited)");
   }
+  if (phoneRe.test(title)) {
+    title = title.replace(phoneRe, "").replace(/\s{2,}/g, " ").trim();
+    adjustments.push("Removed phone number from title (off-platform contact prohibited)");
+  }
+  phoneRe.lastIndex = 0;
   if (phoneRe.test(description)) {
     description = description.replace(phoneRe, "[contact removed]");
     adjustments.push("Removed phone number (off-platform contact prohibited)");
+  }
+  if (offSitePayRe.test(description)) {
+    description = description.replace(offSitePayRe, "[removed]");
+    adjustments.push("Removed off-platform payment/contact reference (Poshmark Off-Site Transactions Policy)");
   }
 
   // Enforce marketplace character caps

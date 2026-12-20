@@ -601,13 +601,34 @@ export async function POST(request: Request) {
     });
 
     if (action === "create" && useLive && supabase) {
+      const specsObj =
+        item.item_specifics && typeof item.item_specifics === "object"
+          ? (item.item_specifics as Record<string, unknown>)
+          : {};
+      const qtyAvail = Number(specsObj.quantity_available);
+      const isMultiQty = Number.isFinite(qtyAvail) && qtyAvail > 1;
+
+      if (item.status === "sold" && !isMultiQty) {
+        if (targetIds.length === 1) {
+          return NextResponse.json(
+            {
+              error: `Item "${item.sku}" is already marked SOLD — blocked to prevent a duplicate/out-of-stock listing and cancellation penalty.`,
+              alreadyListed: true,
+            },
+            { status: 409, headers: CORS_HEADERS }
+          );
+        }
+        skippedAlreadyListed += 1;
+        continue;
+      }
+
       const [existingListingRes, existingJobRes] = await Promise.all([
         supabase
           .from("marketplace_listings")
           .select("id, external_url, status")
           .eq("item_id", item.id)
           .eq("marketplace", marketplace)
-          .eq("status", "active")
+          .in("status", isMultiQty ? ["active"] : ["active", "sold"])
           .maybeSingle(),
         supabase
           .from("channel_jobs")
@@ -620,10 +641,13 @@ export async function POST(request: Request) {
       ]);
 
       if (existingListingRes.data) {
+        const wasSold = existingListingRes.data.status === "sold";
         if (targetIds.length === 1) {
           return NextResponse.json(
             {
-              error: `Already listed on ${marketplace.toUpperCase()} — unlink it first if you intend to relist.`,
+              error: wasSold
+                ? `Already sold on ${marketplace.toUpperCase()} — blocked to prevent reposting a sold item.`
+                : `Already listed on ${marketplace.toUpperCase()} — unlink it first if you intend to relist.`,
               alreadyListed: true,
             },
             { status: 409, headers: CORS_HEADERS }
