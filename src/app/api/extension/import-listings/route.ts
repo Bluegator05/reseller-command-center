@@ -890,10 +890,11 @@ export async function POST(request: Request) {
 
   if (unclaimedScanned.length > 0 || prepared.length >= 5) {
     const oneYearAgoIso = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString();
+    // Check ALL-TIME (365d) sold items across ALL marketplaces (including same-channel!)
+    // so an accidentally re-posted duplicate on the same marketplace is also caught & delisted.
     const { data: recentSoldOrders } = await supabase
       .from("sales_orders")
       .select("item_id, marketplace, external_order_id, inventory_items(id, sku, title, brand, status, item_specifics)")
-      .neq("marketplace", marketplace)
       .gte("sold_at", oneYearAgoIso)
       .not("fulfillment_status", "in", "(unpaid,returned)")
       .order("sold_at", { ascending: false })
