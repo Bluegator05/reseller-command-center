@@ -35,6 +35,33 @@ function extractCanonicalPhotoKey(url: string | null | undefined): string {
   return raw.split("?")[0].toLowerCase();
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
 /**
  * POST /api/ebay/sync
  * Pulls ALL active eBay listings (up to 2,000 via paginated Trading API + Sell
@@ -68,7 +95,7 @@ export async function POST() {
   try {
     const [{ offers, tradingSucceeded }, promotedRates] = await Promise.all([
       fetchActiveEbayOffersWithMeta(2000),
-      fetchActivePromotedRates(),
+      withTimeout(fetchActivePromotedRates(), 10_000, new Map<string, number>()),
     ]);
     const syncedAt = new Date().toISOString();
 
@@ -78,6 +105,7 @@ export async function POST() {
     type ExistingItemMeta = {
       id: string;
       sku: string;
+      title: string;
       status: string;
       imageUrls: string[];
       itemSpecifics: Record<string, unknown>;
@@ -95,7 +123,12 @@ export async function POST() {
       )
     );
     // Fetch real 30-day Views & Impressions from eBay Sell Analytics in parallel with DB lookups
-    const trafficStatsPromise = fetchEbayListingTrafficStats(allExtIds, 30);
+    // Guarded with a 12s timeout so slow eBay Analytics API never triggers a 60s Vercel timeout!
+    const trafficStatsPromise = withTimeout(
+      fetchEbayListingTrafficStats(allExtIds, 30),
+      12_000,
+      { status: "error" as const, stats: new Map() }
+    );
     for (const extChunk of chunkArray(allExtIds, 200)) {
       const { data: extRows, error: extErr } = await supabase!
         .from("marketplace_listings")
@@ -120,18 +153,21 @@ export async function POST() {
     const registerExisting = (row: {
       id: unknown;
       sku: unknown;
+      title?: unknown;
       status?: unknown;
       image_urls?: unknown;
       item_specifics?: unknown;
     }) => {
       const id = String(row.id);
       const sku = String(row.sku || "");
+      const title = String(row.title || "");
       const imgs = Array.isArray(row.image_urls)
         ? row.image_urls.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
         : [];
       const meta: ExistingItemMeta = {
         id,
         sku,
+        title,
         status: String(row.status || "active"),
         imageUrls: imgs,
         itemSpecifics:
@@ -149,7 +185,7 @@ export async function POST() {
     for (const idChunk of chunkArray(matchedIdsByExt, 200)) {
       const { data: existingRows, error: lookupError } = await supabase!
         .from("inventory_items")
-        .select("id, sku, status, image_urls, item_specifics")
+        .select("id, sku, title, status, image_urls, item_specifics")
         .in("id", idChunk);
       if (lookupError) throw lookupError;
       for (const row of existingRows ?? []) {
@@ -171,7 +207,7 @@ export async function POST() {
     for (const skuChunk of chunkArray(skuCandidates, 200)) {
       const { data: existingRows, error: lookupError } = await supabase!
         .from("inventory_items")
-        .select("id, sku, status, image_urls, item_specifics")
+        .select("id, sku, title, status, image_urls, item_specifics")
         .in("sku", skuChunk);
       if (lookupError) throw lookupError;
       for (const row of existingRows ?? []) {
@@ -185,6 +221,8 @@ export async function POST() {
     const existingOffers: Array<{
       id: string;
       existingSku: string;
+      existingTitle: string;
+      existingStatus: string;
       existingImageUrls: string[];
       existingSpecs: Record<string, unknown>;
       offer: NormalizedEbayOffer;
@@ -205,6 +243,8 @@ export async function POST() {
         existingOffers.push({
           id: existing.id,
           existingSku: existing.sku,
+          existingTitle: existing.title,
+          existingStatus: existing.status,
           existingImageUrls: existing.imageUrls,
           existingSpecs: existing.itemSpecifics,
           offer,
@@ -283,20 +323,24 @@ export async function POST() {
       }
     }
 
-    // 3. Update existing items in parallel chunks of 20 (preserving user COGS/bins/notes/floor/audit flags & syncing Seller Hub SKU renames)
+    // 3. Update ONLY changed existing items in parallel chunks of 40 (skipping unchanged rows saves ~90% of DB writes & prevents 60s timeouts!)
     let photoDriftRefreshes = 0;
-    const MAX_PHOTO_DRIFT_REFRESHES = 20;
+    const MAX_PHOTO_DRIFT_REFRESHES = 5;
 
-    for (const batch of chunkArray(existingOffers, 20)) {
+    for (const batch of chunkArray(existingOffers, 40)) {
       await Promise.all(
-        batch.map(async ({ id, existingSku, existingImageUrls, existingSpecs, offer }) => {
-          const patch: Record<string, unknown> = {
-            title: offer.title,
-            condition: offer.condition,
-            category_hint: offer.categoryHint,
-            status: "active",
-            updated_at: syncedAt,
-          };
+        batch.map(async ({ id, existingSku, existingTitle, existingStatus, existingImageUrls, existingSpecs, offer }) => {
+          const patch: Record<string, unknown> = {};
+          let changed = false;
+
+          if (existingTitle !== offer.title) {
+            patch.title = offer.title;
+            changed = true;
+          }
+          if (existingStatus !== "active") {
+            patch.status = "active";
+            changed = true;
+          }
 
           // Sync Seller Hub SKU renames cleanly without crashing on unique constraint,
           // while preserving Command Center local SKU overrides (e.g. Shelf Bin tags on REST-locked eBay listings).
@@ -317,6 +361,7 @@ export async function POST() {
             const occupant = skuToExisting.get(offer.sku);
             if (!occupant) {
               patch.sku = offer.sku;
+              changed = true;
             } else if (occupant.id !== id && !claimedItemIds.has(occupant.id)) {
               // Move non-live ghost/archived occupant's SKU aside so the live listing claims the clean SKU
               const retiredSku = `${occupant.sku.slice(0, 38)}-OLD-${occupant.id.slice(0, 5)}`;
@@ -326,6 +371,7 @@ export async function POST() {
                 .eq("id", occupant.id);
               if (!retireErr) {
                 patch.sku = offer.sku;
+                changed = true;
               }
             }
           }
@@ -359,30 +405,27 @@ export async function POST() {
               photoDriftRefreshes < MAX_PHOTO_DRIFT_REFRESHES
             ) {
               photoDriftRefreshes += 1;
-              try {
-                const details = await fetchEbayItemDetails(offer.externalListingId);
-                if (details && details.imageUrls.length > 0) {
-                  freshImages = details.imageUrls;
-                }
-              } catch {
-                // fallback to offer.imageUrls
+              const details = await withTimeout(
+                fetchEbayItemDetails(offer.externalListingId),
+                4_000,
+                null
+              );
+              if (details && details.imageUrls.length > 0) {
+                freshImages = details.imageUrls;
               }
             }
             if (freshImages.length > 0) {
               patch.image_urls = freshImages;
               clearPhotoRankOrder = true;
+              changed = true;
             }
           } else if (
-            offer.imageUrls.length >= existingImageCount &&
+            offer.imageUrls.length > existingImageCount &&
             offer.imageUrls.length > 0
           ) {
             patch.image_urls = offer.imageUrls;
+            changed = true;
           }
-
-          if (offer.descriptionHtml) patch.description_html = offer.descriptionHtml;
-          if (offer.descriptionPlain) patch.description_plain = offer.descriptionPlain;
-          if (offer.brand) patch.brand = offer.brand;
-          if (offer.weightOz !== null) patch.weight_oz = offer.weightOz;
 
           const qtyStr = String(Math.max(1, offer.quantityAvailable || 1));
           const qtyTotalStr = String(
@@ -408,7 +451,18 @@ export async function POST() {
               delete nextSpecs.photo_rank_order;
             }
             patch.item_specifics = nextSpecs;
+            changed = true;
           }
+
+          if (!changed) return;
+
+          patch.condition = offer.condition;
+          patch.category_hint = offer.categoryHint;
+          patch.updated_at = syncedAt;
+          if (offer.descriptionHtml) patch.description_html = offer.descriptionHtml;
+          if (offer.descriptionPlain) patch.description_plain = offer.descriptionPlain;
+          if (offer.brand) patch.brand = offer.brand;
+          if (offer.weightOz !== null) patch.weight_oz = offer.weightOz;
 
           const { error: updErr } = await supabase!
             .from("inventory_items")
