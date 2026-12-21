@@ -744,14 +744,40 @@ export function ListingStudioPanel({
     if (list.length === 0) return;
     setErrorBanner(null);
 
+    // CRITICAL for macOS Chrome drag-and-drop (Finder / Apple Photos):
+    // Kick off ALL file.arrayBuffer() reads IMMEDIATELY in parallel BEFORE any Image/canvas/HEIC await,
+    // because macOS/Chrome can invalidate DataTransfer temp file handles after the first async tick!
+    const snapshotted = await Promise.all(
+      list.map(async (file) => {
+        try {
+          const buf = await file.arrayBuffer();
+          const memFile = new File([buf], file.name || "photo.jpg", {
+            type: file.type || "",
+          });
+          return { ok: true as const, file: memFile, name: file.name || "photo.jpg" };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { ok: false as const, name: file.name || "photo", error: msg };
+        }
+      })
+    );
+
     const added: StudioPhoto[] = [];
     let skippedCount = 0;
-    for (const file of list) {
+    let firstSkipDetail = "";
+
+    for (const entry of snapshotted) {
+      if (!entry.ok) {
+        skippedCount += 1;
+        if (!firstSkipDetail) firstSkipDetail = `${entry.name}: ${entry.error}`;
+        console.warn("Skipping unreadable dropped file:", entry.name, entry.error);
+        continue;
+      }
       try {
-        const normalized = await normalizeUploadedPhoto(file);
+        const normalized = await normalizeUploadedPhoto(entry.file);
         added.push({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          name: file.name || "photo.jpg",
+          name: entry.name,
           originalDataUrl: normalized,
           processedDataUrl: normalized,
           cutoutDataUrl: null,
@@ -763,13 +789,15 @@ export function ListingStudioPanel({
         });
       } catch (err) {
         skippedCount += 1;
-        console.warn("Skipping unreadable image:", err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!firstSkipDetail) firstSkipDetail = `${entry.name}: ${msg}`;
+        console.warn("Skipping unreadable image:", entry.name, err);
       }
     }
 
     if (added.length === 0 && skippedCount > 0) {
       setErrorBanner(
-        "Could not read the dropped photo format (e.g. HEIC in Chrome). Try JPEG/PNG or Choose Photos."
+        `Could not read dropped photo${skippedCount === 1 ? "" : "s"} (${firstSkipDetail}). Try Choose Photos or drag from Finder.`
       );
       return;
     }
@@ -782,7 +810,7 @@ export function ListingStudioPanel({
         );
       } else if (skippedCount > 0) {
         setErrorBanner(
-          `Added ${added.length} photo${added.length === 1 ? "" : "s"} (${skippedCount} unreadable file skipped).`
+          `Added ${added.length} photo${added.length === 1 ? "" : "s"} (${skippedCount} skipped — ${firstSkipDetail}).`
         );
       }
       return combined.slice(0, MAX_STUDIO_PHOTOS);
