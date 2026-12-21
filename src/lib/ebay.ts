@@ -5594,13 +5594,39 @@ export async function uploadEbayHostedPicture(
     return { response, text, locationHeader };
   };
 
-  let attempt = await attemptUpload("image");
-  if (!attempt.response.ok && attempt.response.status === 400) {
-    // Fallback in case eBay's multipart parser expects field name "file"
-    const fallback = await attemptUpload("file");
-    if (fallback.response.ok) {
-      attempt = fallback;
+  const isRetryableStatus = (status: number) =>
+    status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+
+  let attempt: { response: Response; text: string; locationHeader: string } | null = null;
+  let lastNetworkErr: unknown = null;
+
+  for (let tryNum = 0; tryNum < 3; tryNum++) {
+    if (tryNum > 0) {
+      await new Promise((r) => setTimeout(r, tryNum === 1 ? 800 : 1800));
     }
+    try {
+      attempt = await attemptUpload("image");
+      if (attempt.response.ok) break;
+      if (attempt.response.status === 400) {
+        // Fallback in case eBay's multipart parser expects field name "file"
+        const fallback = await attemptUpload("file");
+        if (fallback.response.ok) {
+          attempt = fallback;
+          break;
+        }
+      }
+      if (!isRetryableStatus(attempt.response.status)) break;
+    } catch (netErr) {
+      lastNetworkErr = netErr;
+    }
+  }
+
+  if (!attempt) {
+    throw new Error(
+      `eBay Media API photo upload failed (network error): ${
+        lastNetworkErr instanceof Error ? lastNetworkErr.message : String(lastNetworkErr)
+      }`
+    );
   }
 
   if (!attempt.response.ok) {

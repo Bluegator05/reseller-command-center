@@ -710,11 +710,18 @@ export function ListingStudioPanel({
   );
 
   const handleFilesSelected = useCallback(async (files: FileList | File[]) => {
-    const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|heic|heif|bmp|tiff?|avif)$/i;
+    const list = Array.from(files).filter(
+      (f) =>
+        f.type.startsWith("image/") ||
+        (!f.type && IMAGE_EXT_RE.test(f.name || "")) ||
+        IMAGE_EXT_RE.test(f.name || "")
+    );
     if (list.length === 0) return;
     setErrorBanner(null);
 
     const added: StudioPhoto[] = [];
+    let skippedCount = 0;
     for (const file of list) {
       try {
         const normalized = await normalizeUploadedPhoto(file);
@@ -731,8 +738,16 @@ export function ListingStudioPanel({
           hostedUrl: null,
         });
       } catch (err) {
+        skippedCount += 1;
         console.warn("Skipping unreadable image:", err);
       }
+    }
+
+    if (added.length === 0 && skippedCount > 0) {
+      setErrorBanner(
+        "Could not read the dropped photo format (e.g. HEIC in Chrome). Try JPEG/PNG or Choose Photos."
+      );
+      return;
     }
 
     setPhotos((prev) => {
@@ -740,6 +755,10 @@ export function ListingStudioPanel({
       if (combined.length > MAX_STUDIO_PHOTOS) {
         setErrorBanner(
           `Kept the first ${MAX_STUDIO_PHOTOS} photos (eBay's maximum). Extra photos were skipped.`
+        );
+      } else if (skippedCount > 0) {
+        setErrorBanner(
+          `Added ${added.length} photo${added.length === 1 ? "" : "s"} (${skippedCount} unreadable file skipped).`
         );
       }
       return combined.slice(0, MAX_STUDIO_PHOTOS);
@@ -2048,7 +2067,52 @@ export function ListingStudioPanel({
       )}
 
       {/* SECTION 1: PHOTOS */}
-      <section className="bg-white border border-[#E4E4DD] rounded-xl p-4 sm:p-5 space-y-3">
+      <section
+        onDragEnter={(e) => {
+          if (Array.from(e.dataTransfer?.types || []).includes("Files")) {
+            e.preventDefault();
+            setIsDraggingFiles(true);
+          }
+        }}
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer?.types || []).includes("Files")) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            if (!isDraggingFiles) setIsDraggingFiles(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setIsDraggingFiles(false);
+          }
+        }}
+        onDrop={(e) => {
+          const dt = e.dataTransfer;
+          if (!dt || !Array.from(dt.types || []).includes("Files")) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setIsDraggingFiles(false);
+          const droppedFiles: File[] = [];
+          if (dt.files && dt.files.length > 0) {
+            droppedFiles.push(...Array.from(dt.files));
+          } else if (dt.items && dt.items.length > 0) {
+            for (const item of Array.from(dt.items)) {
+              if (item.kind === "file") {
+                const f = item.getAsFile();
+                if (f) droppedFiles.push(f);
+              }
+            }
+          }
+          if (droppedFiles.length > 0) {
+            void handleFilesSelected(droppedFiles);
+          }
+        }}
+        className={`bg-white border rounded-xl p-4 sm:p-5 space-y-3 transition ${
+          isDraggingFiles
+            ? "border-[#0F766E] ring-2 ring-[#0F766E]/20"
+            : "border-[#E4E4DD]"
+        }`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[11px] font-bold uppercase tracking-[0.07em] text-[#5C606B]">
@@ -2092,18 +2156,6 @@ export function ListingStudioPanel({
         />
 
         <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDraggingFiles(true);
-          }}
-          onDragLeave={() => setIsDraggingFiles(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDraggingFiles(false);
-            if (e.dataTransfer.files?.length) {
-              handleFilesSelected(e.dataTransfer.files);
-            }
-          }}
           className={`rounded-xl border-2 border-dashed p-5 text-center transition ${
             isDraggingFiles
               ? "border-[#0F766E] bg-[#ECFDF5]"

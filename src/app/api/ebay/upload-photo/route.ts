@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { isEbayConfigured, uploadEbayHostedPicture } from "@/lib/ebay";
 
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 /**
  * POST /api/ebay/upload-photo
