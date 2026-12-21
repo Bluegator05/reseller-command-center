@@ -209,16 +209,14 @@ async function normalizeUploadedPhoto(file: File): Promise<string> {
   try {
     decoded = await decodeImageFromBlob(file);
   } catch {
-    // Chrome on macOS cannot natively decode iPhone .HEIC/.HEIF files dragged from Finder/Photos.
-    // Lazily convert HEIC/HEIF → JPEG 100% client-side in the browser (zero server/Vercel CPU).
-    const heic2anyMod = await import("heic2any");
-    const heic2any = heic2anyMod.default;
-    const converted = await heic2any({
+    // Chrome on macOS cannot natively decode modern iPhone .HEIC/.HEIF files dragged from Finder/Photos.
+    // Lazily convert HEIC/HEIF → JPEG 100% client-side using modern heic-to (libheif 1.19+, iOS 18+ ready).
+    const { heicTo } = await import("heic-to");
+    const jpegBlob = await heicTo({
       blob: file,
-      toType: "image/jpeg",
+      type: "image/jpeg",
       quality: 0.88,
     });
-    const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
     decoded = await decodeImageFromBlob(jpegBlob);
   }
 
@@ -789,7 +787,14 @@ export function ListingStudioPanel({
         });
       } catch (err) {
         skippedCount += 1;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg =
+          err instanceof Error
+            ? err.message
+            : typeof err === "object" && err !== null && "message" in err
+              ? String((err as { message?: unknown }).message)
+              : typeof err === "object" && err !== null
+                ? JSON.stringify(err)
+                : String(err);
         if (!firstSkipDetail) firstSkipDetail = `${entry.name}: ${msg}`;
         console.warn("Skipping unreadable image:", entry.name, err);
       }

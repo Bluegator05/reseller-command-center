@@ -176,13 +176,12 @@ async function normalizeFileToJpeg(file: File): Promise<string> {
   try {
     decoded = await decodeBlob(file);
   } catch {
-    const heic2any = (await import("heic2any")).default;
-    const converted = await heic2any({
+    const { heicTo } = await import("heic-to");
+    const jpegBlob = await heicTo({
       blob: file,
-      toType: "image/jpeg",
+      type: "image/jpeg",
       quality: 0.88,
     });
-    const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
     decoded = await decodeBlob(jpegBlob);
   }
 
