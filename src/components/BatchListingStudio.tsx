@@ -156,18 +156,37 @@ function incrementNumericSku(raw: string, step = 1): string {
 }
 
 async function normalizeFileToJpeg(file: File): Promise<string> {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Could not read photo"));
-    reader.readAsDataURL(file);
-  });
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error("Could not decode photo"));
-    el.src = dataUrl;
-  });
+  const decodeBlob = async (blob: Blob) => {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Could not read photo"));
+      reader.readAsDataURL(blob);
+    });
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not decode photo"));
+      el.src = dataUrl;
+    });
+    return { img, dataUrl };
+  };
+
+  let decoded: { img: HTMLImageElement; dataUrl: string };
+  try {
+    decoded = await decodeBlob(file);
+  } catch {
+    const heic2any = (await import("heic2any")).default;
+    const converted = await heic2any({
+      blob: file,
+      toType: "image/jpeg",
+      quality: 0.88,
+    });
+    const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+    decoded = await decodeBlob(jpegBlob);
+  }
+
+  const { img, dataUrl } = decoded;
   const maxDim = 1400;
   let w = img.naturalWidth || img.width;
   let h = img.naturalHeight || img.height;

@@ -184,21 +184,45 @@ function buildBinLabel(locKind: LocationKind, locCode: string): string {
  * Loads an uploaded File, auto-orients it via browser decoder, resizes to max 1600px,
  * and re-encodes as JPEG 0.90 — which strips 100% of EXIF/GPS metadata automatically.
  */
-async function normalizeUploadedPhoto(file: File): Promise<string> {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
     reader.onerror = () => reject(new Error("Could not read photo file"));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(blob);
   });
+}
 
+async function decodeImageFromBlob(blob: Blob): Promise<{ img: HTMLImageElement; dataUrl: string }> {
+  const dataUrl = await blobToDataUrl(blob);
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
     el.onload = () => resolve(el);
     el.onerror = () => reject(new Error("Could not decode image"));
     el.src = dataUrl;
   });
+  return { img, dataUrl };
+}
 
+async function normalizeUploadedPhoto(file: File): Promise<string> {
+  let decoded: { img: HTMLImageElement; dataUrl: string };
+  try {
+    decoded = await decodeImageFromBlob(file);
+  } catch {
+    // Chrome on macOS cannot natively decode iPhone .HEIC/.HEIF files dragged from Finder/Photos.
+    // Lazily convert HEIC/HEIF → JPEG 100% client-side in the browser (zero server/Vercel CPU).
+    const heic2anyMod = await import("heic2any");
+    const heic2any = heic2anyMod.default;
+    const converted = await heic2any({
+      blob: file,
+      toType: "image/jpeg",
+      quality: 0.88,
+    });
+    const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+    decoded = await decodeImageFromBlob(jpegBlob);
+  }
+
+  const { img, dataUrl } = decoded;
   const maxDim = 1400;
   let w = img.naturalWidth || img.width;
   let h = img.naturalHeight || img.height;
