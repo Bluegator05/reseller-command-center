@@ -781,19 +781,16 @@ export function ExtensionQueuePanel({
               </h3>
             </div>
             <div className="flex items-center gap-2">
-              {needsConfirmJobs.some((j) => j.action === "delist") && (
+              {needsConfirmJobs.length > 0 && (
                 <button
                   type="button"
                   disabled={busyJobId === "__retry_all__"}
                   onClick={async () => {
-                    const pausedDelists = needsConfirmJobs.filter(
-                      (j) => j.action === "delist"
-                    );
                     setBusyJobId("__retry_all__");
                     try {
-                      for (const dj of pausedDelists) {
+                      for (const pj of needsConfirmJobs) {
                         await onUpdateJobStatus({
-                          jobId: dj.id,
+                          jobId: pj.id,
                           status: "pending",
                         });
                       }
@@ -809,8 +806,7 @@ export function ExtensionQueuePanel({
                   ) : (
                     <RefreshCw className="w-3 h-3" />
                   )}
-                  Retry All Paused Delists (
-                  {needsConfirmJobs.filter((j) => j.action === "delist").length})
+                  Retry All Paused ({needsConfirmJobs.length})
                 </button>
               )}
               <span className="font-mono text-xs text-[#B45309]">
@@ -823,6 +819,7 @@ export function ExtensionQueuePanel({
               const isBusy = busyJobId === job.id || busyJobId === "__retry_all__";
               const price = Number(job.payload?.suggestedPrice ?? 0);
               const isDelist = job.action === "delist";
+              const isCoverPhoto = job.payload?.operation === "update_cover_photo";
               const targetLink = resolveChannelJobUrl(job);
               return (
                 <div
@@ -839,6 +836,11 @@ export function ExtensionQueuePanel({
                       {isDelist && (
                         <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase bg-[#FEF2F2] text-[#B91C1C] border border-[#FECACA]">
                           DELIST ACTION
+                        </span>
+                      )}
+                      {isCoverPhoto && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase bg-[#F3E8FF] text-[#7E22CE] border border-[#E9D5FF]">
+                          COVER PHOTO
                         </span>
                       )}
                       <code className="font-mono text-xs font-semibold text-[#14151A] bg-[#F1F1EC] px-1.5 py-0.5 rounded">
@@ -868,27 +870,25 @@ export function ExtensionQueuePanel({
                       <span>{targetLink.label}</span>
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
-                    {isDelist && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={async () => {
-                          setBusyJobId(job.id);
-                          try {
-                            await onUpdateJobStatus({
-                              jobId: job.id,
-                              status: "pending",
-                            });
-                          } finally {
-                            setBusyJobId(null);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold bg-white border border-[#DCE1DE] text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-50 transition cursor-pointer"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Retry</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={async () => {
+                        setBusyJobId(job.id);
+                        try {
+                          await onUpdateJobStatus({
+                            jobId: job.id,
+                            status: "pending",
+                          });
+                        } finally {
+                          setBusyJobId(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold bg-white border border-[#DCE1DE] text-[#14151A] hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-50 transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry</span>
+                    </button>
                     {onDeleteJob && (
                       <button
                         type="button"
