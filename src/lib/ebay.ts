@@ -1220,14 +1220,28 @@ function parseInvalidItemSpecificError(
 ): { badValue: string; aspectName: string } | null {
   if (parseIncompatibleAspectPairError(err)) return null;
   const msg = err instanceof Error ? err.message : String(err || "");
-  const m = msg.match(
-    /"([^"]+)"\s+is\s+not\s+a\s+valid\s+value\s+for\s+([^.]+?)\./i
+  // 1. Quoted Trading API format: `"24S" is not a valid value for Size.`
+  const quoted = msg.match(
+    /"([^"]+)"\s+is\s+not\s+a\s+valid\s+value\s+for\s+([^."]+?)\./i
   );
-  if (!m) return null;
-  return {
-    badValue: m[1].trim(),
-    aspectName: m[2].trim(),
-  };
+  if (quoted) {
+    return {
+      badValue: quoted[1].trim(),
+      aspectName: quoted[2].trim(),
+    };
+  }
+  // 2. Unquoted REST Inventory API JSON parameter format:
+  //    `"value":"3/4 is not a valid value for Size. Select a value from the available options."`
+  const unquoted = msg.match(
+    /(?:"value"\s*:\s*"|:\s*|^\s*)([^".,:]+?)\s+is\s+not\s+a\s+valid\s+value\s+for\s+([^."]+?)\./i
+  );
+  if (unquoted) {
+    return {
+      badValue: unquoted[1].trim(),
+      aspectName: unquoted[2].trim(),
+    };
+  }
+  return null;
 }
 
 function buildItemSpecificsXml(
@@ -1748,6 +1762,20 @@ async function resolveValidEbayAspectReplacement(params: {
     if (matched && matched.toLowerCase() !== badValue.trim().toLowerCase()) {
       return { action: "replace", value: matched, sampleOptions };
     }
+    // Dual/slash sizes like "3/4", "5/6", "S/M", "M/L" -> try each half against eBay's allowed values
+    const parts = badValue
+      .trim()
+      .split(/\s*[\/-]\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length === 2) {
+      for (const part of [parts[1], parts[0]]) {
+        const partMatch = pickBestEbayAspectValue(part, allowedValues);
+        if (partMatch && partMatch.toLowerCase() !== badValue.trim().toLowerCase()) {
+          return { action: "replace", value: partMatch, sampleOptions };
+        }
+      }
+    }
     if (aspectInfo && !aspectInfo.required) {
       return { action: "remove", sampleOptions };
     }
@@ -1759,6 +1787,10 @@ async function resolveValidEbayAspectReplacement(params: {
   const numFit = badValue.trim().match(/^(\d+(?:\.\d+)?)\s*[mwrdbnlps]$/i);
   if (numFit) {
     return { action: "replace", value: numFit[1], sampleOptions: [] };
+  }
+  const slashPair = badValue.trim().match(/^([a-z0-9.]+)\s*\/\s*([a-z0-9.]+)$/i);
+  if (slashPair) {
+    return { action: "replace", value: slashPair[2], sampleOptions: [] };
   }
 
   return { action: "unmatched", sampleOptions: [] };
