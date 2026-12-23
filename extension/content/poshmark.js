@@ -680,14 +680,21 @@
           if (promoted) {
             window.scrollTo(0, document.body.scrollHeight);
             await sleep(400);
-            const nextBtn = await clickButtonByText([/^next$/i], 6000);
-            if (nextBtn) {
-              // Wait up to 8s for Poshmark's final confirmation modal ("List" / "List This Item" / "Update Listing")
+            const saveBtn = await clickButtonByText(
+              [/^update$/i, /^update listing$/i, /^next$/i],
+              6000
+            );
+            if (saveBtn) {
+              // Wait up to 10s for EITHER an immediate redirect off /edit-listing (Poshmark "Update")
+              // OR Poshmark's confirmation modal ("List" / "List This Item" / "Update Listing")
               let clickedFinal = false;
               const modalStart = Date.now();
-              while (Date.now() - modalStart < 8000) {
+              while (Date.now() - modalStart < 10000) {
                 await sleep(350);
-                // 1. Prefer explicit modal / data-et-name="list" button
+                if (!window.location.pathname.includes("/edit-listing")) {
+                  savedInPlace = true;
+                  break;
+                }
                 const modalBtns = Array.from(
                   document.querySelectorAll(
                     '.modal button, [role="dialog"] button, [class*="modal"] button, button[data-et-name="list"], button[data-et-name="update"], button'
@@ -707,15 +714,15 @@
                   break;
                 }
               }
-              if (!clickedFinal) {
+              if (!savedInPlace && !clickedFinal) {
                 clickedFinal = Boolean(
                   await clickButtonByText(
-                    [/^list$/i, /^list this item$/i, /^list item$/i, /^update listing$/i, /^update$/i],
-                    3000
+                    [/^list$/i, /^list this item$/i, /^list item$/i, /^update listing$/i],
+                    2500
                   )
                 );
               }
-              if (clickedFinal) {
+              if (!savedInPlace && clickedFinal) {
                 const waitStart = Date.now();
                 while (Date.now() - waitStart < 12000) {
                   await sleep(500);
@@ -740,6 +747,10 @@
               message: "Ghost Mannequin cover photo saved in-place!",
               tone: "success",
             });
+            if (isAutoPilot) {
+              await sleep(1500);
+              chrome.runtime.sendMessage({ type: "RCC_CLOSE_SENDER_TAB" });
+            }
           } else {
             await chrome.runtime.sendMessage({
               type: "RCC_JOB_STATUS_UPDATE",
