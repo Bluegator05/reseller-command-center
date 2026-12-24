@@ -5147,6 +5147,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     watch.marketplace === "poshmark" &&
     url.includes("poshmark.com") &&
     !url.includes("/create-listing") &&
+    !url.includes("/edit-listing") &&
     (url.includes("/listing/") || url.includes("/closet/"));
 
   const isMercariConfirmation = /\/sell\/confirmation\/m\d{8,14}/i.test(url);

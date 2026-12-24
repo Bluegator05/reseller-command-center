@@ -624,6 +624,16 @@
       try {
         // NON-DESTRUCTIVE IN-PLACE COVER PHOTO UPDATE (NEVER TOUCHES DELIST)
         if (payload.operation === "update_cover_photo") {
+          // Acknowledge immediately so background.js never retries RCC_EXECUTE_JOB if Poshmark
+          // does a full-page redirect off /edit-listing after clicking Update!
+          try {
+            sendResponse({ ok: true, started: true });
+          } catch {
+            // ignore
+          }
+          if (!window.location.pathname.includes("/edit-listing")) {
+            return;
+          }
           const heroUrl = String(payload.newHeroImageUrl || "").trim();
           if (!heroUrl) {
             throw new Error("Missing newHeroImageUrl in cover photo update job.");
@@ -678,6 +688,17 @@
           // Only auto-save if the new Ghost Mannequin photo is actually in Cover Shot #1!
           let savedInPlace = false;
           if (promoted) {
+            // Register background navigation watcher BEFORE clicking Update so full-page redirect
+            // off /edit-listing cleanly marks the job completed even if this content script unloads!
+            chrome.runtime.sendMessage({
+              type: "RCC_WATCH_PUBLISH_SUCCESS",
+              jobId: job.id,
+              marketplace: "poshmark",
+              sku: payload.sku || job.item_sku || "",
+              title: payload.mappedTitle || job.item_title || "",
+              listedPrice: Math.max(3, Math.round(Number(payload.suggestedPrice || 0))),
+              autoPilot: isAutoPilot,
+            });
             window.scrollTo(0, document.body.scrollHeight);
             await sleep(400);
             const saveBtn = await clickButtonByText(
