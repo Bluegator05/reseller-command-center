@@ -4115,6 +4115,7 @@ export async function endAndSellSimilarEbayOffer(params: {
     let published: { listingId: string } | null = null;
     const invRepairedAspects = new Set<string>();
     let invPolicyHealed = false;
+    let invBundleHealed = false;
     let workingOfferPayload: Record<string, unknown> = { ...clonePayload };
 
     for (let pubPass = 0; pubPass < 5; pubPass++) {
@@ -4171,6 +4172,46 @@ export async function endAndSellSimilarEbayOffer(params: {
             }
           );
           continue;
+        }
+
+        // 1b. Auto-heal eBay LP_Miscat_* / Error 25019 (GPS & Electronics accessory bundles require "Bundle" in title)
+        if (
+          !invBundleHealed &&
+          effectiveInvSku &&
+          /LP_Miscat_|include the word\s+(?:["“']|&ldquo;|&quot;)?bundle/i.test(pubMsg)
+        ) {
+          invBundleHealed = true;
+          const invItem = await ebayRequest<Record<string, unknown>>(
+            `/sell/inventory/v1/inventory_item/${encodeURIComponent(effectiveInvSku)}`
+          );
+          const prod = (invItem.product as Record<string, unknown> | undefined) || {};
+          const curTitle = String(prod.title || "").trim();
+          if (curTitle && !/\bbundle\b/i.test(curTitle)) {
+            let withBundle = /\s+(w\/|with)\b/i.test(curTitle)
+              ? curTitle.replace(/\s+(w\/|with)\b/i, " Bundle $1")
+              : `${curTitle} Bundle`;
+            if (withBundle.length > 80) {
+              withBundle = `${curTitle.slice(0, 73).trim()} Bundle`;
+            }
+            const nextTitle = withBundle.slice(0, 80).trim();
+            console.warn(
+              `[ebay] Offer ${created.offerId} hit LP_Miscat bundle filter (25019) — auto-updated title to "${nextTitle}" and retrying`
+            );
+            await ebayRequest(
+              `/sell/inventory/v1/inventory_item/${encodeURIComponent(effectiveInvSku)}`,
+              {
+                method: "PUT",
+                body: JSON.stringify({
+                  ...invItem,
+                  product: {
+                    ...prod,
+                    title: nextTitle,
+                  },
+                }),
+              }
+            );
+            continue;
+          }
         }
 
         // 2. Auto-heal invalid/custom Item Specifics (e.g. error 25129: "24S is not a valid value for Size")
