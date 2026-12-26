@@ -28,6 +28,7 @@ import type {
   CrossListMarketplace,
   ItemDetailUpdateRequest,
   MarketplaceListing,
+  MarketplaceType,
   QuickAddItemRequest,
 } from "@/lib/types";
 
