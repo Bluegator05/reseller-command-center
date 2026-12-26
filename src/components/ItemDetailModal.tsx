@@ -95,6 +95,10 @@ interface ItemDetailModalProps {
     itemIds: string[];
     notBulkBuy: boolean;
   }) => Promise<void>;
+  onChannelLinked?: (
+    marketplace: MarketplaceType,
+    message: string
+  ) => Promise<void> | void;
 }
 
 const SOURCE_TYPE_OPTIONS = [
@@ -203,6 +207,7 @@ function ItemDetailModalInner({
   onDeleteLocalOnly,
   onAssignToBulkBuy,
   onSetNotBulkBuy,
+  onChannelLinked,
 }: {
   row: StaleRadarRow;
   bulkBuys?: BulkBuyRecord[];
@@ -229,7 +234,66 @@ function ItemDetailModalInner({
     itemIds: string[];
     notBulkBuy: boolean;
   }) => Promise<void>;
+  onChannelLinked?: (
+    marketplace: MarketplaceType,
+    message: string
+  ) => Promise<void> | void;
 }) {
+  const [manualLinkUrl, setManualLinkUrl] = useState("");
+  const [isLinkingUrl, setIsLinkingUrl] = useState(false);
+  const [linkUrlFeedback, setLinkUrlFeedback] = useState<{
+    tone: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  const handleLinkChannelUrl = async () => {
+    const clean = manualLinkUrl.trim();
+    if (!clean) return;
+    setIsLinkingUrl(true);
+    setLinkUrlFeedback(null);
+    try {
+      const res = await fetch("/api/inventory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "link_channel_url",
+          itemId: row.item_id,
+          url: clean,
+          listedPrice: row.listed_price,
+        }),
+      });
+      const payload = (await res.json()) as {
+        marketplace?: MarketplaceType;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setLinkUrlFeedback({
+          tone: "error",
+          text: payload.error || "Could not link that URL.",
+        });
+        return;
+      }
+      setManualLinkUrl("");
+      setLinkUrlFeedback({
+        tone: "success",
+        text: payload.message || "Linked!",
+      });
+      if (onChannelLinked && payload.marketplace) {
+        await onChannelLinked(
+          payload.marketplace,
+          payload.message || "Linked marketplace listing."
+        );
+      }
+    } catch (err) {
+      setLinkUrlFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Failed to link URL.",
+      });
+    } finally {
+      setIsLinkingUrl(false);
+    }
+  };
   const [activeView, setActiveView] = useState<"edit" | "activity">("edit");
   const [disposingAs, setDisposingAs] = useState<"donated" | "discarded" | null>(
     null
@@ -988,6 +1052,45 @@ function ItemDetailModalInner({
                     </span>
                   </a>
                 ))}
+              </div>
+              <div className="pt-1.5 border-t border-[#ECEFE9] space-y-1.5">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="url"
+                    value={manualLinkUrl}
+                    onChange={(e) => {
+                      setManualLinkUrl(e.target.value);
+                      if (linkUrlFeedback) setLinkUrlFeedback(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleLinkChannelUrl();
+                      }
+                    }}
+                    placeholder="Paste Poshmark / Mercari / Depop URL..."
+                    className="flex-1 min-w-0 px-2 py-1.5 rounded-lg border border-[#DCE1DE] bg-[#FAFBFA] text-[11px] text-[#171A1D] placeholder:text-[#8B919C] focus:outline-none focus:border-[#0F766E] focus:bg-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={isLinkingUrl || !manualLinkUrl.trim()}
+                    onClick={() => void handleLinkChannelUrl()}
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-[#0F766E] text-white hover:bg-[#0B5B55] disabled:opacity-50 transition cursor-pointer shrink-0"
+                  >
+                    {isLinkingUrl ? "Linking..." : "Link"}
+                  </button>
+                </div>
+                {linkUrlFeedback && (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      linkUrlFeedback.tone === "success"
+                        ? "text-[#047857]"
+                        : "text-[#B91C1C]"
+                    }`}
+                  >
+                    {linkUrlFeedback.text}
+                  </p>
+                )}
               </div>
               <a
                 href={ebaySoldCompsUrl}
@@ -1827,6 +1930,7 @@ export function ItemDetailModal({
   onDeleteLocalOnly,
   onAssignToBulkBuy,
   onSetNotBulkBuy,
+  onChannelLinked,
 }: ItemDetailModalProps) {
   if (!row) return null;
   return (
@@ -1841,6 +1945,7 @@ export function ItemDetailModal({
       onDeleteLocalOnly={onDeleteLocalOnly}
       onAssignToBulkBuy={onAssignToBulkBuy}
       onSetNotBulkBuy={onSetNotBulkBuy}
+      onChannelLinked={onChannelLinked}
     />
   );
 }

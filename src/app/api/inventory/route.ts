@@ -108,10 +108,177 @@ export async function POST(request: Request) {
       | {
           action: "dismiss_sold_conflict";
           itemId: string;
+        }
+      | {
+          action: "link_channel_url";
+          itemId: string;
+          url: string;
+          listedPrice?: number | null;
         };
 
     const envReadiness = getEnvReadiness();
     const supabase = getSupabaseServerClient();
+
+    if (body.action === "link_channel_url") {
+      const itemId = String(body.itemId || "").trim();
+      const rawUrl = String(body.url || "").trim();
+      if (!itemId || !rawUrl) {
+        return NextResponse.json(
+          { error: "itemId and a live marketplace URL are required." },
+          { status: 400 }
+        );
+      }
+
+      const lower = rawUrl.toLowerCase();
+      let marketplace: MarketplaceType | null = null;
+      let externalListingId = "";
+      let canonicalUrl = rawUrl;
+
+      if (lower.includes("poshmark.com")) {
+        marketplace = "poshmark";
+        const m = rawUrl.match(/([0-9a-f]{24})/i);
+        if (!m?.[1]) {
+          return NextResponse.json(
+            {
+              error:
+                "Could not find a 24-character Poshmark listing ID in that URL. Open the listing page (poshmark.com/listing/...) and copy the full URL.",
+            },
+            { status: 400 }
+          );
+        }
+        externalListingId = m[1];
+        canonicalUrl = rawUrl.includes("/edit-listing/")
+          ? `https://poshmark.com/listing/${externalListingId}`
+          : rawUrl.split("?")[0];
+      } else if (lower.includes("mercari.com")) {
+        marketplace = "mercari";
+        const m = rawUrl.match(/(?:^|[^a-z0-9])(m\d{9,13})(?:$|[^a-z0-9])/i);
+        if (!m?.[1]) {
+          return NextResponse.json(
+            {
+              error:
+                "Could not find a Mercari item ID (m...) in that URL. Copy the listing URL (mercari.com/us/item/m... or /sell/edit/m...).",
+            },
+            { status: 400 }
+          );
+        }
+        externalListingId = m[1];
+        canonicalUrl = `https://www.mercari.com/us/item/${externalListingId}/`;
+      } else if (lower.includes("depop.com")) {
+        marketplace = "depop";
+        const m = rawUrl.match(/\/products\/(?:edit\/)?([a-z0-9_-]{3,})/i);
+        const slug = m?.[1]?.replace(/\/+$/, "") || "";
+        if (!slug || /^(create|new|drafts?)$/i.test(slug)) {
+          return NextResponse.json(
+            {
+              error:
+                "Could not find a Depop product slug in that URL. Copy the listing URL (depop.com/products/...).",
+            },
+            { status: 400 }
+          );
+        }
+        externalListingId = slug;
+        canonicalUrl = `https://www.depop.com/products/${slug}/`;
+      } else if (lower.includes("etsy.com")) {
+        marketplace = "etsy";
+        const m = rawUrl.match(/\/listing\/(\d{6,16})/i);
+        if (!m?.[1]) {
+          return NextResponse.json(
+            { error: "Could not find an Etsy listing ID in that URL." },
+            { status: 400 }
+          );
+        }
+        externalListingId = m[1];
+        canonicalUrl = `https://www.etsy.com/listing/${externalListingId}`;
+      } else if (lower.includes("facebook.com")) {
+        marketplace = "facebook";
+        const m = rawUrl.match(/\/marketplace\/item\/(\d{6,24})/i);
+        if (!m?.[1]) {
+          return NextResponse.json(
+            { error: "Could not find a Facebook Marketplace item ID in that URL." },
+            { status: 400 }
+          );
+        }
+        externalListingId = m[1];
+        canonicalUrl = `https://www.facebook.com/marketplace/item/${externalListingId}/`;
+      } else {
+        return NextResponse.json(
+          {
+            error:
+              "Paste a Poshmark, Mercari, Depop, Etsy, or Facebook Marketplace listing URL.",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (!supabase || !envReadiness.isSupabaseReady) {
+        return NextResponse.json({
+          mode: "demo",
+          marketplace,
+          externalListingId,
+          externalUrl: canonicalUrl,
+          message: `Linked ${marketplace.toUpperCase()} (${externalListingId}).`,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data: invRow } = await supabase
+        .from("inventory_items")
+        .select("id, target_price")
+        .eq("id", itemId)
+        .maybeSingle();
+
+      if (!invRow) {
+        return NextResponse.json(
+          { error: "Inventory item not found." },
+          { status: 404 }
+        );
+      }
+
+      const resolvedPrice =
+        typeof body.listedPrice === "number" && body.listedPrice > 0
+          ? body.listedPrice
+          : Number(invRow.target_price || 0) || 0;
+
+      // Clear any stale duplicate link holding this exact external_listing_id on another item
+      await supabase
+        .from("marketplace_listings")
+        .delete()
+        .eq("marketplace", marketplace)
+        .eq("external_listing_id", externalListingId)
+        .neq("item_id", itemId);
+
+      const { error: upsertErr } = await supabase
+        .from("marketplace_listings")
+        .upsert(
+          {
+            item_id: itemId,
+            marketplace,
+            external_listing_id: externalListingId,
+            external_url: canonicalUrl,
+            listed_price: resolvedPrice,
+            status: "active",
+            listed_at: nowIso,
+            last_synced_at: nowIso,
+          },
+          { onConflict: "item_id,marketplace" }
+        );
+
+      if (upsertErr) {
+        return NextResponse.json(
+          { error: upsertErr.message },
+          { status: 500 }
+        );
+      }
+
+      return NextResponse.json({
+        mode: "live",
+        marketplace,
+        externalListingId,
+        externalUrl: canonicalUrl,
+        message: `Linked ${marketplace.toUpperCase()} listing (${externalListingId}).`,
+      });
+    }
 
     if (body.action === "complete_inventory_audit") {
       const nowIso = new Date().toISOString();

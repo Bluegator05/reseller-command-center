@@ -2348,6 +2348,14 @@ export function CommandCenterShell({ initialData }: CommandCenterShellProps) {
         onClose={() => setDetailModalItemId(null)}
         onAssignToBulkBuy={handleAssignItemsToBulkBuy}
         onSetNotBulkBuy={handleSetNotBulkBuy}
+        onChannelLinked={async (marketplace, message) => {
+          await refreshInventory();
+          pushToast(
+            "success",
+            `Linked ${marketplace.charAt(0).toUpperCase() + marketplace.slice(1)}`,
+            message
+          );
+        }}
         onDeleteLocalOnly={async (itemId) => {
           const res = await fetch(
             `/api/inventory?id=${encodeURIComponent(itemId)}`,
