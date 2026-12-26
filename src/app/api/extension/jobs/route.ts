@@ -938,6 +938,12 @@ export async function PATCH(request: Request) {
     const job = existingJob as ChannelJob;
     let listingId = job.listing_id;
 
+    const staleProcessingMs = 90_000;
+    const startedAtMs = job.started_at ? Date.parse(job.started_at) : 0;
+    const isStaleProcessing =
+      job.status === "processing" &&
+      (!startedAtMs || Date.now() - startedAtMs > staleProcessingMs);
+
     // 1. Atomic claim guard when a worker starts `processing` so two devices/alarms can NEVER double-post
     if (status === "processing") {
       if (job.action === "create") {
@@ -958,7 +964,7 @@ export async function PATCH(request: Request) {
               error_message: `Already listed on ${job.marketplace.toUpperCase()} — prevented duplicate post.`,
             })
             .eq("id", jobId)
-            .in("status", ["pending", "needs_user_confirm"]);
+            .in("status", ["pending", "needs_user_confirm", "processing"]);
 
           return NextResponse.json(
             {
@@ -971,7 +977,7 @@ export async function PATCH(request: Request) {
         }
       }
 
-      const { data: claimed, error: claimErr } = await supabase
+      const claimQuery = supabase
         .from("channel_jobs")
         .update({
           status: "processing",
@@ -979,8 +985,15 @@ export async function PATCH(request: Request) {
           started_at: nowIso,
           error_message: null,
         })
-        .eq("id", jobId)
-        .in("status", ["pending", "needs_user_confirm"])
+        .eq("id", jobId);
+
+      const filteredClaim = isStaleProcessing
+        ? job.started_at
+          ? claimQuery.eq("status", "processing").eq("started_at", job.started_at)
+          : claimQuery.eq("status", "processing")
+        : claimQuery.in("status", ["pending", "needs_user_confirm"]);
+
+      const { data: claimed, error: claimErr } = await filteredClaim
         .select("*")
         .maybeSingle();
 
