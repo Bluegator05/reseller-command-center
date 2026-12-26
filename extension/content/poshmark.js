@@ -631,7 +631,54 @@
           } catch {
             // ignore
           }
+          if (window.location.pathname.includes("/listing/")) {
+            return;
+          }
           if (!window.location.pathname.includes("/edit-listing")) {
+            showRccHud({
+              title: `Locating Poshmark Listing (${payload.sku || "SKU"})`,
+              message: "Searching your Poshmark closet by title to open its Edit page...",
+              tone: "info",
+            });
+            await sleep(1200);
+            const found = await findExistingInPoshmarkCloset(
+              [payload.mappedTitle, payload.title, job.item_title],
+              { minScore: 0.62, includeSearch: true }
+            );
+            const foundId =
+              String(found?.id || "").match(/([0-9a-f]{24})/i)?.[1] ||
+              String(found?.url || "").match(/([0-9a-f]{24})/i)?.[1] ||
+              "";
+            if (foundId && Number(job._redirectAttempt || 0) < 2) {
+              await chrome.runtime.sendMessage({
+                type: "RCC_REDIRECT_DELIST_TAB",
+                url: `https://poshmark.com/edit-listing/${foundId}`,
+                job: {
+                  ...job,
+                  _redirectAttempt: Number(job._redirectAttempt || 0) + 1,
+                  payload: {
+                    ...payload,
+                    externalListingId: foundId,
+                    externalUrl: found?.url || `https://poshmark.com/listing/${foundId}`,
+                  },
+                },
+                autoPilot: isAutoPilot,
+              });
+              return;
+            }
+            const missingMsg =
+              "Could not locate this listing in your Poshmark closet (may have been deleted/sold or not yet synced).";
+            await chrome.runtime.sendMessage({
+              type: "RCC_JOB_STATUS_UPDATE",
+              jobId: job.id,
+              status: "needs_user_confirm",
+              extra: { errorMessage: missingMsg },
+            });
+            showRccHud({
+              title: `Poshmark Listing Not Found (${payload.sku || "SKU"})`,
+              message: missingMsg,
+              tone: "warning",
+            });
             return;
           }
           const heroUrl = String(payload.newHeroImageUrl || "").trim();
